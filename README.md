@@ -68,14 +68,21 @@ git -C scripts/ad-yk-2027 pull --ff-only &&
 
 ## 전체 실험을 한 번에 실행
 
-아래 명령은 전처리부터 세 어댑터 학습, MMAD 평가와 비교표 작성까지 순서대로 실행합니다.
+사내 우분투 서버에서 전체 실험을 시작할 때는 프로젝트 루트에서 아래 한 줄을 실행합니다. 전처리부터 세 어댑터의 학습, MMAD 평가와 비교표 작성까지 단계가 바뀔 때마다 이름이 표시됩니다.
 
 ```bash
-mkdir -p runs/tianchi-rsevi-ablation-v1
-nohup bash scripts/ad-yk-2027/experiment.sh all \
-  > runs/tianchi-rsevi-ablation-v1/pipeline.log 2>&1 </dev/null &
-tail -f runs/tianchi-rsevi-ablation-v1/pipeline.log
+bash scripts/ad-yk-2027/experiment.sh run
 ```
+
+`run`은 실험을 백그라운드에서 실행하고 터미널에 로그를 보여줍니다. 성공하면 `[완료]`와 `comparison.csv` 경로를, 오류가 나면 `[실패]`와 해당 단계 및 종료 코드를 표시합니다. 두 경우 모두 로그 보기가 자동으로 끝나고 프롬프트가 돌아옵니다. SSH 연결이 끊겨도 백그라운드 실험은 계속됩니다. 현재 터미널에서 직접 끝까지 실행할 때는 `bash scripts/ad-yk-2027/experiment.sh all`을 사용합니다.
+
+다른 터미널이나 재접속한 세션에서는 프로젝트 루트에서 실행 상태를 확인합니다.
+
+```bash
+bash scripts/ad-yk-2027/experiment.sh status
+```
+
+`[진행 중]`이면 전체 실험 프로세스가 마지막으로 시작한 단계를 보여줍니다. `run`으로 시작한 작업은 로그 파일 경로와 마지막 기록 시각도 표시합니다. 프로세스가 종료 상태를 기록하기 전에 사라지면 `[중단 의심]`으로 표시합니다. 이전 버전의 실행은 기존 로그의 마지막 비교 결과와 CSV가 모두 있으면 `[완료 기록]`으로 표시합니다. 그 밖에는 `[상태 미확인]`으로 표시합니다.
 
 ## Tianchi 근거 박스 검증
 

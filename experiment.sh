@@ -2,7 +2,8 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash experiment.sh {prepare|sft|grpo|evidence-aware-grpo|eval METHOD|val METHOD|compare|all}"
+    echo "Usage: bash experiment.sh {run|status|all|prepare|sft|grpo|evidence-aware-grpo|eval METHOD|val METHOD|compare}"
+    echo "run: start the full experiment and follow it until exit; status: show the latest recorded stage"
     echo "eval METHOD: sft, grpo, evidence-aware-grpo"
     echo "val METHOD: baseline, sft, grpo, evidence-aware-grpo"
 }
@@ -20,8 +21,10 @@ BASELINE_RESULT="$ROOT/runs/mmad-full-qwen3vl8b-1shot-v1"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
-test -x "$PY" || { echo "Missing $PY" >&2; exit 1; }
-mkdir -p "$EXP/logs" "$EXP/data"
+check_environment() {
+    test -x "$PY" || { echo "Missing $PY" >&2; return 1; }
+    mkdir -p "$EXP/logs" "$EXP/data"
+}
 
 prepare() {
     local original="${TIANCHI_TRAIN_MANIFEST:-}"
@@ -166,7 +169,11 @@ print(f"과제별 점수와 전체 정답률: {exp / 'comparison.csv'}")
 PY
 }
 
-case "${1:-help}" in
+case "$1" in
+    run|status|all) source "$P/pipeline.sh" ;;
+    *) check_environment ;;
+esac
+case "$1" in
     prepare) prepare ;;
     sft|grpo|evidence-aware-grpo|plain|evidence)
         method=$(method_name "$1"); train "$method" ;;
@@ -177,11 +184,8 @@ case "${1:-help}" in
         method=$(method_name "${2:?Specify baseline, sft, grpo or evidence-aware-grpo}")
         validation "$method" ;;
     compare) compare ;;
-    all)
-        prepare
-        for method in sft grpo evidence-aware-grpo; do train "$method"; done
-        for method in sft grpo evidence-aware-grpo; do evaluate "$method"; done
-        compare
-        ;;
+    all) run_pipeline ;;
+    run) launch_and_follow ;;
+    status) pipeline_status ;;
     *) usage >&2; exit 2 ;;
 esac
