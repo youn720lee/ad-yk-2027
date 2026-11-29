@@ -1,0 +1,67 @@
+# Multi-domain SFT와 MMAD 평가
+
+VISION, Real-IAD, MPDD에서 학습한 Qwen3-VL-8B-Instruct를 같은 우분투 프로젝트에서 완료한 Qwen Baseline과 비교합니다. 이전 Tianchi SFT 결과가 있으면 비교표에 함께 표시합니다. 이 실행은 SFT 한 단계만 학습합니다.
+
+## 1. 서버 환경과 접근 권한
+
+기존 프로젝트 루트에서 실행하세요. B300 한 장, Python 3.10, 기존 `.venv`, 로컬 `models/Qwen3-VL-8B-Instruct`, `data/mmad/images`, Baseline 평가기와 결과를 사용합니다. 기존 환경의 Transformers, PEFT, CUDA용 PyTorch, Hugging Face Hub, Pillow, SciPy, NumPy, pandas가 필요합니다.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only
+source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0
+export MD_PER_SOURCE=1000
+P=scripts/ad-yk-2027/multidomain.sh
+python -c 'import torch, transformers, peft, huggingface_hub, scipy, numpy, PIL, pandas; assert torch.cuda.is_available() and torch.cuda.is_bf16_supported(); print(torch.cuda.get_device_name(0), transformers.__version__, peft.__version__)'
+```
+
+VISION과 Real-IAD는 접근 승인이 필요한 저장소입니다. 사용할 Hugging Face 계정으로 두 데이터셋의 이용 조건을 수락한 뒤 서버 터미널에서 같은 계정의 읽기 토큰으로 로그인하세요. 토큰은 대화형 입력에 붙여 넣습니다. [VISION 공식 배포](https://huggingface.co/datasets/VISION-Workshop/VISION-Datasets) · [Real-IAD 공식 배포](https://huggingface.co/datasets/Real-IAD/Real-IAD)
+
+```bash
+python -c 'from huggingface_hub import login; login(add_to_git_credential=False)'
+```
+
+## 2. 다운로드부터 비교표까지
+
+한 번에 실행하려면 아래 명령을 씁니다. 다운로드 → 전처리 → SFT → MMAD 평가 → 비교표 순서로 진행합니다. 시작한 터미널에 로그가 보이고 종료되면 프롬프트가 돌아옵니다. 재접속 후 같은 `MD_PER_SOURCE` 값으로 `bash "$P" status`를 실행하면 마지막 단계를 확인할 수 있습니다.
+
+```bash
+bash "$P" run
+```
+
+단계별로 실행하려면 아래 명령을 **위의 `run` 대신** 사용하세요. 다운로드와 학습 중단 시 같은 단계부터 다시 실행할 수 있습니다. 학습은 마지막으로 저장한 체크포인트 이후부터, 평가는 기존 평가기가 저장한 답안 이후부터 이어집니다.
+
+```bash
+bash "$P" download vision &&
+  bash "$P" download realiad &&
+  bash "$P" download mpdd &&
+  bash "$P" prepare &&
+  python -m json.tool "runs/multidomain-sft-cap${MD_PER_SOURCE}-seed17-v1/data/counts.json" &&
+  bash "$P" sft &&
+  bash "$P" eval &&
+  bash "$P" compare
+```
+
+원본과 추출 파일은 `data/multidomain/{vision,realiad,mpdd}`, 어댑터는 실험 폴더의 `sft/final`, MMAD 답안은 `mmad/sft/answers.sqlite`, 최종 표는 `comparison.csv`에 저장합니다. 사내망에서 HTTP 401/403이 뜨면 다운로드 단계에서 표시된 저장소와 계정 승인을 확인하세요. 접근 승인이 있어도 사내 프록시가 파일 호스트를 차단할 수 있습니다.
+
+## 3. 학습에 들어가는 데이터
+
+| 원천 | 코드가 사용하는 배포본과 라벨 | 분할 |
+|---|---|---|
+| VISION | 공식 14개 제품 아카이브의 COCO 박스. 명시적인 결함 박스가 있는 이미지에서 시작하고, crowd·무효 박스 등으로 개수를 정할 수 없는 이미지는 제외 | 배포본의 train/val 유지. 라벨 없는 inference와 박스 없는 이미지는 제외 |
+| Real-IAD | 공식 1024px 배포본, 30개 제품 종류·30,210개 실물·151,050장. 카메라 시점별로 정상 99,721장, 결함 51,329장. 결함 마스크의 8연결 성분에서 박스 추출 | 공식 train과 test에서 감독학습용 외부 코호트를 구성. 같은 실물의 다섯 시점은 같은 분할에 배정 |
+| MPDD | 6개 제품 종류·1,346장. 공식 train 정상 888장, 공식 test 정상 176장·결함 282장. 비어 있지 않은 마스크의 8연결 성분에서 박스 추출 | 공식 train과 test를 외부 감독학습용으로 재분할. 공개 실물 ID가 없어 사진 단위로 배정 |
+
+Real-IAD와 MPDD에서는 고정 시드의 그룹 해시로 약 90%를 학습 후보, 10%를 검증 후보로 정합니다. 이 분할로 얻은 점수는 Real-IAD·MPDD의 공식 테스트 성능으로 보고할 수 없습니다. MPDD는 고정 리비전의 공개 미러에서 SHA-256을 검증합니다. 저자 원본을 쓸 때는 `data/multidomain/mpdd/MPDD/<제품>/`에 추출해도 됩니다. [Real-IAD 프로젝트](https://realiad4ad.github.io/Real-IAD/) · [MPDD 저자 배포처](https://github.com/stepanje/MPDD) · [MPDD 미러](https://huggingface.co/datasets/meksamiao/mpdd/tree/7b6f213b2203f696b7018e8d94033fce6aacb30b)
+
+기본 실행은 출처마다 같은 수의 **서로 다른 검사 이미지**를 뽑습니다. 각 출처의 이미지 수는 1,000장과 가장 작은 출처의 적격 학습 이미지 수 중 작은 값입니다. 정상·결함과 제품 종류를 번갈아 뽑고, 한쪽 표본이 소진되면 나머지를 사용합니다. 검증에는 출처당 최대 300장을 별도로 둡니다. 세 원천의 적격 데이터를 전부 쓰려면 처음부터 `export MD_PER_SOURCE=0`으로 실행하세요. 이 설정은 별도 실험 폴더를 사용하며 출처별 학습량은 서로 다릅니다.
+
+정상 참조가 있을 때는 같은 출처·제품·분할에서 다른 실물 또는 사진을 고릅니다. Real-IAD에서는 같은 카메라로 찍은 정상 실물을 씁니다. VISION에는 이 처리 방식으로 확인한 정상 풀이 없어 검사 이미지만 입력합니다. 두 번째 이미지 유무가 정답을 직접 알려주지 않도록 전체 분할에서 정상·결함별 참조 제공 비율을 맞춥니다(정수 반올림 차이 허용). 사용한 이미지의 파일 바이트를 MMAD 이미지 트리와 대조합니다. 재인코딩되거나 다른 각도로 촬영된 중복까지 검출하는 검사는 아닙니다.
+
+## 4. 학습량과 평가
+
+한 이미지에 결함 유무, 주석 영역 수, 가장 큰 박스 중심의 3×3 격자 위치 중 한 문항을 배정합니다. 마스크에서 얻은 ‘영역 수’는 연결 성분 수입니다. 한 epoch에 이미지당 한 문항을 쓰고, 세 예시 중 하나에는 정답 문자만, 나머지에는 근거와 정답을 출력하도록 학습합니다. 정상 근거는 빈 값, 결함 근거는 최대 세 박스입니다. 전체 학습량은 최대 3,000문항과 1,500회 업데이트입니다(기본 예산). Qwen 언어 어텐션에 LoRA rank 16, 학습률 5e-5, 업데이트당 2문항, bfloat16, 시드 17을 사용합니다.
+
+정확한 학습량은 전처리 후 `data/counts.json`의 `sft_qa`와 `splits.train`에서 확인하세요. 파일에는 출처별 적격·선택 이미지 수, 정상/결함 수, 참조를 받은 정상/결함 수, 문항 유형, 검사한 MMAD 파일 수도 기록됩니다. 결과를 논문에 기재할 때는 원본 사진 수와 실제 SFT 문항 수를 구분하세요.
+
+평가는 기존 Baseline의 평가기 해시와 설정에 맞춰 **검사 이미지 8,366장, 39,670문항**을 풉니다. 비교표는 문항 식별자와 정답까지 서로 일치하는지 확인한 뒤 작성합니다. 비교할 값은 MMAD 7개 과제 평균, 결함 유무, 결함 위치, 전체 정답률이며, 이미 완료한 Baseline을 다시 추론할 필요는 없습니다.

@@ -27,31 +27,24 @@ finish_pipeline() {
 run_pipeline() {
     mkdir -p "$EXP"
     exec 9>"$EXP/pipeline.lock"
-    flock -n 9 || { echo '실행 잠금을 얻지 못했습니다. experiment.sh status로 확인하세요.' >&2; return 1; }
+    flock -n 9 || { printf '실행 잠금을 얻지 못했습니다. bash %s status로 확인하세요.\n' "$PIPELINE_ENTRY" >&2; return 1; }
     pipeline_log=${AD_YK_PIPELINE_LOG:--}
     pipeline_stage='실행 환경 확인'
     trap 'finish_pipeline "$?"' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     pipeline_step '실행 환경 확인' check_environment
-    pipeline_step 'Tianchi 데이터 전처리' prepare
-    pipeline_step 'Tianchi SFT 학습' train sft
-    pipeline_step 'Tianchi SFT + GRPO 학습' train grpo
-    pipeline_step 'Tianchi SFT + Evidence-Aware GRPO 학습' train evidence-aware-grpo
-    pipeline_step 'Tianchi SFT MMAD 평가' evaluate sft
-    pipeline_step 'Tianchi SFT + GRPO MMAD 평가' evaluate grpo
-    pipeline_step 'Tianchi SFT + Evidence-Aware GRPO MMAD 평가' evaluate evidence-aware-grpo
-    pipeline_step 'MMAD 비교표 작성' compare
+    pipeline_stages
 }
 
 launch_and_follow() {
     local log worker code=0
     mkdir -p "$EXP/logs"
     log=$(mktemp "$EXP/logs/pipeline-XXXXXXXX.log")
-    AD_YK_PIPELINE_LOG="$log" nohup bash "$P/experiment.sh" all </dev/null >"$log" 2>&1 &
+    AD_YK_PIPELINE_LOG="$log" nohup bash "$PIPELINE_ENTRY" all </dev/null >"$log" 2>&1 &
     worker=$!
     printf '실행 로그: %s\n실험이 끝나면 이 화면도 자동으로 종료됩니다.\n' "$log"
-    trap 'echo "로그 보기를 종료합니다. 실행 상태는 experiment.sh status로 확인하세요."; exit 130' INT
+    trap 'printf "로그 보기를 종료합니다. 실행 상태는 bash %s status로 확인하세요.\n" "$PIPELINE_ENTRY"; exit 130' INT
     tail -n +1 -f --pid="$worker" -- "$log"
     wait "$worker" || code=$?
     if (( code != 0 )); then

@@ -12,6 +12,7 @@ case "${1:-help}" in
 esac
 
 P=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PIPELINE_ENTRY="$P/experiment.sh"
 cd -- "${AD_YK_PROJECT_ROOT:-$P/../..}"
 ROOT=$PWD
 PY="$ROOT/.venv/bin/python"
@@ -167,6 +168,17 @@ gap = table.at[evidence_aware_grpo, score] - table.at[standard_grpo, score]
 print(f"Evidence-Aware GRPO − GRPO (MMAD 평균): {gap:+.2f}%p")
 print(f"과제별 점수와 전체 정답률: {exp / 'comparison.csv'}")
 PY
+}
+
+pipeline_stages() {
+    pipeline_step 'Tianchi 데이터 전처리' prepare
+    pipeline_step 'Tianchi SFT 학습' train sft
+    pipeline_step 'Tianchi SFT + GRPO 학습' train grpo
+    pipeline_step 'Tianchi SFT + Evidence-Aware GRPO 학습' train evidence-aware-grpo
+    pipeline_step 'Tianchi SFT MMAD 평가' evaluate sft
+    pipeline_step 'Tianchi SFT + GRPO MMAD 평가' evaluate grpo
+    pipeline_step 'Tianchi SFT + Evidence-Aware GRPO MMAD 평가' evaluate evidence-aware-grpo
+    pipeline_step 'MMAD 비교표 작성' compare
 }
 
 case "$1" in
