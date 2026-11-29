@@ -1,12 +1,15 @@
 # ad-yk-2027
 
-Tianchi Fabric 결함 박스로 Qwen3-VL-8B-Instruct를 학습하고 MMAD 39,670문항에서 세 어댑터를 비교합니다. 일반 GRPO와 evidence-aware GRPO는 같은 SFT 체크포인트에서 각각 시작합니다.
+Tianchi Fabric의 결함 박스로 Qwen3-VL-8B-Instruct를 학습한 뒤 MMAD 39,670문항에서 성능을 비교합니다. 기준 모델(Baseline) 하나와 학습한 어댑터 세 개를 같은 문항으로 평가합니다.
 
-| 실험 | 초기 모델 | 학습 신호 |
-|---|---|---|
-| `sft` | 기본 Qwen3-VL-8B-Instruct | Tianchi 정답 선택지와 결함 박스 |
-| `plain` | `sft/final` | 정답·형식 보상에 대한 그룹 상대 이점 |
-| `evidence` | `sft/final` | 같은 보상에 더해, 고정 Qwen 8B가 개별 박스를 판정하여 근거 토큰에 적용할 이점의 부호를 결정 |
+| 비교표의 모델·학습 방법 | 학습 내용 |
+|---|---|
+| Qwen3-VL-8B-Instruct (Baseline) | 공개 모델을 그대로 평가해 비교 기준을 잡습니다. |
+| Tianchi SFT | 원단 이미지와 정상 참조 이미지를 보고 정답 선택지와 결함 박스를 출력하도록 지도 미세조정(SFT)합니다. |
+| Tianchi SFT + GRPO | Tianchi SFT 체크포인트에서 일반 GRPO(Standard GRPO)를 시작합니다. 같은 문항에 답을 여러 개 생성하고 정답 여부와 출력 형식으로 채점합니다. 한 응답 안의 모든 토큰에 같은 상대 점수를 적용합니다. |
+| Tianchi SFT + Evidence-Aware GRPO | 동일한 Tianchi SFT 체크포인트에서 별도로 시작합니다. 같은 방식으로 응답을 채점하되, 검증 모델이 각 박스 안에 결함이 보이는지 판정합니다. 그 판정에 따라 박스를 나타내는 토큰의 학습 신호를 조절합니다. |
+
+두 GRPO(Group Relative Policy Optimization) 실험은 같은 Tianchi SFT 체크포인트에서 각각 시작합니다. 두 모델의 MMAD 평균을 비교하면 결함 박스를 따로 검증하는 방식이 이 실험에서 어떤 차이를 냈는지 알 수 있습니다. 이 비교는 RsEvi 논문의 실험 구성을 산업용 데이터에 적용한 것입니다. [RsEvi 논문 3.3절](https://aclanthology.org/2026.emnlp-main.2269.pdf#page=4) · [표 5](https://aclanthology.org/2026.emnlp-main.2269.pdf#page=8)
 
 ## 준비
 
@@ -25,7 +28,7 @@ Tianchi Fabric 결함 박스로 Qwen3-VL-8B-Instruct를 학습하고 MMAD 39,670
 
 ## 우분투에서 실행
 
-프로젝트 루트에서 다음 명령을 실행합니다.
+처음 실행할 때는 프로젝트 루트에서 저장소를 복제하고 세 어댑터를 순서대로 학습합니다.
 
 ```bash
 git clone https://github.com/youn720lee/ad-yk-2027.git scripts/ad-yk-2027
@@ -35,25 +38,37 @@ P=scripts/ad-yk-2027/experiment.sh
 
 bash "$P" prepare
 bash "$P" sft
-bash "$P" plain
-bash "$P" evidence
+bash "$P" grpo
+bash "$P" evidence-aware-grpo
 ```
 
 `prepare`는 과거 Tianchi 실행 폴더가 하나면 자동으로 선택합니다. 여러 개가 있으면 출력된 목록에서 원하는 `train.jsonl`의 경로를 `TIANCHI_TRAIN_MANIFEST`로 지정한 후 다시 실행하세요. 저장소를 프로젝트 바깥에 복제한 경우 `AD_YK_PROJECT_ROOT`에 기존 프로젝트의 절대 경로를 지정합니다.
 
-## 평가
+## MMAD 평가와 비교표
 
 ```bash
-for mode in sft plain evidence; do
-  bash "$P" eval "$mode" || break
-done
-bash "$P" compare
-cat runs/tianchi-rsevi-ablation-v1/comparison.csv
+bash "$P" eval sft &&
+  bash "$P" eval grpo &&
+  bash "$P" eval evidence-aware-grpo &&
+  bash "$P" compare
 ```
 
-`compare`는 일곱 과제 평균, 전체 정답률, 해석할 수 없는 답안 수, 모델별 문항 수를 출력합니다. 최종 비교는 같은 SFT에서 시작한 `evidence`와 `plain` 사이의 점수 차이(%p)입니다. 기존 평가기의 SHA-256과 기본 모델 실행 기록이 일치해야 어댑터 평가가 시작됩니다.
+어댑터 평가를 시작할 때 평가기 파일의 SHA-256이 Baseline 평가 기록과 일치하는지 확인합니다. `compare`는 네 모델의 결과를 `runs/tianchi-rsevi-ablation-v1/comparison.csv`에 저장합니다. MMAD 평균은 일곱 과제 점수의 평균이고, 전체 정답률은 39,670문항 중 맞힌 비율입니다. 표에는 답을 판독할 수 없었던 문항 수도 표시합니다.
 
-처음부터 전처리, 세 모델 학습, 세 번의 MMAD 평가와 결과표 생성을 차례로 실행하는 명령은 다음과 같습니다.
+터미널의 `Baseline 대비 MMAD 평균 차이 (%p)`는 CSV에서 `MMAD Average Difference from Baseline (pp)`로 표기합니다. 해당 모델의 MMAD 평균에서 Baseline의 평균을 뺀 값입니다. 예를 들어 Baseline이 70.00%, 비교 모델이 72.00%라면 차이는 +2.00%p(퍼센트포인트)입니다. 음수이면 Baseline보다 점수가 낮습니다. 근거 검증의 효과를 볼 때는 **Tianchi SFT + Evidence-Aware GRPO의 MMAD 평균에서 Tianchi SFT + GRPO의 평균을 뺍니다**.
+
+### 이전 버전에서 평가를 마친 경우
+
+기존 학습이나 평가가 진행 중이면 완료될 때까지 기다려 주세요. 네 모델의 MMAD 평가가 모두 끝났다면 프로젝트 루트에서 아래 명령만 실행하면 됩니다. 기존 평가 결과를 읽어 새 이름으로 비교표를 다시 만듭니다.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only &&
+  bash scripts/ad-yk-2027/experiment.sh compare
+```
+
+## 전체 실험을 한 번에 실행
+
+아래 명령은 전처리부터 세 어댑터 학습, MMAD 평가와 비교표 작성까지 순서대로 실행합니다.
 
 ```bash
 mkdir -p runs/tianchi-rsevi-ablation-v1
@@ -62,8 +77,10 @@ nohup bash scripts/ad-yk-2027/experiment.sh all \
 tail -f runs/tianchi-rsevi-ablation-v1/pipeline.log
 ```
 
-근거 박스 자체를 점검하려면 `bash "$P" val evidence`를 실행합니다. 학습에 사용하지 않은 Tianchi 검증 무늬 4개에 대해 정답 박스와 IoU 0.5 이상 겹친 예측, 정상 원단에 박스를 표시한 비율, 형식 오류를 `runs/tianchi-rsevi-ablation-v1/validation/evidence/metrics.json`에 기록합니다. 같은 명령에 `base`, `sft`, `plain`을 지정하면 해당 모델을 검사합니다.
+## Tianchi 근거 박스 검증
 
-## 방법
+`bash "$P" val evidence-aware-grpo`는 학습에서 제외한 원단 무늬 4개로 근거 박스를 검사합니다. 정답 박스와 IoU 0.5 이상 겹친 예측, 정상 원단에 박스를 표시한 비율, 출력 형식 오류를 집계합니다. 새로 실행하면 `runs/tianchi-rsevi-ablation-v1/validation/evidence-aware-grpo/metrics.json`에서 결과를 볼 수 있습니다. `baseline`, `sft`, `grpo`도 같은 명령으로 검사할 수 있습니다.
 
-두 GRPO 분기는 같은 문항 순서, 난수 시드, 보상식(정답 0.9, 형식 0.1)과 2,048개 응답의 학습 예산을 사용합니다. `evidence` 분기는 생성한 박스 주변을 잘라 고정한 Qwen3-VL-8B-Instruct에 보여줍니다. 검증기가 지지한 근거에는 음의 이점을, 지지하지 않은 근거에는 양의 이점을 차단합니다. 일반 토큰은 응답 단위의 이점을 유지합니다. 원 논문의 방법을 산업용 데이터와 단일 GPU에 맞춰 구현했습니다. [RsEvi 논문](https://aclanthology.org/2026.emnlp-main.2269/)
+## 학습 세부 설정
+
+두 GRPO 실험은 문항 순서와 난수 시드가 같고 각각 응답 2,048개로 학습합니다. 응답당 보상은 정답 여부(0.9)와 형식 준수 여부(0.1)로 계산합니다. Evidence-Aware GRPO에서는 고정된 Qwen3-VL-8B-Instruct가 모델이 그린 박스와 주변 이미지를 보고 결함이 있는지 판정합니다. 검증기가 결함을 확인한 박스에는 음의 학습 신호를 차단하고 결함이 없다고 판정한 박스에는 양의 신호를 차단합니다. 나머지 토큰에는 응답 전체의 상대 점수를 그대로 적용합니다.
