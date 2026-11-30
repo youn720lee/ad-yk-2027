@@ -65,3 +65,59 @@ Real-IAD와 MPDD에서는 고정 시드의 그룹 해시로 약 90%를 학습 �
 정확한 학습량은 전처리 후 `data/counts.json`의 `sft_qa`와 `splits.train`에서 확인하세요. 파일에는 출처별 적격·선택 이미지 수, 정상/결함 수, 참조를 받은 정상/결함 수, 문항 유형, 검사한 MMAD 파일 수도 기록됩니다. 결과를 논문에 기재할 때는 원본 사진 수와 실제 SFT 문항 수를 구분하세요.
 
 평가는 기존 Baseline의 평가기 해시와 설정에 맞춰 **검사 이미지 8,366장, 39,670문항**을 풉니다. 비교표는 문항 식별자와 정답까지 서로 일치하는지 확인한 뒤 작성합니다. 비교할 값은 MMAD 7개 과제 평균, 결함 유무, 결함 위치, 전체 정답률이며, 이미 완료한 Baseline을 다시 추론할 필요는 없습니다.
+
+## 5. 완료한 Multi-domain SFT에서 세 가지 GRPO 학습
+
+세 방법 모두 `runs/multidomain-sft-cap1000-seed17-v1/sft/final`과 해당 SFT의 원래 `data/train.jsonl`을 읽습니다. 각 방법의 학습 결과는 별도 디렉터리에 저장합니다. 학습에는 VISION·Real-IAD·MPDD만, 최종 문답 평가에는 기존 MMAD 39,670문항을 사용합니다.
+
+| 비교표에 표시할 방법 | 실행 인수 | 학습 신호 |
+|---|---|---|
+| Multi-domain SFT + GRPO | `grpo` | 정답 0.9, 형식 0.1의 응답 단위 보상 |
+| Multi-domain SFT + GRPO (Response-Level Box Reward) | `response-level-box-grpo` | 같은 응답 보상에 박스 점수의 0.25배를 추가 |
+| Multi-domain SFT + Evidence-Aware GRPO | `evidence-aware-grpo` | 정답·형식 보상을 유지하고 박스 검증 결과와 학습 방향이 충돌하는 좌표 토큰의 업데이트를 차단 |
+
+박스 검증에는 LoRA를 잠시 끈 고정 Qwen을 사용합니다. 올바른 형식으로 출력한 박스마다 검사 이미지의 해당 영역을 잘라 결함이 보이는지 판정합니다. 응답 단위 박스 점수는 (지지된 박스 수 − 기각된 박스 수) / 제안한 박스 수입니다. 박스가 없거나 형식이 틀리면 추가 점수는 0입니다. 판독하지 못한 박스는 분자에 0으로 반영합니다. 두 검증 조건은 같은 판정 규칙을 사용합니다. 기존 SFT와 같이 최대 세 박스를 요청합니다.
+
+### 서버에서 실행하기
+
+1. 기존 저장소와 환경을 열고 학습·평가에 쓸 파일을 확인합니다.
+
+```bash
+# emnlp2027 프로젝트 루트에서 실행
+git -C scripts/ad-yk-2027 pull --ff-only origin main
+source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 MD_PER_SOURCE=1000 MD_GRPO_STEPS=128 MD_GRPO_SEED=17
+P=scripts/ad-yk-2027/multidomain_grpo.sh
+bash "$P" check
+```
+
+2. 세 방법을 순차 학습한 뒤 각 최종 어댑터로 MMAD 전체를 평가합니다. 학습 시드 17, 방법당 128스텝, 스텝당 2개 문항, 문항당 응답 8개, 응답당 최대 생성 길이 160토큰, 학습률 1e-6입니다. 각 방법에 같은 순서로 256개 문항을 제시해 총 2,048개 응답을 생성하는 예산입니다. 16스텝마다 어댑터와 옵티마이저 상태를 저장합니다.
+
+```bash
+bash "$P" run
+```
+
+3. 실제로 끝났는지와 결과 파일을 확인합니다. 다른 터미널에서 보려면 1번의 작업 경로와 환경 변수를 동일하게 설정하세요. 연결이 끊기면 먼저 `status`를 확인합니다. 실패·중단 후 같은 설정으로 `run`을 다시 실행하면 저장한 학습 단계·MMAD 답안에서 이어갑니다.
+
+```bash
+bash "$P" status
+OUT="runs/multidomain-grpo-cap${MD_PER_SOURCE}-steps${MD_GRPO_STEPS}-seed${MD_GRPO_SEED}-v1"
+cat "$OUT/comparison.csv"
+```
+
+한 단계씩 실행할 때는 2번의 `run` 대신 다음 순서를 사용합니다.
+
+```bash
+(
+    set -e
+    for arm in grpo response-level-box-grpo evidence-aware-grpo; do
+        bash "$P" train "$arm"
+    done
+    for arm in grpo response-level-box-grpo evidence-aware-grpo; do
+        bash "$P" eval "$arm"
+    done
+    bash "$P" compare
+)
+```
+
+기존 Qwen baseline과 Multi-domain SFT의 MMAD 답안을 재사용합니다. 비교표에는 두 모델과 세 GRPO 모델의 과제별 점수, MMAD 평균, 전체 정답률, 무효 답안 수가 들어갑니다. 실행 로그는 `$OUT/logs/`, 각 모델의 학습 요약은 `$OUT/<실행 인수>/diagnostics.json`, 스텝별 통계는 `$OUT/<실행 인수>/metrics/`에 남습니다. 특히 두 검증 모델의 `grade_sums`에서 실제로 판독한 박스 수를, 토큰별 학습 모델의 `total_masked_tokens`에서 학습 방향을 조절한 토큰 수를 확인할 수 있습니다.

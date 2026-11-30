@@ -2,6 +2,8 @@
 
 VISION, Real-IAD, MPDD로 Qwen3-VL-8B-Instruct를 새로 학습하고 기존 MMAD 39,670문항에서 비교하는 절차는 [Multi-domain SFT 실행 안내](MULTIDOMAIN.md)에 있습니다.
 
+완료된 Multi-domain SFT에서 GRPO 세 방법을 각각 학습하고 MMAD에서 비교하려면 [B300 한 장용 GRPO 실행 안내](MULTIDOMAIN.md#5-완료한-multi-domain-sft에서-세-가지-grpo-학습)를 따르세요.
+
 Tianchi Fabric의 결함 박스로 Qwen3-VL-8B-Instruct를 학습한 뒤 MMAD 39,670문항에서 성능을 비교합니다. 기준 모델(Baseline) 하나와 학습한 어댑터 세 개를 같은 문항으로 평가합니다.
 
 | 비교표의 모델·학습 방법 | 학습 내용 |
