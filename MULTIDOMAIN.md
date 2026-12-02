@@ -121,3 +121,42 @@ cat "$OUT/comparison.csv"
 ```
 
 기존 Qwen baseline과 Multi-domain SFT의 MMAD 답안을 재사용합니다. 비교표에는 두 모델과 세 GRPO 모델의 과제별 점수, MMAD 평균, 전체 정답률, 무효 답안 수가 들어갑니다. 실행 로그는 `$OUT/logs/`, 각 모델의 학습 요약은 `$OUT/<실행 인수>/diagnostics.json`, 스텝별 통계는 `$OUT/<실행 인수>/metrics/`에 남습니다. 특히 두 검증 모델의 `grade_sums`에서 실제로 판독한 박스 수를, 토큰별 학습 모델의 `total_masked_tokens`에서 학습 방향을 조절한 토큰 수를 확인할 수 있습니다.
+
+## 6. 불량 유형과 외형 묘사를 위한 GRPO 실험
+
+두 실험 모두 같은 Multi-domain SFT 체크포인트에서 시작합니다. 준비 단계에서 기존 학습 이미지 안의 불량 영역과 비교 후보를 고릅니다. 같은 문항과 같은 수의 응답을 사용하며, 두 번째 실험에서는 생성된 외형 묘사로 후보 중 원래 영역을 찾아가는 보상을 추가합니다. 정확성 보상만 쓰는 첫 번째 실험과 비교하면 영역을 다시 찾는 보상의 효과를 측정할 수 있습니다. 기존 세 GRPO 실험과는 문항과 학습 표본이 달라집니다.
+
+```bash
+# emnlp2027 프로젝트 루트에서 실행
+git -C scripts/ad-yk-2027 pull --ff-only origin main
+source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 MD_PER_SOURCE=1000 MD_GRPO_STEPS=128 MD_GRPO_SEED=17
+P=scripts/ad-yk-2027/morphology_grpo.sh
+bash "$P" run
+```
+
+`run`은 전처리, 입력 검증, 두 어댑터의 학습과 MMAD 39,670문항 평가, 비교표 작성까지 순서대로 실행합니다. 터미널 연결이 끊겼다면 동일한 환경에서 `bash "$P" status`로 단계를 확인하세요. 한 단계씩 실행하려면 위의 `run` 대신 다음 명령을 사용합니다.
+
+```bash
+(
+    set -e
+    bash "$P" prepare
+    bash "$P" check
+    for arm in morphology-correctness-grpo morphology-cycle-grpo; do
+        bash "$P" train "$arm"
+    done
+    for arm in morphology-correctness-grpo morphology-cycle-grpo; do
+        bash "$P" eval "$arm"
+    done
+    bash "$P" compare
+)
+OUT="runs/morphology-grpo-cap${MD_PER_SOURCE}-steps${MD_GRPO_STEPS}-seed${MD_GRPO_SEED}-v1"
+cat "$OUT/data/counts.json"
+cat "$OUT/comparison.csv"
+```
+
+표의 `Morphology Correctness` 행은 정확성 보상만 사용한 대조군입니다. `Morphology Correctness + Region Retrieval` 행은 영역을 다시 찾는 보상을 더한 모델입니다. 비교기는 기존 Qwen과 SFT의 MMAD 결과를 읽고, 같은 설정의 과거 GRPO 실험에서 평가 기록을 확인할 수 있는 행도 표에 담습니다. 두 새 실험의 출발 체크포인트, 학습 데이터, 학습 설정과 각 평가의 문항·정답을 대조합니다. 최종 표에서는 전체 평균과 함께 `Defect Classification`과 `Defect Description` 열을 확인하세요. MMAD의 두 열은 객관식 정답률입니다.
+
+현재 모델은 원본 마스크에서 판독할 수 있는 두 속성을 학습합니다. `shape`는 한 축으로 길쭉한지 두 축의 퍼짐이 비슷한지, `orientation`은 장축이 수평·수직·대각선 중 어디에 가까운지 나타냅니다. 유형 레이블이 있고 후보 유형이 두 개 이상일 때만 유형 정확성을 채점합니다. 외형을 측정할 수 없거나 비교할 후보가 없는 표본은 제외하므로 `data/counts.json`에서 출처별 실제 표본 수를 확인하세요. 영역 재식별에는 LoRA를 끈 고정 Qwen에 두 패치를 두 순서로 보여줍니다. 두 번 모두 원래 패치를 골라야 보상을 줍니다. `morphology-cycle-grpo/diagnostics.json`의 `groups_changed_by_cycle`은 이 보상이 후보 응답의 상대적 학습 신호를 바꾼 그룹 수입니다.
+
+VISION 표본에 압축 COCO RLE 마스크가 있고 전처리에서 pycocotools 누락이 표시되면 활성화된 환경에서 `python -m pip install pycocotools`를 실행한 뒤 같은 명령을 다시 실행하세요.

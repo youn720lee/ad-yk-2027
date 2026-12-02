@@ -20,6 +20,11 @@ GRPO_METHODS = {
     "response-level-box-grpo": SFT + " + GRPO (Response-Level Box Reward)",
     "evidence-aware-grpo": SFT + " + Evidence-Aware GRPO",
 }
+MORPHOLOGY_METHODS = {
+    "morphology-correctness-grpo": SFT + " + GRPO (Morphology Correctness)",
+    "morphology-cycle-grpo": SFT + " + GRPO (Morphology Correctness + Region Retrieval)",
+}
+ALL_GRPO_METHODS = {**GRPO_METHODS, **MORPHOLOGY_METHODS}
 TASKS = ("Anomaly Detection", "Defect Analysis", "Defect Classification", "Defect Description",
          "Defect Localization", "Object Analysis", "Object Classification")
 SOURCES = {"GoodsAD", "MVTec-AD", "MVTec-LOCO", "VisA"}
@@ -140,13 +145,13 @@ def read_run(directory, is_baseline, *, adapter=None, reference=None, strict=Fal
     return row, settings, columns, gold_by_key
 
 
-def check_training_runs(sft, grpo):
+def check_training_runs(sft, grpo, arms=GRPO_METHODS, *, morphology=False):
     files = evaluate_adapter.adapter_files(sft / "sft" / "final")
     weights = files.get("adapter_model.safetensors") or files.get("adapter_model.bin")
     if not weights:
         raise ValueError("Missing the common SFT adapter weights used by the GRPO trainer")
     reference = None
-    for arm in GRPO_METHODS:
+    for arm in arms:
         path = grpo / arm / "run.json"
         saved = json.loads(path.read_text(encoding="utf-8"))
         args = dict(saved["args"])
@@ -155,18 +160,22 @@ def check_training_runs(sft, grpo):
         args.pop("out")
         if saved["sft_config_sha256"] != files["adapter_config.json"] or saved["sft_weights_sha256"] != weights:
             raise ValueError(f"Training began from a different SFT checkpoint: {path}")
-        settings = {key: saved[key] for key in ("data_sha256", "code", "versions", "box_reward_weight")}
+        extra = "morphology_data_sha256" if morphology else "box_reward_weight"
+        settings = {key: saved[key] for key in ("data_sha256", "code", "versions", extra)}
         settings["args"] = args
         if reference is not None and settings != reference:
             raise ValueError(f"GRPO training manifest, code, environment or hyperparameters differ: {path}")
         reference = settings
 
 
-def compare(exp, baseline, tianchi=None, *, grpo_exp=None, check_sft=False, check_arm=None, record_arm=None,
+def compare(exp, baseline, tianchi=None, *, grpo_exp=None, morphology_exp=None, check_sft=False,
+            check_arm=None, record_arm=None,
             evaluator=Path("scripts/mmad/evaluate_full_qwen.py")):
-    strict = grpo_exp is not None or check_sft
-    if grpo_exp is not None and grpo_exp.resolve() in {exp.resolve(), baseline.resolve()}:
-        raise ValueError("Use a separate output directory for Multi-domain GRPO")
+    roots = [path.resolve() for path in (exp, baseline, grpo_exp, morphology_exp) if path is not None]
+    if len(roots) != len(set(roots)):
+        raise ValueError("Use separate directories for the baseline, SFT and GRPO experiments")
+    output = morphology_exp or grpo_exp or exp
+    strict = morphology_exp is not None or grpo_exp is not None or check_sft
     if strict:
         evaluate_adapter.baseline_settings((baseline / "answers.sqlite").resolve(strict=True), evaluator)
     base_row, *reference = read_run(baseline, True, strict=strict)
@@ -175,48 +184,67 @@ def compare(exp, baseline, tianchi=None, *, grpo_exp=None, check_sft=False, chec
     if tianchi is not None:
         methods["Tianchi SFT"] = (tianchi, None)
     methods[SFT] = (exp / "mmad" / "sft", exp / "sft" / "final" if strict else None)
-    if grpo_exp is not None:
-        selected = check_arm or record_arm
-        arms = [selected] if selected else GRPO_METHODS
-        for arm in arms:
-            methods[GRPO_METHODS[arm]] = (grpo_exp / "mmad" / arm, grpo_exp / arm / "final")
+    selected = check_arm or record_arm
+    included = {}
+    for directory, family in ((grpo_exp, GRPO_METHODS), (morphology_exp, MORPHOLOGY_METHODS)):
+        if directory is None:
+            continue
+        arms = []
+        for arm, label in family.items():
+            if selected and arm != selected:
+                continue
+            result = directory / "mmad" / arm
+            # An older run is context for the paired morphology study. Only publish
+            # completed arms whose evaluation fingerprints can be checked.
+            if not selected and morphology_exp is not None and family is GRPO_METHODS:
+                if not (result / "evaluation_receipt.json").is_file():
+                    print(f"[기존 비교에서 제외] {label}: 완료된 평가 기록 없음", flush=True)
+                    continue
+            methods[label] = (result, directory / arm / "final")
+            arms.append(arm)
+        included[directory] = arms
     for method, (directory, adapter) in methods.items():
         try:
             receipt = None
-            if grpo_exp is not None and method in GRPO_METHODS.values():
+            if method in ALL_GRPO_METHODS.values():
                 receipt = "record" if record_arm else "verify"
             row, *_ = read_run(directory, False, adapter=adapter, strict=strict, reference=reference,
                                receipt=receipt)
         except IncompleteEvaluation as exc:
-            if check_arm and method == GRPO_METHODS[check_arm]:
+            if check_arm and method == ALL_GRPO_METHODS[check_arm]:
                 print(exc, flush=True)
                 raise SystemExit(3)
             raise ValueError(str(exc)) from exc
         rows[method] = row
     if record_arm or check_arm or check_sft:
-        method = GRPO_METHODS[record_arm or check_arm] if record_arm or check_arm else SFT
+        method = ALL_GRPO_METHODS[record_arm or check_arm] if record_arm or check_arm else SFT
         print(f"[검증 완료] {method}: 39,670문항, 8,366장", flush=True)
         return
-    if grpo_exp is not None:
-        check_training_runs(exp, grpo_exp)
+    for directory, arms in included.items():
+        if arms:
+            check_training_runs(exp, directory, arms, morphology=directory == morphology_exp)
     table = pd.DataFrame.from_dict(rows, orient="index").rename_axis("Method")
     score = "MMAD Average (%)"
     difference = "MMAD Average Difference from Baseline (pp)"
     table[difference] = table[score] - table.at[BASELINE, score]
-    if grpo_exp is not None:
+    if morphology_exp is not None or grpo_exp is not None:
         table["MMAD Average Difference from SFT (pp)"] = table[score] - table.at[SFT, score]
-    destination = (grpo_exp if grpo_exp is not None else exp) / "comparison.csv"
+    destination = output / "comparison.csv"
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         stage = Path(temp) / "comparison.csv"
         table.to_csv(stage, float_format="%.6f")
         os.replace(stage, destination)
     print(table[[score, difference, "Overall accuracy (%)", "Invalid answers", "Questions"]].to_string(
         formatters={score: "{:.2f}".format, difference: "{:+.2f}".format, "Overall accuracy (%)": "{:.2f}".format}))
-    if grpo_exp is not None:
-        response = GRPO_METHODS["response-level-box-grpo"]
-        evidence = GRPO_METHODS["evidence-aware-grpo"]
+    response = GRPO_METHODS["response-level-box-grpo"]
+    evidence = GRPO_METHODS["evidence-aware-grpo"]
+    if response in rows and evidence in rows:
         print(f"Evidence-Aware GRPO − GRPO (Response-Level Box Reward): "
               f"{table.at[evidence, score] - table.at[response, score]:+.2f} pp")
+    if morphology_exp is not None:
+        control, cycle = MORPHOLOGY_METHODS.values()
+        for metric in ("Defect Classification", "Defect Description", score):
+            print(f"Region retrieval effect ({metric}): {table.at[cycle, metric] - table.at[control, metric]:+.2f} pp")
     print(f"과제별 점수와 전체 비교표: {destination}")
 
 
@@ -227,15 +255,20 @@ if __name__ == "__main__":
     parser.add_argument("--tianchi", type=Path, help="Optional completed Tianchi SFT MMAD evaluation directory")
     parser.add_argument("--grpo-exp", type=Path, help="Separate experiment directory for the three GRPO arms")
     parser.add_argument("--evaluator", type=Path, default=Path("scripts/mmad/evaluate_full_qwen.py"))
+    parser.add_argument("--morphology-exp", type=Path, help="Paired morphology GRPO experiment directory")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--check-sft", action="store_true", help="Verify the baseline and completed SFT on CPU")
-    checks.add_argument("--check-arm", choices=GRPO_METHODS, help="Exit 0 when valid, 3 when evaluation must continue")
-    checks.add_argument("--record-arm", choices=GRPO_METHODS,
+    checks.add_argument("--check-arm", choices=ALL_GRPO_METHODS, help="Exit 0 when valid, 3 when evaluation must continue")
+    checks.add_argument("--record-arm", choices=ALL_GRPO_METHODS,
                         help="Record answer and score fingerprints after a successful frozen evaluation")
     args = parser.parse_args()
-    if (args.check_arm or args.record_arm) and not args.grpo_exp:
-        parser.error("--check-arm and --record-arm require --grpo-exp")
-    if args.check_sft and args.grpo_exp:
-        parser.error("Use --check-sft without --grpo-exp")
-    compare(args.exp, args.baseline, args.tianchi, grpo_exp=args.grpo_exp, check_sft=args.check_sft,
+    arm = args.check_arm or args.record_arm
+    if arm in GRPO_METHODS and args.grpo_exp is None:
+        parser.error("The selected arm requires --grpo-exp")
+    if arm in MORPHOLOGY_METHODS and args.morphology_exp is None:
+        parser.error("The selected arm requires --morphology-exp")
+    if args.check_sft and (args.grpo_exp or args.morphology_exp):
+        parser.error("Use --check-sft without GRPO experiments")
+    compare(args.exp, args.baseline, args.tianchi, grpo_exp=args.grpo_exp, morphology_exp=args.morphology_exp,
+            check_sft=args.check_sft,
             check_arm=args.check_arm, record_arm=args.record_arm, evaluator=args.evaluator)
