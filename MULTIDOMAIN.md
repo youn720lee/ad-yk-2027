@@ -160,3 +160,57 @@ cat "$OUT/comparison.csv"
 현재 모델은 원본 마스크에서 판독할 수 있는 두 속성을 학습합니다. `shape`는 한 축으로 길쭉한지 두 축의 퍼짐이 비슷한지, `orientation`은 장축이 수평·수직·대각선 중 어디에 가까운지 나타냅니다. 유형 레이블이 있고 후보 유형이 두 개 이상일 때만 유형 정확성을 채점합니다. 외형을 측정할 수 없거나 비교할 후보가 없는 표본은 제외하므로 `data/counts.json`에서 출처별 실제 표본 수를 확인하세요. 영역 재식별에는 LoRA를 끈 고정 Qwen에 두 패치를 두 순서로 보여줍니다. 두 번 모두 원래 패치를 골라야 보상을 줍니다. `morphology-cycle-grpo/diagnostics.json`의 `groups_changed_by_cycle`은 이 보상이 후보 응답의 상대적 학습 신호를 바꾼 그룹 수입니다.
 
 VISION 표본에 압축 COCO RLE 마스크가 있고 전처리에서 pycocotools 누락이 표시되면 활성화된 환경에서 `python -m pip install pycocotools`를 실행한 뒤 같은 명령을 다시 실행하세요.
+
+
+## 7. 박스 기반 CycleGRPO와 형태 주석 대조군
+
+같은 Multi-domain SFT 어댑터와 같은 학습 표본에서 아래 네 조건을 비교합니다. 기존 두 실험을 마쳤으면 어댑터와 MMAD 답안을 재사용합니다. 기존 실행이 진행 중이면 새 실행기는 해당 실행의 잠금이 풀릴 때까지 기다립니다.
+
+| 실행 인수 | GRPO가 학습하는 신호 |
+| --- | --- |
+| `morphology-correctness-grpo` | 원본 유형 레이블과 마스크에서 얻은 형태·방향에 따른 정확성 |
+| `morphology-annotation-grpo` | 정확성 및 생성된 속성으로 후보 두 개의 마스크 주석을 구별할 수 있는지 |
+| `morphology-cycle-grpo` | 정확성 및 주석으로 후보를 구별한 설명을 읽은 고정 Qwen이 두 제시 순서에서 모두 원래 패치를 고르는지 |
+| `cyclegrpo-box` | 원본 이미지에서 목표 박스를 설명한 뒤 같은 정책이 설명으로 박스를 다시 찾았을 때의 IoU. 설명 생성과 박스 복원을 함께 학습 |
+
+마지막 행은 우리 산업 코호트와 기존 Qwen3-VL-8B SFT 체크포인트에 맞춘 CycleGRPO 비교군입니다. 박스 모델에는 이미지와 목표 박스를 주고, 형태 모델에는 불량 패치와 유형·형태 감독 정보를 줍니다. 네 실험의 표본·스텝·첫 응답 후보 수를 맞춥니다. 박스 방법은 설명 8개 각각에서 박스 응답을 2개 더 생성하므로 모델별 생성량과 GPU 시간은 다릅니다. 이번 실험은 공통 LoRA 어댑터와 기존 토큰별 clipped GRPO 손실을 씁니다. 원 논문의 주 설정은 G=K=6이며 표 8에는 Qwen3-VL-8B 박스 실험이 있습니다. [CycleGRPO 원문](https://arxiv.org/html/2607.11581v2#S4.SS2)
+
+### B300 한 장에서 MMAD 비교
+
+프로젝트 루트에서 실행하세요. `run`은 학습 표본을 준비하고 입력을 확인한 뒤, 필요한 어댑터를 학습하고 각 어댑터를 MMAD 39,670문항에서 평가합니다.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only origin main
+source .venv/bin/activate
+export CUDA_VISIBLE_DEVICES=0 MD_PER_SOURCE=1000 MD_GRPO_STEPS=128 MD_GRPO_SEED=17
+P=scripts/ad-yk-2027/cycle_comparison.sh
+bash "$P" run
+```
+
+다른 터미널에서 같은 경로와 환경 변수로 `bash "$P" status`를 실행하면 현재 단계를 볼 수 있습니다. 결과 파일은 다음 명령으로 확인합니다.
+
+```bash
+OUT=runs/cycle-comparison-cap1000-steps128-seed17-v1
+cat "$OUT/comparison.csv"
+```
+
+단계별 실행은 `prepare`, `check`, `train <실행 인수>`, `eval <실행 인수>`, `compare` 순서입니다. 비교표에는 Qwen baseline과 SFT의 기존 MMAD 점수도 실립니다. 모든 행의 문항 식별자와 정답, 각 어댑터 파일 및 평가기 지문을 대조합니다.
+
+### 같은 불량을 다른 말로 설명했을 때의 평가
+
+검증용 이미지에서 형태를 측정할 수 있는 불량을 골라, 같은 패치를 보면서 원래 설명과 같은 뜻의 표현, 한 속성을 바꾼 설명에 각각 어떻게 응답하는지 검사합니다. 검증 모델은 문장 쌍을 두 순서로 읽고 어떤 진술이 사진과 맞는지 객관식으로 답합니다. 이 점수는 제시된 설명을 판별하는 성능입니다. MMAD 비교를 마친 뒤 같은 환경에서 아래 명령을 실행하세요.
+
+```bash
+bash "$P" review-prepare
+bash "$P" score-draft
+cat "$OUT/language-results/draft/comparison.csv"
+```
+
+`draft`는 자동 생성한 설명 쌍을 쓴 결과입니다. 사람 검수 결과가 필요하면 `$OUT/language/review.tsv`에 저장한 후보 문장과 이미지를 `bash "$P" review`로 터미널에서 검수하고 승인·제외를 기록합니다. 검수가 끝난 뒤 아래 명령을 실행하면 승인한 사례로 여섯 모델을 평가합니다. 표에는 각 모델이 평가한 사례 수와 원본 설명·바꿔 쓴 설명의 판정 결과가 포함됩니다.
+
+```bash
+bash "$P" score-reviewed
+cat "$OUT/language-results/reviewed/comparison.csv"
+```
+
+승인한 사례나 문장을 고친 뒤에는 `score-reviewed`를 다시 실행하세요. 검수표 버전별 예측과 비교표는 `language-results/reviewed/versions/`에 보관하며, `language-results/reviewed/comparison.csv`는 마지막으로 완료한 표입니다.
