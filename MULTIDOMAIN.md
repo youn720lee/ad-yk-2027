@@ -214,3 +214,18 @@ cat "$OUT/language-results/reviewed/comparison.csv"
 ```
 
 승인한 사례나 문장을 고친 뒤에는 `score-reviewed`를 다시 실행하세요. 검수표 버전별 예측과 비교표는 `language-results/reviewed/versions/`에 보관하며, `language-results/reviewed/comparison.csv`는 마지막으로 완료한 표입니다.
+
+
+## 8. 실행 상태 요약과 모델 간 차이의 유의성
+
+아래 두 명령은 읽기 전용입니다. 학습이나 평가를 시작하지 않고 `runs/` 아래 파일을 바꾸지 않습니다. 프로젝트 루트에서 실행하세요.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only origin main
+bash scripts/ad-yk-2027/server_status.sh
+.venv/bin/python scripts/ad-yk-2027/mmad_paired_analysis.py
+```
+
+`server_status.sh`는 두 실행기의 상태와 마지막 로그, 실행 중인 프로세스, 네 방법의 학습 진행과 보상 추이, 모델별 MMAD 답안 수, 저장된 비교표를 한 번에 출력합니다. 다른 설정으로 실행한 실험은 같은 `MD_PER_SOURCE`, `MD_GRPO_STEPS`, `MD_GRPO_SEED`를 지정한 뒤 실행하세요.
+
+`mmad_paired_analysis.py`는 Qwen baseline, SFT, GRPO 일곱 모델의 문항별 답안을 대조합니다. 먼저 모든 모델이 같은 39,670문항과 정답을 갖는지 확인하고, 각 `scores.csv`의 점수를 답안에서 다시 계산해 일치하는지 봅니다. 이어서 모델 쌍마다 한쪽만 맞힌 문항 수와 정확 McNemar 검정의 p값, 과제별 점수와 MMAD 평균 차이의 95% 구간을 출력합니다. 구간은 출처 안에서 이미지를 복원추출하는 부트스트랩 10,000회로 구하며, 한 이미지의 문항은 함께 뽑습니다. 학습 시드는 하나이므로 이 구간에는 시드에 따른 변동이 들어 있지 않습니다. 마지막에는 SFT 전후의 출처별 점수와 답 글자 분포를 보여 줍니다.

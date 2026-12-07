@@ -1,0 +1,382 @@
+"""Paired significance of MMAD score differences between the evaluated models (read-only).
+
+Reads every completed answers.sqlite, checks that all models answered the same questions,
+reproduces each scores.csv, then reports exact McNemar tests and image-level bootstrap
+intervals for the benchmark scores. Prints to stdout and writes nothing.
+"""
+import argparse
+import math
+import os
+import sqlite3
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+TASKS = ["Anomaly Detection", "Defect Analysis", "Defect Classification", "Defect Description",
+         "Defect Localization", "Object Analysis", "Object Classification"]
+ABBR = ["AD", "DA", "DC", "DD", "DL", "OA", "OC"]
+SOURCES = ["GoodsAD", "MVTec-AD", "MVTec-LOCO", "VisA"]
+G1 = "runs/multidomain-grpo-cap1000-steps128-seed17-v1/mmad/"
+G2 = "runs/morphology-grpo-cap1000-steps128-seed17-v1/mmad/"
+G3 = "runs/cycle-comparison-cap1000-steps128-seed17-v1/mmad/"
+MODELS = [
+    ("baseline", "runs/mmad-full-qwen3vl8b-1shot-v1"),
+    ("sft", "runs/multidomain-sft-cap1000-seed17-v1/mmad/sft"),
+    ("grpo", G1 + "grpo"),
+    ("response-level-box-grpo", G1 + "response-level-box-grpo"),
+    ("evidence-aware-grpo", G1 + "evidence-aware-grpo"),
+    ("morphology-correctness-grpo", G2 + "morphology-correctness-grpo"),
+    ("morphology-cycle-grpo", G2 + "morphology-cycle-grpo"),
+    ("morphology-annotation-grpo", G3 + "morphology-annotation-grpo"),
+    ("cyclegrpo-box", G3 + "cyclegrpo-box"),
+]
+GRPO7 = ["grpo", "response-level-box-grpo", "evidence-aware-grpo", "morphology-correctness-grpo",
+         "morphology-cycle-grpo", "morphology-annotation-grpo", "cyclegrpo-box"]
+PAIRS = ([("sft", "baseline")] + [(g, "sft") for g in GRPO7] + [
+    ("morphology-cycle-grpo", "morphology-annotation-grpo"),
+    ("morphology-cycle-grpo", "morphology-correctness-grpo"),
+    ("morphology-annotation-grpo", "morphology-correctness-grpo"),
+    ("cyclegrpo-box", "morphology-cycle-grpo"),
+    ("evidence-aware-grpo", "response-level-box-grpo"),
+    ("evidence-aware-grpo", "grpo"),
+    ("response-level-box-grpo", "grpo"),
+])
+EXPECTED_ROWS = 39670
+B = 10000
+CHUNK = 1000
+SEED = 20271207
+TOL = 0.011
+K = 8  # columns 0..6 = tasks (AD defective or all AD), 7 = AD on normal images
+T0 = time.time()
+
+
+def out(text=""):
+    print(str(text).encode("ascii", "backslashreplace").decode("ascii"))
+
+
+def stop(message):
+    out("!!! STOP: " + message)
+    sys.exit(1)
+
+
+def show(value, width=12):
+    if value is None:
+        return "NULL"
+    text = ascii(value)
+    return text if len(text) <= width else text[:width - 3] + "..'"
+
+
+def fmt_p(p):
+    if p == 0:
+        return "<1e-300"
+    return "%.4f" % p if p >= 1e-4 else "%.1e" % p
+
+
+def mcnemar(b, c):
+    """Exact two-sided McNemar: 2 * P(X <= min(b, c)), X ~ Binomial(b + c, 1/2), capped at 1."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    base = math.lgamma(n + 1)
+    logs = [base - math.lgamma(i + 1) - math.lgamma(n - i + 1) for i in range(k + 1)]
+    top = max(logs)
+    log_tail = top + math.log(sum(math.exp(x - top) for x in logs)) - n * math.log(2.0)
+    return min(1.0, math.exp(log_tail + math.log(2.0)))
+
+
+def source_of(prefix):
+    key = "".join(ch for ch in prefix.lower() if ch.isalnum())
+    if key.startswith("ds"):
+        key = key[2:]
+    return {"mvtec": "MVTec-AD", "mvtecad": "MVTec-AD", "mvtecloco": "MVTec-LOCO",
+            "visa": "VisA", "goodsad": "GoodsAD"}.get(key)
+
+
+def load(rel):
+    db = Path(rel) / "answers.sqlite"
+    if not db.is_file():
+        return None
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        return con.execute("SELECT image, idx, task, gold, pred FROM answers ORDER BY image, idx").fetchall()
+    finally:
+        con.close()
+
+
+def read_csv_table(rel):
+    path = Path(rel) / "scores.csv"
+    try:
+        df = pd.read_csv(path, index_col=0)
+        df.index = [str(i).strip() for i in df.index]
+        df.columns = [str(c).strip() for c in df.columns]
+        return df.loc[SOURCES + ["Average"], TASKS + ["Average"]].astype(float).to_numpy()
+    except Exception as error:
+        return "unreadable %s: %s" % (path, error)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    # Same rule as the shell entry points: $AD_YK_PROJECT_ROOT, otherwise two levels above this file.
+    default_root = os.environ.get("AD_YK_PROJECT_ROOT") or Path(__file__).resolve().parent / ".." / ".."
+    parser.add_argument("--root", type=Path, default=Path(default_root),
+                        help="Project root containing runs/ (default: two levels above this file)")
+    parser.add_argument("--replicates", type=int, default=B, help="Bootstrap replicates")
+    args = parser.parse_args()
+    if args.replicates < 1:
+        parser.error("Use at least one bootstrap replicate")
+    replicates = args.replicates
+    os.chdir(args.root)
+    out("== MMAD paired analysis (read-only) ==")
+    out("root: %s | python %s | numpy %s | pandas %s" % (os.getcwd(), sys.version.split()[0], np.__version__, pd.__version__))
+
+    # ---------- 1. load and integrity ----------
+    names, rows = [], []
+    for name, rel in MODELS:
+        r = load(rel)
+        if r is None:
+            out("WARNING: missing %s/answers.sqlite -> model %s skipped" % (rel, name))
+            continue
+        names.append(name)
+        rows.append(r)
+    if not names or names[0] != "baseline":
+        stop("baseline answers.sqlite is missing")
+    M = len(names)
+    MI = {n: i for i, n in enumerate(names)}
+    base = rows[0]
+    keys0 = [(r[0], r[1]) for r in base]
+    task0 = [r[2] for r in base]
+    gold0 = [r[3] for r in base]
+    counts = sorted(set(len(r) for r in rows))
+    if len(counts) == 1:
+        out("rows: all %d models have %d rows" % (M, counts[0]))
+    else:
+        for i in range(0, M, 3):
+            out("rows: " + " | ".join("%s=%d" % (n, len(r)) for n, r in zip(names[i:i + 3], rows[i:i + 3])))
+    bad = False
+    for n, r in zip(names[1:], rows[1:]):
+        keys = [(x[0], x[1]) for x in r]
+        if keys != keys0:
+            a, b = set(keys0), set(keys)
+            out("INTEGRITY: %s keys differ: only in baseline=%d, only in %s=%d" % (n, len(a - b), n, len(b - a)))
+            bad = True
+            continue
+        dt = sum(1 for x, t in zip(r, task0) if x[2] != t)
+        dg = sum(1 for x, g in zip(r, gold0) if x[3] != g)
+        if dt or dg:
+            out("INTEGRITY: %s has %d task and %d gold mismatches vs baseline" % (n, dt, dg))
+            bad = True
+    if bad:
+        stop("models do not share identical (image, idx, task, gold); nothing else computed")
+    unknown = sorted(set(task0) - set(TASKS))
+    if unknown:
+        stop("unknown task strings: %s" % unknown)
+    Q = len(keys0)
+    images = [k[0] for k in keys0]
+    uimg, img_of_q = np.unique(np.array(images, dtype=object), return_inverse=True)
+    NI = len(uimg)
+    out("integrity: OK, %d models share %d keys over %d images with identical task and gold%s"
+        % (M, Q, NI, "" if Q == EXPECTED_ROWS else " (NOTE: expected %d rows)" % EXPECTED_ROWS))
+
+    prefixes = Counter(str(i).split("/")[0] for i in uimg)
+    mapping = {p: source_of(p) for p in prefixes}
+    out("prefixes: " + " | ".join("%s->%s (%d img)" % (p, mapping[p], c) for p, c in sorted(prefixes.items())))
+    if any(v is None for v in mapping.values()) or sorted(set(mapping.values())) != sorted(SOURCES):
+        stop("image prefixes do not map one-to-one onto the four sources %s" % SOURCES)
+    img_src = np.array([SOURCES.index(mapping[str(i).split("/")[0]]) for i in uimg])
+    q_src = img_src[img_of_q]
+    task_id = np.array([TASKS.index(t) for t in task0])
+    is_defect_q = np.array([t.startswith("Defect") for t in task0])
+    defective_a = np.bincount(img_of_q, weights=is_defect_q, minlength=NI) > 0
+    normal_a = ~defective_a
+    normal_b = np.array([any(c.lower() in ("good", "normal") for c in str(i).split("/")) for i in uimg])
+    local = np.zeros(NI, dtype=np.int64)
+    n_src = []
+    for s in range(4):
+        w = np.where(img_src == s)[0]
+        local[w] = np.arange(len(w))
+        n_src.append(len(w))
+    line = []
+    for s in range(4):
+        w = img_src == s
+        line.append("%s %d img (normal a=%d b=%d, agree %d)" % (SOURCES[s], w.sum(), (normal_a & w).sum(),
+                                                               (normal_b & w).sum(), ((normal_a == normal_b) & w).sum()))
+    out("images: " + " | ".join(line[:2]))
+    out("images: " + " | ".join(line[2:]))
+
+    preds = [np.array([x[4] for x in r], dtype=object) for r in rows]
+    gold = np.array(gold0, dtype=object)
+    corr = {
+        "exact": np.array([[p is not None and p == g for p, g in zip(pr, gold0)] for pr in preds], dtype=float),
+        "strip-upper": np.array([[p is not None and str(p).strip().upper() == str(g).strip().upper()
+                                  for p, g in zip(pr, gold0)] for pr in preds], dtype=float),
+    }
+
+    # ---------- per-image count matrices and scoring ----------
+    def build(cfg):
+        ck, rule = cfg
+        cm = corr[ck]
+        col = task_id.copy()
+        if rule in ("a", "b"):
+            nimg = normal_a if rule == "a" else normal_b
+            col[(task_id == 0) & nimg[img_of_q]] = 7
+        Xs = []
+        for s in range(4):
+            sel = q_src == s
+            I = n_src[s]
+            key = local[img_of_q[sel]] * K + col[sel]
+            parts = [np.bincount(key, minlength=I * K).reshape(I, K)]
+            for m in range(M):
+                parts.append(np.bincount(key, weights=cm[m, sel], minlength=I * K).reshape(I, K))
+            Xs.append(np.concatenate(parts, axis=1).astype(np.float64))
+        return Xs
+
+    def score(Ts, balanced):
+        per = []
+        for T in Ts:
+            Nt = T[:, :K]
+            Ct = T[:, K:].reshape(T.shape[0], M, K)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                acc = Ct / Nt[:, None, :]
+            sc = acc[:, :, :7].copy()
+            if balanced:
+                a, d = acc[:, :, 0], acc[:, :, 7]
+                sc[:, :, 0] = np.where(np.isnan(a), d, np.where(np.isnan(d), a, (a + d) / 2))
+            per.append(sc * 100.0)
+        P = np.stack(per, 1)                              # [b, 4, M, 7]
+        srcavg = P.mean(-1)                               # [b, 4, M]
+        metr = np.concatenate([P.mean(1), srcavg.mean(1)[..., None]], -1)  # [b, M, 8]
+        return P, srcavg, metr
+
+    def point_tables(cfg):
+        Xs = build(cfg)
+        P, srcavg, metr = score([X.sum(0, keepdims=True) for X in Xs], cfg[1] in ("a", "b"))
+        tab = np.zeros((M, 5, 8))
+        tab[:, :4, :7] = P[0].transpose(1, 0, 2)
+        tab[:, :4, 7] = srcavg[0].T
+        tab[:, 4, :] = metr[0]
+        return tab
+
+    # ---------- 2. score reproduction ----------
+    csvs = [read_csv_table(rel) for n, rel in MODELS if n in MI]
+    for n, c in zip(names, csvs):
+        if isinstance(c, str):
+            out("WARNING: %s scores.csv %s" % (n, c))
+    configs = [("exact", "a"), ("exact", "b"), ("exact", "c"), ("strip-upper", "a"), ("strip-upper", "b"), ("strip-upper", "c")]
+    rule_txt = {"a": "AD balanced, defective = has a Defect* question", "b": "AD balanced, normal = path has good/normal",
+                "c": "AD plain accuracy"}
+    chosen, tables, tried = None, {}, []
+    for cfg in configs:
+        tables[cfg] = point_tables(cfg)
+        c0 = csvs[0]
+        md = float("inf") if isinstance(c0, str) else float(np.nanmax(np.abs(tables[cfg][0] - c0)))
+        tried.append("%s+%s %.4f" % (cfg[0], cfg[1], md))
+        if md <= TOL:
+            chosen = cfg
+            break
+    out("rule search, max |ours - baseline scores.csv| over 40 cells: " + " | ".join(tried))
+    if chosen is None:
+        chosen = ("exact", "c")
+        out("!" * 100)
+        out("!!! NO RULE REPRODUCES THE BASELINE scores.csv WITHIN %.3f -> FALLING BACK TO exact match + plain AD accuracy" % TOL)
+        out("!" * 100)
+    else:
+        out("chosen: correct = %s match; %s" % (chosen[0], rule_txt[chosen[1]]))
+    tab = tables[chosen]
+    rep = []
+    for m, n in enumerate(names):
+        c = csvs[m]
+        if isinstance(c, str):
+            rep.append("%s: csv unreadable" % n)
+        else:
+            rep.append("%s %.4f (%.2f/%.3f)" % (n, np.nanmax(np.abs(tab[m] - c)), c[4, 7], tab[m, 4, 7]))
+    out("reproduction per model with the chosen rule: max |ours - scores.csv| over 40 cells (MMAD Average csv/ours):")
+    for i in range(0, M, 3):
+        out("  " + " | ".join(rep[i:i + 3]))
+
+    # ---------- 3c. bootstrap ----------
+    t1 = time.time()
+    Xs = build(chosen)
+    balanced = chosen[1] in ("a", "b")
+    point = score([X.sum(0, keepdims=True) for X in Xs], balanced)[2][0]   # [M, 8]
+    rng = np.random.default_rng(SEED)
+    boot = np.empty((replicates, M, 8))
+    for start in range(0, replicates, CHUNK):
+        b = min(CHUNK, replicates - start)
+        Ts = []
+        for X in Xs:
+            I = X.shape[0]
+            draw = rng.integers(0, I, size=(b, I))
+            draw += (np.arange(b, dtype=np.int64) * I)[:, None]
+            W = np.bincount(draw.ravel(), minlength=b * I).reshape(b, I).astype(np.float64)
+            Ts.append(W @ X)
+        boot[start:start + b] = score(Ts, balanced)[2]
+    nan_reps = int(np.isnan(boot).any(axis=(1, 2)).sum())
+    out("bootstrap: %d replicates, images resampled within source, seed %d, %.1fs%s"
+        % (replicates, SEED, time.time() - t1, "" if not nan_reps else ", %d replicates had an empty cell (ignored)" % nan_reps))
+
+    # ---------- 3. pairs ----------
+    out("")
+    out("Per pair 'first - second': diff in pp [95% bootstrap percentile CI]; scores first/second; only1/only2 = questions only")
+    out("the first/second model got right; p = exact two-sided McNemar on those discordant questions.")
+    labels = TASKS + ["MMAD Average"]
+    for pi, (f, s) in enumerate(PAIRS):
+        if f not in MI or s not in MI:
+            out("-- [%d] %s - %s: skipped (model missing)" % (pi + 1, f, s))
+            continue
+        i, j = MI[f], MI[s]
+        cf, cs = corr[chosen[0]][i] > 0, corr[chosen[0]][j] > 0
+        b1, b2 = int((cf & ~cs).sum()), int((~cf & cs).sum())
+        differs = 100.0 * float(np.mean(preds[i] != preds[j]))
+        out("-- [%d] %s - %s | all %d q: only1=%d only2=%d net=%+d p=%s | pred differs on %.2f%%"
+            % (pi + 1, f, s, Q, b1, b2, b1 - b2, fmt_p(mcnemar(b1, b2)), differs))
+        d = boot[:, i, :] - boot[:, j, :]
+        lo = np.nanpercentile(d, 2.5, axis=0)
+        hi = np.nanpercentile(d, 97.5, axis=0)
+        for t in range(8):
+            txt = "   %-21s %+7.3f [%+7.3f,%+7.3f]  %6.2f/%6.2f" % (labels[t], point[i, t] - point[j, t], lo[t], hi[t], point[i, t], point[j, t])
+            if t < 7:
+                w = task_id == t
+                t1c, t2c = int((cf & ~cs & w).sum()), int((~cf & cs & w).sum())
+                txt += "  only1=%5d only2=%5d p=%s" % (t1c, t2c, fmt_p(mcnemar(t1c, t2c)))
+            out(txt)
+
+    # ---------- 4. baseline vs sft ----------
+    if "sft" in MI:
+        ib, isf = MI["baseline"], MI["sft"]
+        rown = SOURCES + ["Average"]
+        for title, g in (("baseline", tab[ib]), ("sft", tab[isf]), ("sft - baseline", tab[isf] - tab[ib])):
+            out("")
+            out("== per-source scores: %s ==" % title)
+            out("%-11s" % "" + "".join("%8s" % a for a in ABBR + ["Avg"]))
+            for r in range(5):
+                fm = "%+8.2f" if "-" in title else "%8.2f"
+                out("%-11s" % rown[r] + "".join(fm % v for v in g[r]))
+        for t in ("Defect Classification", "Defect Description"):
+            w = task_id == TASKS.index(t)
+            out("")
+            out("== %s: letter distributions (n=%d) ==" % (t, int(w.sum())))
+            for lab, arr in (("gold", gold[w]), ("baseline pred", preds[ib][w]), ("sft pred", preds[isf][w])):
+                cnt = Counter(arr.tolist()).most_common()
+                txt = " ".join("%s:%d" % (show(k), v) for k, v in cnt[:14])
+                if len(cnt) > 14:
+                    txt += " +%d other values (%d q)" % (len(cnt) - 14, sum(v for k, v in cnt[14:]))
+                out("  %-14s %s" % (lab, txt))
+            ok_b = corr[chosen[0]][ib][w] > 0
+            ok_s = corr[chosen[0]][isf][w] > 0
+            gl = gold[w]
+            accs = []
+            for k in sorted(set(gl.tolist()), key=lambda x: (x is None, str(x))):
+                kk = gl == k
+                accs.append("%s %.1f/%.1f" % (show(k), 100 * ok_b[kk].mean(), 100 * ok_s[kk].mean()))
+            out("  %-14s %s" % ("acc by gold b/s", " | ".join(accs)))
+    out("")
+    out("done in %.1fs" % (time.time() - T0))
+
+
+if __name__ == "__main__":
+    main()
