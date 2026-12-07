@@ -14,25 +14,37 @@ from mmad_paired_analysis import MODELS, SOURCES, TASKS, mcnemar, source_of
 
 CODE = Path(__file__).resolve().parents[1]
 PREFIXES = {"DS-MVTec": "MVTec-AD", "MVTec-LOCO": "MVTec-LOCO", "VisA": "VisA", "GoodsAD": "GoodsAD"}
+OBJECT_SUBTYPES = ("Object Structure", "Object Details")
+BALANCED_BY_PATH = ("chosen: correct = exact match; AD averages normal and defective accuracy, "
+                    "normal = image path contains 'good'; ")
 
 
 def questions():
+    """Stored task labels keep the benchmark's object sub-types, as the evaluator saves them."""
     rng = random.Random(3)
     rows = []
     for prefix in PREFIXES:
         for number in range(36):
             normal = number % 3 == 0
             image = f"{prefix}/part{number % 4}/test/{'good' if normal else 'bad'}/{number:03d}.png"
-            tasks = ["Anomaly Detection", "Object Analysis", "Object Classification"] if normal else TASKS
+            tasks = ["Anomaly Detection", "Object Classification", *OBJECT_SUBTYPES]
+            if not normal:
+                tasks += [task for task in TASKS if task.startswith("Defect")]
+            if number % 4 == 1:
+                tasks.append("Object Analysis")
             rows.extend((image, index, task, rng.choice("ABCD")) for index, task in enumerate(tasks))
     return rows
 
 
-def published_scores(rows, predictions):
-    """Score with the benchmark rule: Anomaly Detection averages normal and defective accuracy."""
+def published_scores(rows, predictions, drop_invalid=False):
+    """Score like the benchmark: object sub-types pooled, Anomaly Detection averaged over normal and defective."""
     cells = {}
     for (image, _, task, gold), prediction in zip(rows, predictions):
-        group = "/good/" in image if task == "Anomaly Detection" else None
+        if drop_invalid and not prediction:
+            continue
+        if task in OBJECT_SUBTYPES:
+            task = "Object Analysis"
+        group = "good" in image if task == "Anomaly Detection" else None
         cell = cells.setdefault((PREFIXES[image.split("/")[0]], task, group), [0, 0])
         cell[0] += prediction == gold
         cell[1] += 1
@@ -52,7 +64,7 @@ def published_scores(rows, predictions):
     return "\n".join([header, *(name + "," + ",".join(f"{v:.6f}" for v in row) for name, row in table.items())]) + "\n"
 
 
-def write_model(root, relative, rows, predictions):
+def write_model(root, relative, rows, predictions, drop_invalid=False):
     folder = root / relative
     folder.mkdir(parents=True)
     with closing(sqlite3.connect(folder / "answers.sqlite")) as db:
@@ -64,10 +76,10 @@ def write_model(root, relative, rows, predictions):
                        [(image, index, "ref.png", task, gold, prediction, prediction)
                         for (image, index, task, gold), prediction in zip(rows, predictions)])
         db.commit()
-    (folder / "scores.csv").write_text(published_scores(rows, predictions), encoding="utf-8")
+    (folder / "scores.csv").write_text(published_scores(rows, predictions, drop_invalid), encoding="utf-8")
 
 
-def build_root(root, drop_last_answer_of=None):
+def build_root(root, drop_last_answer_of=None, drop_invalid=False):
     rng = random.Random(11)
     rows = questions()
 
@@ -80,9 +92,12 @@ def build_root(root, drop_last_answer_of=None):
         if name not in predictions:
             predictions[name] = [answer(row[3]) if rng.random() < 0.05 else old for row, old in zip(rows, predictions["sft"])]
     predictions["morphology-annotation-grpo"] = list(predictions["morphology-cycle-grpo"])
+    # Only the original model left some questions unanswered.
+    for position in range(5, len(rows), 100):
+        predictions["baseline"][position] = None if position % 200 == 5 else ""
     for name, relative in MODELS:
         kept = rows[:-1] if name == drop_last_answer_of else rows
-        write_model(root, relative, kept, predictions[name][:len(kept)])
+        write_model(root, relative, kept, predictions[name][:len(kept)], drop_invalid)
     return rows, predictions
 
 
@@ -113,13 +128,46 @@ class PairedAnalysisTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = result.stdout
             self.assertIn(f"integrity: OK, 9 models share {len(rows)} keys", report)
-            self.assertIn("chosen: correct = exact match; AD balanced, defective = has a Defect* question", report)
+            stored = {label: sum(task == label for _, _, task, _ in rows) for label in ("Object Analysis", *OBJECT_SUBTYPES)}
+            self.assertIn(f"OA {sum(stored.values())} (Object Analysis {stored['Object Analysis']} + "
+                          f"Object Details {stored['Object Details']} + Object Structure {stored['Object Structure']})", report)
+            unanswered = sum(not prediction for prediction in predictions["baseline"])
+            self.assertGreater(unanswered, 5)
+            self.assertIn(f"invalid predictions (NULL or empty): baseline {unanswered}; none in the other 8 models", report)
+            self.assertIn(BALANCED_BY_PATH + "an invalid prediction counts as wrong", report)
+            self.assertNotIn("NO RULE REPRODUCES", report)
             only_sft = sum(s == g != b for (_, _, _, g), s, b in zip(rows, predictions["sft"], predictions["baseline"]))
             only_base = sum(b == g != s for (_, _, _, g), s, b in zip(rows, predictions["sft"], predictions["baseline"]))
             self.assertIn(f"sft - baseline | all {len(rows)} q: only1={only_sft} only2={only_base} ", report)
             identical = report.split("morphology-cycle-grpo - morphology-annotation-grpo")[1].split("-- [")[0]
             self.assertIn("only1=0 only2=0 net=+0 p=1.0000 | pred differs on 0.00%", identical)
             self.assertEqual(identical.count("+0.000 [ +0.000, +0.000]"), len(TASKS) + 1)
+
+    def test_follows_scores_that_leave_out_invalid_predictions(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            build_root(root, drop_invalid=True)
+            result = run_tool("mmad_paired_analysis.py", root, "--replicates", "10")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(BALANCED_BY_PATH + "invalid predictions are left out of the score", result.stdout)
+            self.assertNotIn("NO RULE REPRODUCES", result.stdout)
+
+    def test_names_the_cells_that_no_rule_reproduces(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            build_root(root)
+            scores = root / dict(MODELS)["sft"] / "scores.csv"
+            lines = scores.read_text(encoding="utf-8").splitlines()
+            row = next(i for i, line in enumerate(lines) if line.startswith("VisA,"))
+            cells = lines[row].split(",")
+            cells[4] = f"{float(cells[4]) + 1.5:.6f}"   # Defect Description
+            lines[row] = ",".join(cells)
+            scores.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            result = run_tool("mmad_paired_analysis.py", root, "--replicates", "10")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("NO RULE REPRODUCES EVERY scores.csv", result.stdout)
+            self.assertRegex(result.stdout, r"!!!   sft \| VisA \| Defect Description: ours \d+\.\d{4}, scores\.csv \d+\.\d{4}")
+            self.assertIn(BALANCED_BY_PATH + "an invalid prediction counts as wrong", result.stdout)
 
     def test_stops_when_models_answered_different_questions(self):
         with TemporaryDirectory() as temp:
@@ -128,6 +176,20 @@ class PairedAnalysisTest(unittest.TestCase):
             result = run_tool("mmad_paired_analysis.py", root, "--replicates", "10")
             self.assertEqual(result.returncode, 1)
             self.assertIn("INTEGRITY: grpo keys differ", result.stdout)
+            self.assertNotIn("Per pair", result.stdout)
+
+    def test_stops_on_a_task_label_the_benchmark_does_not_score(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows, _ = build_root(root)
+            for _, relative in MODELS:
+                with closing(sqlite3.connect(root / relative / "answers.sqlite")) as db:
+                    db.execute("UPDATE answers SET task = 'Texture Analysis' WHERE task = 'Defect Analysis'")
+                    db.commit()
+            result = run_tool("mmad_paired_analysis.py", root, "--replicates", "10")
+            self.assertEqual(result.returncode, 1)
+            relabelled = sum(task == "Defect Analysis" for _, _, task, _ in rows)
+            self.assertIn(f"unknown task labels (label: questions): 'Texture Analysis': {relabelled}", result.stdout)
             self.assertNotIn("Per pair", result.stdout)
 
 
