@@ -9,10 +9,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import numpy as np
+
 from mmad_paired_analysis import MODELS, SOURCES, TASKS, mcnemar, source_of
 
 
 CODE = Path(__file__).resolve().parents[1]
+LATER = "cap1000-steps1344-seed17-lr1e-5-v1"
 PREFIXES = {"DS-MVTec": "MVTec-AD", "MVTec-LOCO": "MVTec-LOCO", "VisA": "VisA", "GoodsAD": "GoodsAD"}
 OBJECT_SUBTYPES = ("Object Structure", "Object Details")
 BALANCED_BY_PATH = ("chosen: correct = exact match; AD averages normal and defective accuracy, "
@@ -192,8 +195,103 @@ class PairedAnalysisTest(unittest.TestCase):
             self.assertIn(f"unknown task labels (label: questions): 'Texture Analysis': {relabelled}", result.stdout)
             self.assertNotIn("Per pair", result.stdout)
 
+    def test_compares_a_later_run_with_sft_and_with_its_first_run(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows, predictions = build_root(root)
+            rng = random.Random(23)
+            first = predictions["morphology-cycle-grpo"]
+            later = [rng.choice("ABCD") if rng.random() < 0.2 else old for old in first]
+            folder = "runs/morphology-grpo-" + LATER + "/mmad/"
+            write_model(root, folder + "morphology-cycle-grpo", rows, later)
+            (root / folder / "morphology-cycle-grpo" / "evaluation_receipt.json").write_text("{}", encoding="utf-8")
+            half = len(rows) // 2   # an evaluation that is still running has some answers and no scores
+            running = root / folder / "morphology-correctness-grpo"
+            write_model(root, folder + "morphology-correctness-grpo", rows, first)
+            with closing(sqlite3.connect(running / "answers.sqlite")) as db:
+                db.execute("DELETE FROM answers WHERE rowid > ?", (half,))
+                db.commit()
+            (running / "scores.csv").unlink()
+            # All answers written, but the evaluation has not been recorded as complete.
+            write_model(root, "runs/cycle-comparison-" + LATER + "/mmad/morphology-annotation-grpo", rows, first)
+            result = run_tool("mmad_paired_analysis.py", root, "--replicates", "50", "--also", LATER, "--also", LATER)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = result.stdout
+            name = "morphology-cycle-grpo@" + LATER
+            self.assertIn(f"evaluation in progress, left out: morphology-correctness-grpo@{LATER} "
+                          f"({half} of {len(rows)} answers)", report)
+            self.assertIn(f"evaluation not recorded as complete yet, left out: morphology-annotation-grpo@{LATER}", report)
+            self.assertIn(f"not evaluated yet: cyclegrpo-box@{LATER}", report)
+            self.assertEqual(report.count("not evaluated yet:"), 1)   # naming the same run twice adds nothing
+            self.assertIn(f"integrity: OK, 10 models share {len(rows)} keys", report)
+            self.assertNotIn("NO RULE REPRODUCES", report)
+            gained = sum(new == g != old for (_, _, _, g), new, old in zip(rows, later, first))
+            lost = sum(old == g != new for (_, _, _, g), new, old in zip(rows, later, first))
+            self.assertIn(f"{name} - morphology-cycle-grpo | all {len(rows)} q: only1={gained} only2={lost} ", report)
+            self.assertIn(f"{name} - sft | all {len(rows)} q: ", report)
+            self.assertIn(f"{name} - morphology-annotation-grpo@{LATER}: skipped (model missing)", report)
+            self.assertRegex(report, rf"{name} 0\.0000 \(")   # its saved scores are reproduced as well
+
+
+def write_adapter(folder, tensors, stored="F32"):
+    """A minimal safetensors file: the header length, a JSON header, then the raw values."""
+    folder.mkdir(parents=True, exist_ok=True)
+    header, body = {}, b""
+    for name, values in tensors.items():
+        array = np.array(values, dtype="<f4")
+        raw = (array.view("<u4") >> 16).astype("<u2").tobytes() if stored == "BF16" else array.tobytes()
+        header[name] = {"dtype": stored, "shape": list(array.shape), "data_offsets": [len(body), len(body) + len(raw)]}
+        body += raw
+    text = json.dumps(header).encode("utf-8")
+    (folder / "adapter_model.safetensors").write_bytes(len(text).to_bytes(8, "little") + text + body)
+
 
 class ServerStatusTest(unittest.TestCase):
+    def test_reports_each_pass_and_how_far_the_weights_moved(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            runs = root / "runs"
+            write_adapter(runs / "multidomain-sft-cap1000-seed17-v1" / "sft" / "final",
+                          {"a": [3.0, 4.0], "b": [0.0, 0.0, 0.0, 12.0]})
+            morph = runs / "morphology-grpo-cap1000-steps8-seed17-lr1e-5-v1"
+            (morph / "data").mkdir(parents=True)
+            (morph / "data" / "counts.json").write_text(json.dumps({"paired_examples": 6}), encoding="utf-8")
+            arm = morph / "morphology-cycle-grpo"
+            (arm / "metrics").mkdir(parents=True)
+            settings = dict(lr=1e-05, steps=8, prompts_per_step=2, group_size=8, ppo_epochs=2, save_every=3)
+            (arm / "run.json").write_text(json.dumps(dict(args=settings, versions=["2.9", "5.0", "0.18"])), encoding="utf-8")
+            for step in range(1, 9):   # three steps make one pass over six pairs
+                correct = 4.0 * ((step - 1) // 3 + 1)
+                sums = dict(rollouts=16, valid_schema=14, correctness_sum=correct, type_graded=16, type_correct=2,
+                            attribute_accuracy_sum=8.0, attribute_distinctive=6, visual_cycle_correct=3, groups=2,
+                            flat_groups=0, optimizer_updates=2)
+                record = dict(grade_sums=sums, grad_norm=0.5, generated_tokens=320, reward_mean=correct / 16, step=step)
+                (arm / "metrics" / f"{step:07d}.json").write_text(json.dumps(record), encoding="utf-8")
+            (arm / "metrics" / "0000002.json").unlink()   # a lost step must not shift later steps into pass 1
+            write_adapter(arm / "checkpoint-0000003", {"a": [3.0, 4.0], "b": [0.0, 0.0, 0.5, 12.0]}, stored="BF16")
+            write_adapter(arm / "checkpoint-0000004", {"a": [3.0, 4.0], "b": [0.0, 0.0, 0.5, 12.0]})
+            write_adapter(arm / "checkpoint-0000006", {"a": [3.0, 4.0], "b": [[0.0, 0.0], [0.5, 12.0]]})   # other shape
+            (arm / "checkpoint-backup").mkdir()
+            write_adapter(arm / "final", {"a": [3.0, 4.0], "b": [0.0, 0.0, 1.3, 12.0]})
+            result = run_tool("server_status.py", root, "--steps", "8", "--lr", "1e-5")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = result.stdout
+            self.assertIn("SFT adapter: 2 tensors, 6 values, stored as F32", report)
+            self.assertIn("settings: lr=1e-05 steps=8 prompts_per_step=2 group_size=8 ppo_epochs=2 save_every=3", report)
+            self.assertIn("pass 1: 2/3 steps | reward 0.2500 | correctness 0.2500 | type 0.1250 | attributes 0.5000 | "
+                          "valid 0.8750 | eligible 0.3750 | verified 0.5000 | flat groups 0/4 | updates 4 | "
+                          "tokens per response 20.0", report)
+            self.assertIn("pass 2: 3/3 steps | reward 0.5000 | correctness 0.5000", report)
+            self.assertIn("pass 3: 2/3 steps | reward 0.7500 | correctness 0.7500", report)
+            self.assertIn("weights vs SFT at checkpoint-0000003: relative change 3.8462%, 16.7% of values differ, "
+                          "largest change 5.00e-01, stored as BF16", report)
+            self.assertNotIn("checkpoint-0000004:", report)   # neither a pass boundary nor the newest state
+            self.assertIn("weights vs SFT at checkpoint-0000006: tensor names or shapes differ from the SFT adapter", report)
+            self.assertIn("weights vs SFT at %-18s: relative change 10.0000%%, 16.7%% of values differ, "
+                          "largest change 1.30e+00, stored as F32" % "final", report)
+            self.assertIn("1 steps left", report)
+            self.assertNotIn("report stopped", report)
+
     def test_summarizes_training_and_evaluation_without_writing(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

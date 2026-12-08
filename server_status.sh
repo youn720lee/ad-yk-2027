@@ -5,14 +5,21 @@
 P=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd -- "${AD_YK_PROJECT_ROOT:-$P/../..}" || exit 1
 export MD_PER_SOURCE=${MD_PER_SOURCE:-1000} MD_GRPO_STEPS=${MD_GRPO_STEPS:-128} MD_GRPO_SEED=${MD_GRPO_SEED:-17}
-SUFFIX="cap${MD_PER_SOURCE}-steps${MD_GRPO_STEPS}-seed${MD_GRPO_SEED}-v1"
+export MD_GRPO_LR=${MD_GRPO_LR:-1e-6}
+# Same folder names as cycle_comparison.sh: only runs away from 1e-6 carry the learning rate.
+SUFFIX="cap${MD_PER_SOURCE}-steps${MD_GRPO_STEPS}-seed${MD_GRPO_SEED}"
+[ "$MD_GRPO_LR" = 1e-6 ] || SUFFIX="$SUFFIX-lr$MD_GRPO_LR"
+SUFFIX="$SUFFIX-v1"
 OUT=runs/cycle-comparison-$SUFFIX
 MORPH=runs/morphology-grpo-$SUFFIX
 
 echo "== host / time =="; hostname; date '+%F %T %Z'
 echo "== code =="; git -C "$P" rev-parse HEAD; GIT_OPTIONAL_LOCKS=0 git -C "$P" status --short | head -n 5
+echo "== run =="; echo "$SUFFIX"
 echo "== status: four-arm comparison =="; bash "$P/cycle_comparison.sh" status
-echo "== status: earlier two-arm run =="; bash "$P/morphology_grpo.sh" status
+if [ "$MD_GRPO_LR" = 1e-6 ]; then
+    echo "== status: earlier two-arm run =="; bash "$P/morphology_grpo.sh" status
+fi
 echo "== processes =="
 pgrep -af 'cycle_comparison[.]sh|morphology_grpo[.]sh|morphology_grpo[.]py|cycle_comparison[.]py|evaluate_adapter[.]py|morphology_language_eval[.]py' | cut -c1-180
 echo "== gpu =="; nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader

@@ -5,6 +5,8 @@ usage() {
     echo 'Usage: bash cycle_comparison.sh {prepare|check|train ARM|eval ARM|compare|run|all|status}'
     echo 'Language diagnostics: review-prepare | review | score-draft | score-reviewed'
     echo 'Arms: morphology-correctness-grpo, morphology-annotation-grpo, morphology-cycle-grpo, cyclegrpo-box'
+    echo 'Optional environment: MD_GRPO_LR (1e-6), MD_SAVE_EVERY (16), MD_ARMS (all four),'
+    echo '  MD_STAGES (all|train|eval), MD_ORDER (stage|arm), MD_MORPHOLOGY_PAIRS (prepared pairs to reuse)'
 }
 case "${1:-help}" in help|-h|--help) usage; exit 0 ;; esac
 P=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -15,11 +17,23 @@ PY="$ROOT/.venv/bin/python"
 CAP=${MD_PER_SOURCE:-1000}
 SEED=${MD_GRPO_SEED:-17}
 STEPS=${MD_GRPO_STEPS:-128}
+LR=${MD_GRPO_LR:-1e-6}
+SAVE_EVERY=${MD_SAVE_EVERY:-16}
+STAGES=${MD_STAGES:-all}
+ORDER=${MD_ORDER:-stage}
 for value in "$CAP" "$SEED"; do
     [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'Expected nonnegative integer cap and seed.' >&2; exit 2; }
 done
 [[ "$STEPS" =~ ^[1-9][0-9]*$ ]] || { echo 'Expected positive training steps.' >&2; exit 2; }
-SUFFIX="cap${CAP}-steps${STEPS}-seed${SEED}-v1"
+[[ "$SAVE_EVERY" =~ ^[1-9][0-9]*$ ]] || { echo 'Expected a positive MD_SAVE_EVERY.' >&2; exit 2; }
+# One spelling per value, because the learning rate becomes part of the folder name.
+[[ "$LR" =~ ^[1-9](\.[0-9]*[1-9])?e-[1-9][0-9]?$ ]] || { echo 'Write MD_GRPO_LR like 1e-5 or 2.5e-6.' >&2; exit 2; }
+case "$STAGES" in all|train|eval) ;; *) echo 'MD_STAGES must be all, train or eval.' >&2; exit 2 ;; esac
+case "$ORDER" in stage|arm) ;; *) echo 'MD_ORDER must be stage or arm.' >&2; exit 2 ;; esac
+SUFFIX="cap${CAP}-steps${STEPS}-seed${SEED}"
+# The first comparison used 1e-6 and its folders carry no learning rate.
+[[ "$LR" == 1e-6 ]] || SUFFIX+="-lr${LR}"
+SUFFIX+="-v1"
 SFT_EXP="$ROOT/runs/multidomain-sft-cap${CAP}-seed17-v1"
 SFT="$SFT_EXP/sft/final"
 DATA="$SFT_EXP/data/train.jsonl"
@@ -29,7 +43,10 @@ BASELINE="$ROOT/runs/mmad-full-qwen3vl8b-1shot-v1"
 MORPH="$ROOT/runs/morphology-grpo-$SUFFIX"
 LEGACY="$ROOT/runs/multidomain-grpo-$SUFFIX"
 EXP="$ROOT/runs/cycle-comparison-$SUFFIX"
-ARMS=(morphology-correctness-grpo morphology-annotation-grpo morphology-cycle-grpo cyclegrpo-box)
+ALL_ARMS=(morphology-correctness-grpo morphology-annotation-grpo morphology-cycle-grpo cyclegrpo-box)
+# Methods may be separated by spaces or line breaks.
+ARMS=()
+while read -r -a words; do ARMS+=("${words[@]}"); done <<< "${MD_ARMS:-${ALL_ARMS[*]}}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
 source "$P/pipeline.sh"
 
@@ -49,7 +66,19 @@ lock_morphology() {
 }
 
 prepare_data() {
-    if [[ -f "$MORPH/data/train.jsonl" && -f "$MORPH/data/counts.json" ]]; then
+    local pairs current
+    if [[ -n "${MD_MORPHOLOGY_PAIRS:-}" ]]; then
+        # Train on exactly the pairs of an earlier run. The trainer follows the link and records their hash.
+        pairs=$(cd -- "$MD_MORPHOLOGY_PAIRS" && pwd -P) || { echo "No such folder: $MD_MORPHOLOGY_PAIRS" >&2; return 1; }
+        [[ -f "$pairs/train.jsonl" && -f "$pairs/counts.json" ]] || { echo "No prepared training pairs in $pairs" >&2; return 1; }
+        if [[ -e "$MORPH/data" || -L "$MORPH/data" ]]; then
+            current=$(cd -- "$MORPH/data" && pwd -P) || { echo "Broken link to training pairs: $MORPH/data" >&2; return 1; }
+            [[ "$current" == "$pairs" ]] || { echo "$MORPH/data holds other training pairs than $pairs" >&2; return 1; }
+        else
+            ln -sT -- "$pairs" "$MORPH/data"
+        fi
+        echo "Training pairs of an earlier run: $pairs"
+    elif [[ -f "$MORPH/data/train.jsonl" && -f "$MORPH/data/counts.json" ]]; then
         echo "Using previously prepared training pairs: $MORPH/data"
     else
         "$PY" "$P/morphology_data.py" --data "$DATA" --image-root "$RAW" --sft "$SFT" \
@@ -79,7 +108,7 @@ trainer() {
     "$PY" "$P/$program" "$arm" --base "$MODEL" --sft "$SFT" --out "$root/$arm" \
         --data "$DATA" --image-root "$RAW" --morphology-data "$MORPH/data/train.jsonl" \
         --seed "$SEED" --steps "$STEPS" --prompts-per-step 2 --group-size 8 --rollout-chunk 2 \
-        --max-new-tokens 160 --max-pixels 1048576 --ppo-epochs 2 --lr 1e-6 --save-every 16 \
+        --max-new-tokens 160 --max-pixels 1048576 --ppo-epochs 2 --lr "$LR" --save-every "$SAVE_EVERY" \
         "${extra[@]}" "$@"
 }
 
@@ -122,7 +151,7 @@ language_scores() {
         read -r revision _ < <(sha256sum -- "$EXP/language/review.tsv")
         results="$parent/versions/$revision"
     fi
-    for arm in baseline sft "${ARMS[@]}"; do
+    for arm in baseline sft "${ALL_ARMS[@]}"; do
         local adapter=()
         case "$arm" in
             sft) adapter=(--adapter "$SFT") ;;
@@ -148,9 +177,24 @@ pipeline_stages() {
     pipeline_step '기존 두 실험의 진행 상태 확인' lock_morphology
     pipeline_step '학습 표본 확인' prepare_data
     pipeline_step '체크포인트·영역·MMAD 입력 검증' check_inputs
-    for arm in "${ARMS[@]}"; do pipeline_step "$arm 학습" train_arm "$arm"; done
-    for arm in "${ARMS[@]}"; do pipeline_step "$arm MMAD 평가" eval_arm "$arm"; done
-    pipeline_step 'MMAD 비교표 작성' mmad
+    if [[ "$ORDER" == arm ]]; then
+        # Finish one method before starting the next, so its MMAD scores arrive first.
+        for arm in "${ARMS[@]}"; do
+            [[ "$STAGES" == eval ]] || pipeline_step "$arm 학습" train_arm "$arm"
+            [[ "$STAGES" == train ]] || pipeline_step "$arm MMAD 평가" eval_arm "$arm"
+        done
+    else
+        if [[ "$STAGES" != eval ]]; then
+            for arm in "${ARMS[@]}"; do pipeline_step "$arm 학습" train_arm "$arm"; done
+        fi
+        if [[ "$STAGES" != train ]]; then
+            for arm in "${ARMS[@]}"; do pipeline_step "$arm MMAD 평가" eval_arm "$arm"; done
+        fi
+    fi
+    # The comparison table needs all four methods trained and evaluated.
+    if [[ "$STAGES" == all && ${#ARMS[@]} == "${#ALL_ARMS[@]}" ]]; then
+        pipeline_step 'MMAD 비교표 작성' mmad
+    fi
 }
 
 manual() {
@@ -160,6 +204,10 @@ manual() {
     lock_morphology
     "$@"
 }
+
+for arm in "${ARMS[@]}"; do arm_root "$arm" > /dev/null; done
+[[ ${#ARMS[@]} -gt 0 && $(printf '%s\n' "${ARMS[@]}" | sort -u | wc -l) == "${#ARMS[@]}" ]] ||
+    { echo 'MD_ARMS must name each method at most once.' >&2; exit 2; }
 
 case "$1" in
     run) launch_and_follow ;;

@@ -13,11 +13,21 @@ pipeline_step() {
     "$@" 9>&-
 }
 
+# A run restricted to some methods or stages ends without a comparison table.
+completed_message() {
+    if [[ -s "$EXP/comparison.csv" ]]; then
+        printf '[완료] 전체 실험 종료. 결과 파일: %s/comparison.csv\n' "$EXP"
+    else
+        printf '[완료] 선택한 단계 종료. 비교표는 아직 없습니다. 출력 폴더: %s\n' "$EXP"
+    fi
+}
+
 finish_pipeline() {
     local code=$1
     if (( code == 0 )); then
         write_pipeline_status COMPLETED 0
-        printf '\n[완료] 전체 실험 종료. 결과 파일: %s/comparison.csv\n' "$EXP"
+        printf '\n'
+        completed_message
     else
         write_pipeline_status FAILED "$code"
         printf '\n[실패] %s 단계에서 종료했습니다 (종료 코드 %s).\n' "$pipeline_stage" "$code" >&2
@@ -66,7 +76,7 @@ pipeline_status() {
     fi
     IFS=$'\t' read -r state stage code log < "$EXP/pipeline.status"
     case "$state" in
-        COMPLETED) printf '[완료] 전체 실험 종료. 결과 파일: %s/comparison.csv\n' "$EXP" ;;
+        COMPLETED) completed_message ;;
         FAILED) printf '[실패] %s (종료 코드 %s)\n' "$stage" "$code" ;;
         RUNNING)
             local lock_code=0

@@ -47,6 +47,10 @@ PAIRS = ([("sft", "baseline")] + [(g, "sft") for g in GRPO7] + [
     ("evidence-aware-grpo", "grpo"),
     ("response-level-box-grpo", "grpo"),
 ])
+# Where cycle_comparison.sh keeps each description-oriented method of a run.
+LATER = {"morphology-correctness-grpo": "morphology-grpo-", "morphology-annotation-grpo": "cycle-comparison-",
+         "morphology-cycle-grpo": "morphology-grpo-", "cyclegrpo-box": "cycle-comparison-"}
+CONTRASTS = [pair for pair in PAIRS if pair[0] in LATER and pair[1] in LATER]
 # Candidate scoring rules, most likely first; the one that reproduces the saved scores.csv is used.
 AD_RULES = {
     "b": ("balanced/path", "AD averages normal and defective accuracy, normal = image path contains 'good'"),
@@ -129,6 +133,18 @@ def read_csv_table(rel):
         return "unreadable %s: %s" % (path, error)
 
 
+def later_runs(suffixes):
+    """Methods of later runs, each paired with SFT, with its first run and with its controls."""
+    models, pairs = [], []
+    for suffix in dict.fromkeys(suffixes):
+        name = {arm: "%s@%s" % (arm, suffix) for arm in LATER}   # the whole suffix keeps two runs apart
+        models += [(name[arm], "runs/%s%s/mmad/%s" % (LATER[arm], suffix, arm)) for arm in LATER]
+        for arm in LATER:
+            pairs += [(name[arm], "sft"), (name[arm], arm)]
+        pairs += [(name[first], name[second]) for first, second in CONTRASTS]
+    return models, pairs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     # Same rule as the shell entry points: $AD_YK_PROJECT_ROOT, otherwise two levels above this file.
@@ -136,6 +152,9 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(default_root),
                         help="Project root containing runs/ (default: two levels above this file)")
     parser.add_argument("--replicates", type=int, default=B, help="Bootstrap replicates")
+    parser.add_argument("--also", action="append", default=[], metavar="RUN",
+                        help="Also compare the methods of a later run, named by its folder suffix "
+                             "such as cap1000-steps1344-seed17-lr1e-5-v1 (repeatable)")
     args = parser.parse_args()
     if args.replicates < 1:
         parser.error("Use at least one bootstrap replicate")
@@ -143,16 +162,35 @@ def main():
     os.chdir(args.root)
     out("== MMAD paired analysis (read-only) ==")
     out("root: %s | python %s | numpy %s | pandas %s" % (os.getcwd(), sys.version.split()[0], np.__version__, pd.__version__))
+    later, later_pairs = later_runs(args.also)
+    models = MODELS + later
+    pairs = PAIRS + later_pairs
 
     # ---------- 1. load and integrity ----------
-    names, rows = [], []
-    for name, rel in MODELS:
-        r = load(rel)
+    names, rows, loaded = [], [], []
+    for name, rel in models:
+        try:
+            r = load(rel)
+        except sqlite3.Error as error:   # an evaluation that is being written right now
+            if (name, rel) not in later:
+                raise
+            out("unreadable for now, left out: %s (%s)" % (name, error))
+            continue
         if r is None:
-            out("WARNING: missing %s/answers.sqlite -> model %s skipped" % (rel, name))
+            if (name, rel) in later:
+                out("not evaluated yet: %s" % name)
+            else:
+                out("WARNING: missing %s/answers.sqlite -> model %s skipped" % (rel, name))
+            continue
+        if (name, rel) in later and rows and len(r) != len(rows[0]):
+            out("evaluation in progress, left out: %s (%d of %d answers)" % (name, len(r), len(rows[0])))
+            continue
+        if (name, rel) in later and not (Path(rel) / "evaluation_receipt.json").is_file():
+            out("evaluation not recorded as complete yet, left out: %s" % name)
             continue
         names.append(name)
         rows.append(r)
+        loaded.append(rel)
     if not names or names[0] != "baseline":
         stop("baseline answers.sqlite is missing")
     M = len(names)
@@ -304,7 +342,7 @@ def main():
     # ---------- 2. score reproduction ----------
     labels = TASKS + ["MMAD Average"]
     rown = SOURCES + ["Average"]
-    csvs = [read_csv_table(rel) for n, rel in MODELS if n in MI]
+    csvs = [read_csv_table(rel) for rel in loaded]
     for n, c in zip(names, csvs):
         if isinstance(c, str):
             out("WARNING: %s scores.csv %s" % (n, c))
@@ -369,7 +407,7 @@ def main():
     out("")
     out("Per pair 'first - second': diff in pp [95% bootstrap percentile CI]; scores first/second; only1/only2 = questions only")
     out("the first/second model got right (an invalid prediction is not right); p = exact two-sided McNemar on those questions.")
-    for pi, (f, s) in enumerate(PAIRS):
+    for pi, (f, s) in enumerate(pairs):
         if f not in MI or s not in MI:
             out("-- [%d] %s - %s: skipped (model missing)" % (pi + 1, f, s))
             continue

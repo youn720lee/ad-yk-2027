@@ -2,8 +2,10 @@
 import argparse
 import csv
 import json
+import math
 import os
 import sqlite3
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -14,9 +16,12 @@ parser.add_argument("--root", type=Path,
 parser.add_argument("--cap", default=os.environ.get("MD_PER_SOURCE", "1000"))
 parser.add_argument("--steps", default=os.environ.get("MD_GRPO_STEPS", "128"))
 parser.add_argument("--seed", default=os.environ.get("MD_GRPO_SEED", "17"))
+parser.add_argument("--lr", default=os.environ.get("MD_GRPO_LR", "1e-6"),
+                    help="Learning rate as written for the launcher; 1e-6 is the first comparison")
 args = parser.parse_args()
 os.chdir(args.root)
-SUFFIX = "cap%s-steps%s-seed%s-v1" % (args.cap, args.steps, args.seed)
+# Same folder names as cycle_comparison.sh: only runs away from 1e-6 carry the learning rate.
+SUFFIX = "cap%s-steps%s-seed%s%s-v1" % (args.cap, args.steps, args.seed, "" if args.lr == "1e-6" else "-lr" + args.lr)
 R = Path("runs")
 BASE = R / "mmad-full-qwen3vl8b-1shot-v1"
 SFT = R / ("multidomain-sft-cap%s-seed17-v1" % args.cap)
@@ -25,6 +30,7 @@ MORPH = R / ("morphology-grpo-" + SUFFIX)
 OUT = R / ("cycle-comparison-" + SUFFIX)
 ARMS = [("morphology-correctness-grpo", MORPH), ("morphology-annotation-grpo", OUT),
         ("morphology-cycle-grpo", MORPH), ("cyclegrpo-box", OUT)]
+STORED = {"F64": "<f8", "F32": "<f4", "F16": "<f2", "BF16": "<u2"}
 
 
 def section(title):
@@ -56,42 +62,159 @@ def answers(db):
         return "error: %s" % error
 
 
+def read_adapter(folder):
+    """LoRA tensors of a saved adapter as float64 arrays and the precision they are stored in."""
+    import numpy as np
+    with (folder / "adapter_model.safetensors").open("rb") as stream:
+        header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
+        body = stream.read()
+    tensors, stored = {}, Counter()
+    for name, meta in header.items():
+        if name == "__metadata__":
+            continue
+        kind = np.dtype(STORED[meta["dtype"]])
+        start, end = meta["data_offsets"]
+        count = math.prod(meta["shape"])
+        if not 0 <= start <= end <= len(body) or end - start != count * kind.itemsize:
+            raise ValueError("%s: stored size does not match shape %s" % (name, meta["shape"]))
+        values = np.frombuffer(body, dtype=kind, count=count, offset=start)
+        if meta["dtype"] == "BF16":   # the upper half of a float32
+            values = (values.astype(np.uint32) << 16).view(np.float32)
+        tensors[name] = values.astype(np.float64).reshape(meta["shape"])
+        stored[meta["dtype"]] += 1
+    return tensors, "+".join(sorted(stored))
+
+
+def movement(start, folder):
+    """How far the adapter in folder is from the SFT adapter it started from."""
+    import numpy as np
+    current, stored = read_adapter(folder)
+    if set(current) != set(start) or any(current[k].shape != start[k].shape for k in start):
+        return "tensor names or shapes differ from the SFT adapter"
+    change = [(current[k] - start[k]).ravel() for k in sorted(start)]
+    base = math.sqrt(sum(float(np.dot(v.ravel(), v.ravel())) for v in start.values()))
+    moved = math.sqrt(sum(float(np.dot(d, d)) for d in change))
+    touched = sum(int(np.count_nonzero(d)) for d in change) / sum(d.size for d in change)
+    return "relative change %.4f%%, %.1f%% of values differ, largest change %.2e, stored as %s" % (
+        100 * moved / base, 100 * touched, max(float(np.abs(d).max()) for d in change), stored)
+
+
+def by_pass(arm, steps, per_pass):
+    """Means over each pass through the training pairs; every pass sees every pair once."""
+    passes = {}
+    for step, row in steps:   # by step number, so a missing file cannot shift later steps into another pass
+        passes.setdefault((step - 1) // per_pass, []).append(row)
+    table = []
+    for index, part in sorted(passes.items()):
+        sums = Counter()
+        for row in part:
+            sums.update({k: v for k, v in row.get("grade_sums", {}).items() if isinstance(v, (int, float))})
+        rollouts = max(1, sums["rollouts"])
+        cells = ["pass %d: %d/%d steps" % (index + 1, len(part), per_pass),
+                 "reward %.4f" % (sum(row.get("reward_mean", 0.0) for row in part) / len(part))]
+        if "correctness_sum" in sums:
+            cells += ["correctness %.4f" % (sums["correctness_sum"] / rollouts),
+                      "type %.4f" % (sums["type_correct"] / max(1, sums["type_graded"])),
+                      "attributes %.4f" % (sums["attribute_accuracy_sum"] / rollouts),
+                      "valid %.4f" % (sums["valid_schema"] / rollouts),
+                      "eligible %.4f" % (sums["attribute_distinctive"] / rollouts)]
+        if arm == "morphology-cycle-grpo":   # only this reward asks the frozen verifier
+            cells.append("verified %.4f" % (sums["visual_cycle_correct"] / max(1, sums["attribute_distinctive"])))
+        if "caption_reward_sum" in sums:
+            cells.append("caption IoU %.4f" % (sums["caption_reward_sum"] / max(1, sums["caption_rollouts"])))
+        flat = "flat_groups" if "flat_groups" in sums else "flat_caption_groups"
+        cells += ["%s %d/%d" % (flat.replace("_", " "), sums[flat], sums["groups"]),
+                  "updates %d" % sums["optimizer_updates"],
+                  "tokens per response %.1f" % (sum(row.get("generated_tokens", 0) for row in part) / rollouts)]
+        table.append(" | ".join(cells))
+    return table
+
+
 section("data counts")
+pairs = 0
 for path in (SFT / "data" / "counts.json", MORPH / "data" / "counts.json"):
     try:
-        print(path, json.dumps(json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False))
+        counts = json.loads(path.read_text(encoding="utf-8"))
+        pairs = counts.get("paired_examples", pairs)
+        print(path, json.dumps(counts, ensure_ascii=False))
     except Exception as error:
         print(path, "unavailable:", error)
 
-section("training per arm (%s steps expected)" % args.steps)
-for arm, root in ARMS:
+try:
+    sft_tensors, sft_stored = read_adapter(SFT / "sft" / "final")
+    print("SFT adapter: %d tensors, %d values, stored as %s" % (
+        len(sft_tensors), sum(v.size for v in sft_tensors.values()), sft_stored))
+except Exception as error:
+    sft_tensors = None
+    print("SFT adapter unavailable:", error)
+
+def report_arm(arm, root):
     d = root / arm
     files = sorted((d / "metrics").glob("*.json")) if (d / "metrics").is_dir() else []
     saved = sorted(p.name for p in d.glob("checkpoint-*"))
     print("[%s] dir=%s steps_logged=%d last_checkpoint=%s final=%s diagnostics=%s" % (
         arm, d.is_dir(), len(files), saved[-1] if saved else "-",
         (d / "final" / "adapter_model.safetensors").is_file(), (d / "diagnostics.json").is_file()))
-    rows = []
+    steps = []
     for path in files:
         try:
-            rows.append(json.loads(path.read_text(encoding="utf-8")))
+            steps.append((int(path.stem), json.loads(path.read_text(encoding="utf-8"))))
         except Exception as error:
             print("  unreadable", path.name, error)
-    if not rows:
-        continue
-    totals = Counter()
-    for row in rows:
-        totals.update({k: v for k, v in row.get("grade_sums", {}).items() if isinstance(v, (int, float))})
-    print("  reward_mean by quarter :", quarters([row.get("reward_mean", 0.0) for row in rows]))
-    if "correctness_sum" in totals:
-        print("  correctness by quarter :", quarters([ratio(row, "correctness_sum", "rollouts") for row in rows]))
-        print("  valid JSON by quarter  :", quarters([ratio(row, "valid_schema", "rollouts") for row in rows]))
-    if "caption_reward_sum" in totals:
-        print("  caption IoU by quarter :", quarters([ratio(row, "caption_reward_sum", "caption_rollouts") for row in rows]))
-    print("  grad_norm by quarter   :", quarters([row.get("grad_norm", 0.0) for row in rows]))
-    if "seconds" in rows[-1]:
-        print("  training hours         :", round(sum(row.get("seconds", 0.0) for row in rows) / 3600, 2))
-    print("  totals:", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in sorted(totals.items())}))
+    rows = [row for _, row in steps]
+    settings, per_pass = {}, 0
+    try:
+        record = json.loads((d / "run.json").read_text(encoding="utf-8"))
+        settings = record["args"]
+        print("  settings: lr=%s steps=%s prompts_per_step=%s group_size=%s ppo_epochs=%s save_every=%s | versions %s" % (
+            settings.get("lr"), settings.get("steps"), settings.get("prompts_per_step"), settings.get("group_size"),
+            settings.get("ppo_epochs"), settings.get("save_every"), record.get("versions")))
+    except Exception as error:
+        if d.is_dir():
+            print("  run.json unavailable:", error)
+    if pairs:
+        per_pass = math.ceil(pairs / max(1, int(settings.get("prompts_per_step", 2))))
+    if rows:
+        totals = Counter()
+        for row in rows:
+            totals.update({k: v for k, v in row.get("grade_sums", {}).items() if isinstance(v, (int, float))})
+        print("  reward_mean by quarter :", quarters([row.get("reward_mean", 0.0) for row in rows]))
+        if "correctness_sum" in totals:
+            print("  correctness by quarter :", quarters([ratio(row, "correctness_sum", "rollouts") for row in rows]))
+            print("  valid JSON by quarter  :", quarters([ratio(row, "valid_schema", "rollouts") for row in rows]))
+        if "caption_reward_sum" in totals:
+            print("  caption IoU by quarter :", quarters([ratio(row, "caption_reward_sum", "caption_rollouts") for row in rows]))
+        print("  grad_norm by quarter   :", quarters([row.get("grad_norm", 0.0) for row in rows]))
+        if per_pass:
+            for line in by_pass(arm, steps, per_pass):
+                print("  " + line)
+        if "seconds" in rows[-1]:
+            print("  training hours         :", round(sum(row.get("seconds", 0.0) for row in rows) / 3600, 2))
+        if len(files) > 1:
+            first, last = files[0].stat().st_mtime, files[-1].stat().st_mtime
+            pace = (last - first) / (len(files) - 1)
+            left = max(0, int(settings.get("steps", args.steps)) - len(files))
+            print("  pace from file times   : %.1f s per step over %.2f h; %d steps left, about %.1f h; last step written %.0f min ago" % (
+                pace, (last - first) / 3600, left, left * pace / 3600, (time.time() - last) / 60))
+        print("  totals:", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in sorted(totals.items())}))
+    if sft_tensors is not None:
+        # Pass boundaries and the newest state show whether training moves the weights at all.
+        numbered = [(p, p.rsplit("-", 1)[1]) for p in saved]
+        marks = [p for p, number in numbered if per_pass and number.isdigit() and int(number) % per_pass == 0]
+        latest = "final" if (d / "final" / "adapter_model.safetensors").is_file() else (saved[-1] if saved else None)
+        for name in dict.fromkeys(marks + ([latest] if latest else [])):
+            try:
+                print("  weights vs SFT at %-18s: %s" % (name, movement(sft_tensors, d / name)))
+            except Exception as error:
+                print("  weights vs SFT at %-18s: unavailable: %s" % (name, error))
+
+
+section("training per arm (%s steps expected, learning rate %s)" % (args.steps, args.lr))
+for arm, root in ARMS:
+    try:
+        report_arm(arm, root)
+    except Exception as error:   # one unreadable folder must not hide the rest of the report
+        print("  [%s] report stopped: %s: %s" % (arm, type(error).__name__, error))
 
 section("MMAD evaluations (39670 answers expected)")
 evaluations = [("baseline", BASE), ("sft", SFT / "mmad" / "sft")]
