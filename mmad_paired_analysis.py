@@ -134,13 +134,13 @@ def read_csv_table(rel):
 
 
 def later_runs(suffixes):
-    """Methods of later runs, each paired with SFT, with its first run and with its controls."""
+    """Methods of later runs, each paired with SFT, its first run, the original model and its controls."""
     models, pairs = [], []
     for suffix in dict.fromkeys(suffixes):
         name = {arm: "%s@%s" % (arm, suffix) for arm in LATER}   # the whole suffix keeps two runs apart
         models += [(name[arm], "runs/%s%s/mmad/%s" % (LATER[arm], suffix, arm)) for arm in LATER]
         for arm in LATER:
-            pairs += [(name[arm], "sft"), (name[arm], arm)]
+            pairs += [(name[arm], "sft"), (name[arm], arm), (name[arm], "baseline")]
         pairs += [(name[first], name[second]) for first, second in CONTRASTS]
     return models, pairs
 
@@ -389,6 +389,7 @@ def main():
     point = score([X.sum(0, keepdims=True) for X in Xs], balanced)[2][0]   # [M, 8]
     rng = np.random.default_rng(SEED)
     boot = np.empty((replicates, M, 8))
+    boot_source = np.empty((replicates, 4, M, 8))   # within each source: the seven tasks and their mean
     for start in range(0, replicates, CHUNK):
         b = min(CHUNK, replicates - start)
         Ts = []
@@ -398,7 +399,9 @@ def main():
             draw += (np.arange(b, dtype=np.int64) * I)[:, None]
             W = np.bincount(draw.ravel(), minlength=b * I).reshape(b, I).astype(np.float64)
             Ts.append(W @ X)
-        boot[start:start + b] = score(Ts, balanced)[2]
+        by_source, source_mean, overall = score(Ts, balanced)
+        boot[start:start + b] = overall
+        boot_source[start:start + b] = np.concatenate([by_source, source_mean[..., None]], -1)
     nan_reps = int(np.isnan(boot).any(axis=(1, 2)).sum())
     out("bootstrap: %d replicates, images resampled within source, seed %d, %.1fs%s"
         % (replicates, SEED, time.time() - t1, "" if not nan_reps else ", %d replicates had an empty cell (ignored)" % nan_reps))
@@ -427,10 +430,25 @@ def main():
                 t1c, t2c = int((cf & ~cs & w).sum()), int((~cf & cs & w).sum())
                 txt += "  only1=%5d only2=%5d p=%s" % (t1c, t2c, fmt_p(mcnemar(t1c, t2c)))
             out(txt)
+        changed = preds[i] != preds[j]
+        out("   pred differs by task (%): "
+            + " | ".join("%s %.2f" % (ABBR[t], 100.0 * changed[task_id == t].mean()) for t in range(7)))
+        if s == "sft" and f != "baseline":
+            # Did training after SFT return answers to what the original model said?
+            # An invalid prediction never counts as repeating the original model.
+            back = changed & (answered[i] > 0) & (preds[i] == preds[MI["baseline"]])
+            cells = []
+            for t in range(7):
+                n = int(changed[task_id == t].sum())
+                cells.append("%s %s" % (ABBR[t], "%.1f" % (100.0 * back[task_id == t].sum() / n) if n else "n/a"))
+            total = int(changed.sum())
+            out("   of the %d differing answers, %d (%s) repeat the baseline's answer; by task (%% of the differing): %s"
+                % (total, int(back.sum()), "%.1f%%" % (100.0 * back.sum() / total) if total else "n/a", " | ".join(cells)))
 
     # ---------- 4. baseline vs sft ----------
     if "sft" in MI:
         ib, isf = MI["baseline"], MI["sft"]
+        later_loaded = [n for n, _ in later if n in MI]
         for title, g in (("baseline", tab[ib]), ("sft", tab[isf]), ("sft - baseline", tab[isf] - tab[ib])):
             out("")
             out("== per-source scores: %s ==" % title)
@@ -438,11 +456,22 @@ def main():
             for r in range(5):
                 fm = "%+8.2f" if "-" in title else "%8.2f"
                 out("%-11s" % rown[r] + "".join(fm % v for v in g[r]))
+        # Images are resampled within a source, so each source has its own interval.
+        for f, s in [("sft", "baseline")] + [(n, "sft") for n in later_loaded]:
+            d = boot_source[:, :, MI[f], :] - boot_source[:, :, MI[s], :]
+            lo, hi = np.nanpercentile(d, 2.5, axis=0), np.nanpercentile(d, 97.5, axis=0)
+            out("")
+            out("== per-source differences in pp with 95%% bootstrap intervals: %s - %s ==" % (f, s))
+            out("%-17s" % "" + "".join("%8s" % a for a in ABBR + ["Avg"]))
+            for r in range(4):
+                for label, values in (("diff", tab[MI[f], r] - tab[MI[s], r]), ("low", lo[r]), ("high", hi[r])):
+                    out("%-11s %-5s" % (rown[r], label) + "".join("%+8.2f" % v for v in values))
         for t in ("Defect Classification", "Defect Description"):
             w = task_id == TASKS.index(t)
             out("")
             out("== %s: letter distributions (n=%d) ==" % (t, int(w.sum())))
-            for lab, arr in (("gold", gold[w]), ("baseline pred", preds[ib][w]), ("sft pred", preds[isf][w])):
+            for lab, arr in [("gold", gold[w]), ("baseline pred", preds[ib][w]), ("sft pred", preds[isf][w])] + [
+                    (n + " pred", preds[MI[n]][w]) for n in later_loaded]:
                 cnt = Counter(arr.tolist()).most_common()
                 txt = " ".join("%s:%d" % (show(k), v) for k, v in cnt[:14])
                 if len(cnt) > 14:
@@ -451,11 +480,15 @@ def main():
             ok_b = corr[chosen[0]][ib][w] > 0
             ok_s = corr[chosen[0]][isf][w] > 0
             gl = gold[w]
+            letters = sorted(set(gl.tolist()), key=lambda x: (x is None, str(x)))
             accs = []
-            for k in sorted(set(gl.tolist()), key=lambda x: (x is None, str(x))):
+            for k in letters:
                 kk = gl == k
                 accs.append("%s %.1f/%.1f" % (show(k), 100 * ok_b[kk].mean(), 100 * ok_s[kk].mean()))
             out("  %-14s %s" % ("acc by gold b/s", " | ".join(accs)))
+            for n in later_loaded:
+                ok = corr[chosen[0]][MI[n]][w] > 0
+                out("  acc by gold, %s: %s" % (n, " | ".join("%s %.1f" % (show(k), 100 * ok[gl == k].mean()) for k in letters)))
     out("")
     out("done in %.1fs" % (time.time() - T0))
 

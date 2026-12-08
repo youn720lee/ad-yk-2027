@@ -229,8 +229,44 @@ class PairedAnalysisTest(unittest.TestCase):
             lost = sum(old == g != new for (_, _, _, g), new, old in zip(rows, later, first))
             self.assertIn(f"{name} - morphology-cycle-grpo | all {len(rows)} q: only1={gained} only2={lost} ", report)
             self.assertIn(f"{name} - sft | all {len(rows)} q: ", report)
+            self.assertIn(f"{name} - baseline | all {len(rows)} q: ", report)
             self.assertIn(f"{name} - morphology-annotation-grpo@{LATER}: skipped (model missing)", report)
             self.assertRegex(report, rf"{name} 0\.0000 \(")   # its saved scores are reproduced as well
+
+            # Every compared pair says where its answers differ; pairs with SFT also say how many
+            # of those answers went back to what the original model said.
+            self.assertEqual(report.count("pred differs by task (%):"), report.count(" q: only1="))
+            self.assertEqual(report.count("repeat the baseline's answer"), 8)
+            sft, original = predictions["sft"], predictions["baseline"]
+            differing = sum(new != old for new, old in zip(later, sft))
+            back = sum(new != old and new == first_answer for new, old, first_answer in zip(later, sft, original))
+            self.assertIn(f"   of the {differing} differing answers, {back} ({100 * back / differing:.1f}%) "
+                          "repeat the baseline's answer; by task (% of the differing): AD ", report)
+            # Two models that agree everywhere have no differing answers to take a share of.
+            self.assertIn("morphology-annotation-grpo - sft", report)
+            unchanged = report.split("-- [")[1:]
+            same = next(block for block in unchanged if "morphology-cycle-grpo - morphology-annotation-grpo |" in block)
+            self.assertIn("pred differs by task (%): AD 0.00 | DA 0.00", same)
+
+            # Differences within each source, with their own intervals.
+            self.assertIn("== per-source differences in pp with 95% bootstrap intervals: sft - baseline ==", report)
+            grid = report.split(f"== per-source differences in pp with 95% bootstrap intervals: {name} - sft ==\n")[1]
+            grid = grid.split("\n\n")[0].splitlines()
+            self.assertEqual(len(grid), 1 + 3 * len(SOURCES))
+
+            def source_rows(answers):
+                table = published_scores(rows, answers).splitlines()[1:]
+                return {line.split(",")[0]: [float(v) for v in line.split(",")[1:]] for line in table}
+            new_scores, sft_scores = source_rows(later), source_rows(sft)
+            for position, source in enumerate(SOURCES):
+                diff, low, high = (line.split() for line in grid[1 + 3 * position:4 + 3 * position])
+                self.assertEqual((diff[:2], low[:2], high[:2]), ([source, "diff"], [source, "low"], [source, "high"]))
+                expected = [a - b for a, b in zip(new_scores[source], sft_scores[source])]
+                for shown, value, lower, upper in zip(diff[2:], expected, low[2:], high[2:]):
+                    self.assertAlmostEqual(float(shown), value, delta=0.0051)
+                    self.assertLessEqual(float(lower), float(upper))
+            self.assertEqual(report.count(f"  {name} pred "), 2)   # classification and description letters
+            self.assertEqual(report.count(f"  acc by gold, {name}: 'A' "), 2)
 
 
 def write_adapter(folder, tensors, stored="F32"):
@@ -291,6 +327,78 @@ class ServerStatusTest(unittest.TestCase):
                           "largest change 1.30e+00, stored as F32" % "final", report)
             self.assertIn("1 steps left", report)
             self.assertNotIn("report stopped", report)
+
+    def test_reports_the_stretches_between_checkpoints(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            runs = root / "runs"
+            write_adapter(runs / "multidomain-sft-cap1000-seed17-v1" / "sft" / "final", {"a": [3.0, 4.0]})
+            morph = runs / "morphology-grpo-cap1000-steps8-seed17-lr1e-5-v1"
+            (morph / "data").mkdir(parents=True)
+            (morph / "data" / "counts.json").write_text(json.dumps({"paired_examples": 8}), encoding="utf-8")
+            arm = morph / "morphology-cycle-grpo"
+            (arm / "metrics").mkdir(parents=True)
+            settings = dict(lr=1e-05, steps=8, prompts_per_step=2, group_size=8, ppo_epochs=2, save_every=2)
+            (arm / "run.json").write_text(json.dumps(dict(args=settings, versions=["2.9", "5.0", "0.18"])), encoding="utf-8")
+            for step in range(1, 9):   # four steps make one pass over eight pairs
+                sums = dict(rollouts=16, valid_schema=16, correctness_sum=8.0, type_graded=16, type_correct=4,
+                            attribute_accuracy_sum=12.0, attribute_distinctive=8, visual_cycle_correct=4, groups=2,
+                            flat_groups=int(step > 4), groups_changed_by_cycle=int(step == 1), optimizer_updates=2)
+                record = dict(grade_sums=sums, grad_norm=0.5, generated_tokens=320, reward_mean=0.375, step=step)
+                (arm / "metrics" / f"{step:07d}.json").write_text(json.dumps(record), encoding="utf-8")
+            write_adapter(arm / "checkpoint-0000002", {"a": [3.0, 4.5]})
+            write_adapter(arm / "checkpoint-0000004", {"a": [3.0, 5.0]})
+            (arm / "checkpoint-0000006").mkdir()   # a checkpoint that is still being written
+            write_adapter(arm / "checkpoint-0000008", {"a": [4.0, 4.0]})
+            result = run_tool("server_status.py", root, "--steps", "8", "--lr", "1e-5")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = result.stdout
+            measures = ("reward 0.3750 | correctness 0.5000 | type 0.2500 | attributes 0.7500 | valid 1.0000 | "
+                        "eligible 0.5000 | verified 0.5000 | ")
+            # A line ends with the distance from SFT of the adapter saved at its last step, if one was saved.
+            self.assertIn("pass 1: 4/4 steps | " + measures + "flat groups 0/8 | changed by cycle 1 | updates 8 | "
+                          "tokens per response 20.0 | weights vs SFT 20.00%\n", report)
+            self.assertIn("steps 1-2: 2/2 steps | " + measures + "flat groups 0/4 | changed by cycle 1 | updates 4 | "
+                          "tokens per response 20.0 | weights vs SFT 10.00%\n", report)
+            self.assertIn("steps 3-4: 2/2 steps | " + measures + "flat groups 0/4 | changed by cycle 0 | updates 4 | "
+                          "tokens per response 20.0 | weights vs SFT 20.00%\n", report)
+            self.assertIn("steps 5-6: 2/2 steps | " + measures + "flat groups 2/4 | changed by cycle 0 | updates 4 | "
+                          "tokens per response 20.0 | weights vs SFT unavailable\n", report)
+            self.assertIn("steps 7-8: 2/2 steps | " + measures + "flat groups 2/4 | changed by cycle 0 | updates 4 | "
+                          "tokens per response 20.0 | weights vs SFT 20.00%\n", report)
+            self.assertIn("weights vs SFT at checkpoint-0000004: relative change 20.0000%", report)
+            self.assertIn("weights vs SFT at checkpoint-0000008: relative change 20.0000%", report)
+            self.assertNotIn("report stopped", report)
+
+            def report_for(**changed):
+                settings.update(changed)
+                (arm / "run.json").write_text(json.dumps(dict(args=settings, versions=["2.9", "5.0", "0.18"])),
+                                              encoding="utf-8")
+                return run_tool("server_status.py", root, "--steps", "8", "--lr", "1e-5").stdout
+
+            # A long run merges neighbouring stretches, so that at most 16 are printed.
+            report = report_for(steps=64)
+            self.assertNotIn("steps 1-", report)   # the same stretch as a pass is not repeated
+            self.assertIn("pass 1: 4/4 steps | " + measures + "flat groups 0/8 | changed by cycle 1 | updates 8 | "
+                          "tokens per response 20.0 | weights vs SFT 20.00%\n", report)
+            report = report_for(steps=96)
+            self.assertIn("steps 1-6: 6/6 steps", report)
+            self.assertIn("steps 7-12: 2/6 steps", report)
+
+            # Training that stops between two checkpoints saves its last adapter at the final step.
+            sums = dict(rollouts=16, valid_schema=16, correctness_sum=8.0, type_graded=16, type_correct=4,
+                        attribute_accuracy_sum=12.0, attribute_distinctive=8, visual_cycle_correct=4, groups=2,
+                        flat_groups=2, groups_changed_by_cycle=0, optimizer_updates=0)
+            record = dict(grade_sums=sums, grad_norm=0.0, generated_tokens=320, reward_mean=0.375, step=9)
+            (arm / "metrics" / "0000009.json").write_text(json.dumps(record), encoding="utf-8")
+            write_adapter(arm / "checkpoint-0000009", {"a": [3.0, 5.5]})
+            report = report_for(steps=9, save_every=6)
+            self.assertIn("steps 1-6: 6/6 steps", report)
+            self.assertIn("steps 7-9: 3/3 steps | " + measures + "flat groups 4/6 | changed by cycle 0 | updates 4 | "
+                          "tokens per response 20.0 | weights vs SFT 30.00%\n", report)
+            self.assertIn("pass 3: 1/4 steps | " + measures + "flat groups 2/2 | changed by cycle 0 | updates 0 | "
+                          "tokens per response 20.0 | weights vs SFT 30.00%\n", report)
+            self.assertNotIn("steps 7-12:", report)
 
     def test_summarizes_training_and_evaluation_without_writing(self):
         with TemporaryDirectory() as temp:

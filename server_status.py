@@ -85,8 +85,10 @@ def read_adapter(folder):
     return tensors, "+".join(sorted(stored))
 
 
-def movement(start, folder):
-    """How far the adapter in folder is from the SFT adapter it started from."""
+def distance(start, folder):
+    """How far the adapter in folder is from the SFT adapter it started from: relative size of the
+    change in percent, percent of values that differ, largest change and stored precision.
+    A sentence instead if the two adapters cannot be compared."""
     import numpy as np
     current, stored = read_adapter(folder)
     if set(current) != set(start) or any(current[k].shape != start[k].shape for k in start):
@@ -95,22 +97,30 @@ def movement(start, folder):
     base = math.sqrt(sum(float(np.dot(v.ravel(), v.ravel())) for v in start.values()))
     moved = math.sqrt(sum(float(np.dot(d, d)) for d in change))
     touched = sum(int(np.count_nonzero(d)) for d in change) / sum(d.size for d in change)
-    return "relative change %.4f%%, %.1f%% of values differ, largest change %.2e, stored as %s" % (
-        100 * moved / base, 100 * touched, max(float(np.abs(d).max()) for d in change), stored)
+    return 100 * moved / base, 100 * touched, max(float(np.abs(d).max()) for d in change), stored
 
 
-def by_pass(arm, steps, per_pass):
-    """Means over each pass through the training pairs; every pass sees every pair once."""
-    passes = {}
-    for step, row in steps:   # by step number, so a missing file cannot shift later steps into another pass
-        passes.setdefault((step - 1) // per_pass, []).append(row)
+def movement(measured):
+    if isinstance(measured, str):
+        return measured
+    return "relative change %.4f%%, %.1f%% of values differ, largest change %.2e, stored as %s" % measured
+
+
+def by_stretch(arm, steps, length, describe, note=None):
+    """Means over stretches of `length` steps. A pass through the training pairs is one such
+    stretch, in which every pair is seen once. `describe` gives a stretch's name, the number of
+    steps planned in it and its last step; `note` adds cells about the adapter saved at that step."""
+    stretches = {}
+    for step, row in steps:   # by step number, so a missing file cannot shift later steps into another stretch
+        stretches.setdefault((step - 1) // length, []).append(row)
     table = []
-    for index, part in sorted(passes.items()):
+    for index, part in sorted(stretches.items()):
         sums = Counter()
         for row in part:
             sums.update({k: v for k, v in row.get("grade_sums", {}).items() if isinstance(v, (int, float))})
         rollouts = max(1, sums["rollouts"])
-        cells = ["pass %d: %d/%d steps" % (index + 1, len(part), per_pass),
+        title, expected, last = describe(index)
+        cells = ["%s: %d/%d steps" % (title, len(part), expected),
                  "reward %.4f" % (sum(row.get("reward_mean", 0.0) for row in part) / len(part))]
         if "correctness_sum" in sums:
             cells += ["correctness %.4f" % (sums["correctness_sum"] / rollouts),
@@ -123,9 +133,14 @@ def by_pass(arm, steps, per_pass):
         if "caption_reward_sum" in sums:
             cells.append("caption IoU %.4f" % (sums["caption_reward_sum"] / max(1, sums["caption_rollouts"])))
         flat = "flat_groups" if "flat_groups" in sums else "flat_caption_groups"
-        cells += ["%s %d/%d" % (flat.replace("_", " "), sums[flat], sums["groups"]),
-                  "updates %d" % sums["optimizer_updates"],
+        cells.append("%s %d/%d" % (flat.replace("_", " "), sums[flat], sums["groups"]))
+        # Groups in which the extra reward term gave the rollouts a different relative credit.
+        cells += ["%s %d" % (key[len("groups_"):].replace("_", " "), sums[key])
+                  for key in sorted(sums) if key.startswith("groups_changed_by_")]
+        cells += ["updates %d" % sums["optimizer_updates"],
                   "tokens per response %.1f" % (sum(row.get("generated_tokens", 0) for row in part) / rollouts)]
+        if note:
+            cells += note(last)
         table.append(" | ".join(cells))
     return table
 
@@ -174,6 +189,43 @@ def report_arm(arm, root):
             print("  run.json unavailable:", error)
     if pairs:
         per_pass = math.ceil(pairs / max(1, int(settings.get("prompts_per_step", 2))))
+    measured = {}
+
+    def weights(name):   # each saved adapter is read once
+        if name not in measured:
+            try:
+                measured[name] = distance(sft_tensors, d / name)
+            except Exception as error:
+                measured[name] = "unavailable: %s" % error
+        return measured[name]
+
+    def vs_sft(step):   # distance from the SFT adapter of the adapter saved at this step, if one was saved
+        name = "checkpoint-%07d" % step
+        if sft_tensors is None or name not in saved:
+            return []
+        found = weights(name)
+        return ["weights vs SFT " + ("unavailable" if isinstance(found, str) else "%.2f%%" % found[0])]
+
+    # Stretches between saved checkpoints, merged so that a long run prints at most 16 of them.
+    between = planned = 0
+    try:
+        every, planned = int(settings["save_every"]), int(settings["steps"])
+        if every > 0 and planned > 0:
+            between = every * math.ceil(math.ceil(planned / every) / 16)
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    def last_step(index, length):   # training stops at the planned step, where the trainer also saves
+        first, last = index * length + 1, (index + 1) * length
+        return planned if first <= planned < last else last
+
+    def whole_pass(index):   # a pass that training cuts short stays measured against a whole pass
+        return "pass %d" % (index + 1), per_pass, last_step(index, per_pass)
+
+    def between_checkpoints(index):
+        first, last = index * between + 1, last_step(index, between)
+        return "steps %d-%d" % (first, last), last - first + 1, last
+
     if rows:
         totals = Counter()
         for row in rows:
@@ -186,7 +238,10 @@ def report_arm(arm, root):
             print("  caption IoU by quarter :", quarters([ratio(row, "caption_reward_sum", "caption_rollouts") for row in rows]))
         print("  grad_norm by quarter   :", quarters([row.get("grad_norm", 0.0) for row in rows]))
         if per_pass:
-            for line in by_pass(arm, steps, per_pass):
+            for line in by_stretch(arm, steps, per_pass, whole_pass, vs_sft):
+                print("  " + line)
+        if between and between != per_pass:
+            for line in by_stretch(arm, steps, between, between_checkpoints, vs_sft):
                 print("  " + line)
         if "seconds" in rows[-1]:
             print("  training hours         :", round(sum(row.get("seconds", 0.0) for row in rows) / 3600, 2))
@@ -203,10 +258,7 @@ def report_arm(arm, root):
         marks = [p for p, number in numbered if per_pass and number.isdigit() and int(number) % per_pass == 0]
         latest = "final" if (d / "final" / "adapter_model.safetensors").is_file() else (saved[-1] if saved else None)
         for name in dict.fromkeys(marks + ([latest] if latest else [])):
-            try:
-                print("  weights vs SFT at %-18s: %s" % (name, movement(sft_tensors, d / name)))
-            except Exception as error:
-                print("  weights vs SFT at %-18s: unavailable: %s" % (name, error))
+            print("  weights vs SFT at %-18s: %s" % (name, movement(weights(name))))
 
 
 section("training per arm (%s steps expected, learning rate %s)" % (args.steps, args.lr))
