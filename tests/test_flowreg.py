@@ -33,7 +33,7 @@ from flowreg_model import (
     strip_register_tokens,
 )
 from flowreg_oracle_check import summarize_scores
-from flowreg_train import lr_multiplier
+from flowreg_train import format_duration, format_step_line, format_val_block, lr_multiplier
 
 
 class _MockDecoderLayer(nn.Module):
@@ -335,6 +335,20 @@ class FlowRegModelTests(unittest.TestCase):
         self.assertAlmostEqual(lr_multiplier(0, 100, 10), 0.1)
         self.assertAlmostEqual(lr_multiplier(9, 100, 10), 1.0)
         self.assertAlmostEqual(lr_multiplier(100, 100, 10), 0.1)
+        self.assertEqual(format_duration(3725), "1h 02m")
+        self.assertEqual(format_duration(125), "2m 05s")
+        line = format_step_line(
+            10, 100, 0, 2,
+            dict(loss=1.2, qa_loss=0.9, align_loss=0.3, transport_norm=0.4, grad_norm=0.5, lr=1e-4, seconds=3.5),
+            {"Anomaly Detection": 80.0, "Defect Localization": 70.0},
+            35.0, 315.0, "flow",
+        )
+        self.assertIn("Step   10/100", line)
+        self.assertIn("ETA 5m 15s", line)
+        self.assertIn("fm=0.300", line)
+        vblock = format_val_block(200, 1470, dict(scores, AD_normal=50.0, AD_defective=100.0, transport_norm_normal=0.2, transport_norm_defective=0.4), scores, 68.75, True, 42.0)
+        self.assertIn("NEW BEST", vblock)
+        self.assertIn("2.00x", vblock)
 
     def test_flowreg_shell_uses_lf_line_endings(self):
         sh_path = Path(__file__).resolve().parents[1] / "flowreg.sh"
