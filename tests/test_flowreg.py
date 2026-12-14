@@ -26,6 +26,7 @@ from flowreg_model import (
     RegisterVelocityNet,
     concise_summary,
     extract_teacher_targets_multi_layer,
+    get_text_hidden_size,
     insert_register_tokens,
     locate_visual_spans,
     make_fixed_length_tokens,
@@ -235,6 +236,7 @@ class FlowRegModelTests(unittest.TestCase):
     def test_oracle_multi_layer_early_exit_and_injection(self):
         torch.manual_seed(0)
         base = _MockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        self.assertEqual(get_text_hidden_size(base), 32)
         for p in base.parameters():
             p.requires_grad_(False)
 
@@ -258,6 +260,7 @@ class FlowRegModelTests(unittest.TestCase):
     def test_flow_mse_static_training_and_frozen_backbone_and_generate(self):
         torch.manual_seed(7)
         base = _MockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        self.assertEqual(get_text_hidden_size(base), 32)
         for p in base.parameters():
             p.requires_grad_(False)
 

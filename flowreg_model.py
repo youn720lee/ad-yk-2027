@@ -381,8 +381,12 @@ def _config_vision_ids(base_model, tokenizer=None):
 
 def get_text_hidden_size(base_model):
     cfg = base_model.config
-    text_cfg = getattr(cfg, "text_config", cfg)
-    return int(getattr(text_cfg, "hidden_size", getattr(cfg, "hidden_size")))
+    text_cfg = getattr(cfg, "text_config", None)
+    if text_cfg is not None and hasattr(text_cfg, "hidden_size"):
+        return int(text_cfg.hidden_size)
+    if hasattr(cfg, "hidden_size"):
+        return int(cfg.hidden_size)
+    return int(_embed_tokens(base_model).weight.shape[1])
 
 
 @torch.no_grad()
