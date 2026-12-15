@@ -32,7 +32,8 @@ def select_eval_subset(rows, max_images):
         return list(rows)
     buckets = defaultdict(list)
     for row in rows:
-        buckets[(row["source"], bool(row["defective"]))].append(row)
+        regime = row.get("anomaly_regime", "physical" if row["defective"] else "normal")
+        buckets[(row["source"], regime)].append(row)
     keys = sorted(buckets)
     selected = []
     idx = 0

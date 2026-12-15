@@ -1,4 +1,4 @@
-"""Mid-Layer Privileged Register Flow Matching (FlowReg) for Qwen3-VL.
+"""Mid-Layer Privileged Register Flow Matching (FlowReg v1 & v2) for Qwen3-VL.
 
 Implements one unified architecture supporting four strictly controlled modes:
 - ``oracle``: Step-0 zero-training upper bound (inject frozen self-teacher targets x_1).
@@ -7,7 +7,21 @@ Implements one unified architecture supporting four strictly controlled modes:
 - ``flow``  : Proposed Rectified Flow Matching ODE transporting registers from initial
               full-image states H_R^(l) (or Gaussian prior) onto the frozen LLM's native
               defect-focused semantic-visual manifold x_1^(l).
+
+FlowReg v2 (Anti-Collapse Null-Equilibrium Factorized Register Flow) adds three tightly
+coupled mathematical properties inside the same Layer-l operator (100% backward compatible
+with v1 checkpoints via default config values ``use_gate=False, num_slots=1``):
+1. Question-Conditioned Visual-Aware Transport Gate ``g_theta(H_V^role, q) in [0, 1]^K``:
+   modulates the ODE velocity ``dx/dt = g_theta * v_theta(...)`` so object-understanding
+   queries (OA/OC) and normal regions stay on the frozen backbone's identity manifold.
+2. 4-Slot Factorized Register Subspaces (``num_slots=4``, K = 4 x 6 tokens):
+   explicitly partitions Status / Spatial / Geometry / Photometry subspaces with learned
+   slot embeddings and exact per-slot teacher tokenization.
+3. Anti-Collapse Regularization & Diagnostics:
+   inter-slot orthogonality loss, class-aware cross-sample EMA dispersion bank, and
+   Shannon effective rank (``erank``) monitoring to prevent Register Mode Collapse.
 """
+from collections import deque
 from contextlib import contextmanager
 import json
 import math
@@ -21,6 +35,7 @@ import torch.nn.functional as F
 MODES = ("oracle", "static", "mse", "flow")
 SOURCES = ("bridge", "noise")
 SOLVERS = ("euler", "heun")
+SLOT_KEYS = ("status", "spatial", "geometry", "photometry")
 
 
 class _StopAfterLayer(Exception):
@@ -84,7 +99,6 @@ class AdaLNFlowBlock(nn.Module):
             nn.Linear(hidden, dim, bias=False),
         )
 
-        # 9 modulation vectors: (shift, scale, gate) x 3 sub-layers.
         # Keep shifts/scales at 0 and small nonzero gates (0.1) so cross-attention features
         # reach out_proj on step 1 while out_proj=0 guarantees exact v_theta == 0 at step 0.
         self.ada = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
@@ -102,7 +116,6 @@ class AdaLNFlowBlock(nn.Module):
         v = v.view(bsz, nk, self.num_heads, self.head_dim).transpose(1, 2)
         attn_mask = None
         if key_mask is not None:
-            # key_mask: [B, nk] boolean True where valid -> broadcast [B, 1, 1, nk]
             attn_mask = key_mask[:, None, None, :]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
@@ -129,8 +142,39 @@ class AdaLNFlowBlock(nn.Module):
         return x
 
 
+def _pool_role_visual_summary(vis_encoded, vis_roles=None, vis_mask=None):
+    """Pool query mean and (query - ref) visual difference in flow_dim space."""
+    bsz, n_vis, dim = vis_encoded.shape
+    device = vis_encoded.device
+    if n_vis == 0:
+        z = torch.zeros((bsz, dim), device=device, dtype=torch.float32)
+        return z, z
+
+    v = vis_encoded.float()
+    if vis_roles is None:
+        if vis_mask is not None:
+            w = vis_mask.float().unsqueeze(-1)
+            q_mean = (v * w).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
+        else:
+            q_mean = v.mean(dim=1)
+        return q_mean, torch.zeros_like(q_mean)
+
+    valid = vis_mask if vis_mask is not None else torch.ones((bsz, n_vis), device=device, dtype=torch.bool)
+    q_mask = ((vis_roles == 2) & valid).float().unsqueeze(-1)
+    r_mask = ((vis_roles == 1) & valid).float().unsqueeze(-1)
+    any_mask = valid.float().unsqueeze(-1)
+
+    q_cnt = q_mask.sum(dim=1)
+    r_cnt = r_mask.sum(dim=1)
+    any_mean = (v * any_mask).sum(dim=1) / any_mask.sum(dim=1).clamp_min(1.0)
+    q_mean = torch.where(q_cnt > 0, (v * q_mask).sum(dim=1) / q_cnt.clamp_min(1.0), any_mean)
+    r_mean = (v * r_mask).sum(dim=1) / r_cnt.clamp_min(1.0)
+    vis_diff = torch.where(r_cnt > 0, q_mean - r_mean, torch.zeros_like(q_mean))
+    return q_mean, vis_diff
+
+
 class RegisterVelocityNet(nn.Module):
-    """Conditional velocity field v_theta(x_t, t | H_vis, [H_Q]) operating in float32."""
+    """Conditional (and optionally gated/slot-factorized) velocity field v_theta in float32."""
 
     def __init__(
         self,
@@ -140,6 +184,8 @@ class RegisterVelocityNet(nn.Module):
         num_blocks=4,
         num_heads=8,
         condition_on_question=False,
+        use_gate=False,
+        num_slots=1,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -148,10 +194,25 @@ class RegisterVelocityNet(nn.Module):
         self.num_blocks = int(num_blocks)
         self.num_heads = int(num_heads)
         self.condition_on_question = bool(condition_on_question)
+        self.use_gate = bool(use_gate)
+        self.num_slots = int(num_slots)
+        if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
+            raise ValueError(
+                f"num_registers ({self.num_registers}) must be divisible by num_slots ({self.num_slots})"
+            )
 
         self.x_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         self.vis_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         self.reg_pos = nn.Parameter(torch.randn(1, num_registers, flow_dim) * 0.02)
+        if self.num_slots > 1:
+            self.slot_emb = nn.Embedding(self.num_slots, flow_dim)
+            nn.init.normal_(self.slot_emb.weight, mean=0.0, std=0.02)
+            slot_ids = torch.arange(num_registers, dtype=torch.long) // (num_registers // self.num_slots)
+            self.register_buffer("slot_ids", slot_ids, persistent=False)
+        else:
+            self.slot_emb = None
+            self.register_buffer("slot_ids", torch.zeros(num_registers, dtype=torch.long), persistent=False)
+
         # Visual role embedding: 0=unused/generic, 1=normal reference image, 2=query image
         self.vis_role_emb = nn.Embedding(3, flow_dim)
         nn.init.zeros_(self.vis_role_emb.weight)
@@ -161,11 +222,22 @@ class RegisterVelocityNet(nn.Module):
             nn.SiLU(),
             nn.Linear(flow_dim, flow_dim),
         )
-        if self.condition_on_question:
+        if self.condition_on_question or self.use_gate:
             self.q_proj = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
-            nn.init.zeros_(self.q_proj[1].weight)
+            nn.init.normal_(self.q_proj[1].weight, mean=0.0, std=0.02 if self.use_gate else 0.0)
         else:
             self.q_proj = None
+
+        if self.use_gate:
+            self.gate_net = nn.Sequential(
+                nn.Linear(3 * flow_dim, flow_dim // 2),
+                nn.SiLU(),
+                nn.Linear(flow_dim // 2, num_registers),
+            )
+            nn.init.zeros_(self.gate_net[2].weight)
+            nn.init.zeros_(self.gate_net[2].bias)
+        else:
+            self.gate_net = None
 
         self.blocks = nn.ModuleList([AdaLNFlowBlock(flow_dim, num_heads=num_heads) for _ in range(num_blocks)])
         self.out_norm = RMSNorm(flow_dim)
@@ -184,43 +256,163 @@ class RegisterVelocityNet(nn.Module):
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
         return v
 
-    def forward_encoded(self, x_t, t, vis_encoded, vis_mask=None, q_summary=None):
-        """Evaluate velocity using pre-projected visual context (fast across ODE steps)."""
-        x = self.x_in(x_t.float()) + self.reg_pos[:, :x_t.shape[1], :]
-        cond = self.time_mlp(sinusoidal_timestep_embedding(t, self.flow_dim))
+    def compute_gate(self, vis_encoded, vis_roles=None, vis_mask=None, q_summary=None):
+        """Return per-register transport gate g in [0, 1] of shape [B, K, 1] (or None if ungated)."""
+        if self.gate_net is None:
+            return None
+        if vis_encoded is not None:
+            q_mean, vis_diff = _pool_role_visual_summary(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask)
+            bsz = vis_encoded.shape[0]
+            device = vis_encoded.device
+        elif q_summary is not None:
+            bsz = q_summary.shape[0]
+            device = q_summary.device
+            q_mean = torch.zeros((bsz, self.flow_dim), device=device, dtype=torch.float32)
+            vis_diff = q_mean
+        else:
+            raise ValueError("compute_gate requires vis_encoded or q_summary")
+
         if self.q_proj is not None and q_summary is not None:
+            q_vec = self.q_proj(q_summary.float())
+        else:
+            q_vec = torch.zeros((bsz, self.flow_dim), device=device, dtype=torch.float32)
+
+        gate_in = torch.cat([q_vec, q_mean, vis_diff], dim=-1)
+        return torch.sigmoid(self.gate_net(gate_in)).unsqueeze(-1)
+
+    def forward_encoded(self, x_t, t, vis_encoded, vis_mask=None, q_summary=None, gate=None):
+        """Evaluate velocity using pre-projected visual context (fast across ODE steps)."""
+        k_len = x_t.shape[1]
+        x = self.x_in(x_t.float()) + self.reg_pos[:, :k_len, :]
+        if self.slot_emb is not None:
+            x = x + self.slot_emb(self.slot_ids[:k_len]).unsqueeze(0)
+        cond = self.time_mlp(sinusoidal_timestep_embedding(t, self.flow_dim))
+        if self.condition_on_question and self.q_proj is not None and q_summary is not None:
             cond = cond + self.q_proj(q_summary.float())
         for block in self.blocks:
             x = block(x, cond, vis_encoded, vis_mask=vis_mask)
         shift, scale = self.out_ada(cond).chunk(2, dim=-1)
         x = _modulate(self.out_norm(x), shift, scale)
-        return self.out_proj(x)
+        v = self.out_proj(x)
+        if gate is not None:
+            v = v * gate[:, :k_len, :]
+        return v
 
     def forward(self, x_t, t, h_vis, vis_roles=None, vis_mask=None, q_summary=None):
         vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles)
-        return self.forward_encoded(x_t, t, vis_encoded, vis_mask=vis_mask, q_summary=q_summary)
+        gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+        return self.forward_encoded(x_t, t, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate)
 
-    def integrate(self, x_init, h_vis, vis_roles=None, vis_mask=None, q_summary=None, steps=4, solver="euler"):
-        """Integrate dx/dt = v_theta(x, t | H_vis) from t=0 to t=1."""
+    def integrate(
+        self,
+        x_init,
+        h_vis,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        steps=4,
+        solver="euler",
+        return_gate=False,
+    ):
+        """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, q) from t=0 to t=1."""
         if steps < 1:
             raise ValueError("ODE integration steps must be >= 1")
         if solver not in SOLVERS:
             raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
         vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles)
+        gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
         x = x_init.float()
         bsz = x.shape[0]
         dt = 1.0 / float(steps)
         for step in range(steps):
             t0 = torch.full((bsz,), step * dt, device=x.device, dtype=torch.float32)
-            v0 = self.forward_encoded(x, t0, vis_encoded, vis_mask=vis_mask, q_summary=q_summary)
+            v0 = self.forward_encoded(x, t0, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate)
             if solver == "heun":
                 x_pred = x + dt * v0
                 t1 = torch.full((bsz,), (step + 1) * dt, device=x.device, dtype=torch.float32)
-                v1 = self.forward_encoded(x_pred, t1, vis_encoded, vis_mask=vis_mask, q_summary=q_summary)
+                v1 = self.forward_encoded(x_pred, t1, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate)
                 x = x + 0.5 * dt * (v0 + v1)
             else:
                 x = x + dt * v0
+        if return_gate:
+            return x, gate
         return x
+
+
+def compute_slot_orthogonality_loss(delta_r, num_slots=4):
+    """Penalize off-diagonal cosine similarity between the M register slot centroids.
+
+    Returns ``(ortho_loss_tensor, mean_abs_offdiag_cosine_float)``.
+    """
+    if num_slots <= 1:
+        z = delta_r.new_zeros(())
+        return z, 0.0
+    bsz, k_len, dim = delta_r.shape
+    if k_len % num_slots != 0:
+        z = delta_r.new_zeros(())
+        return z, 0.0
+    per_slot = k_len // num_slots
+    slots = delta_r.float().view(bsz, num_slots, per_slot, dim).mean(dim=2)  # [B, M, D]
+    norms = slots.norm(dim=-1, keepdim=True)
+    # Avoid NaN gradients when delta_r is exactly zero at step 0
+    safe_slots = slots / norms.clamp_min(1e-6)
+    gram = torch.bmm(safe_slots, safe_slots.transpose(1, 2))  # [B, M, M]
+    eye = torch.eye(num_slots, device=delta_r.device, dtype=torch.bool).unsqueeze(0)
+    off = gram.masked_select(~eye)
+    ortho_loss = off.pow(2).mean()
+    mean_abs_cos = float(off.detach().abs().mean().item())
+    return ortho_loss, mean_abs_cos
+
+
+@torch.no_grad()
+def compute_effective_rank(delta_r):
+    """Roy & Vetterli (2007) Shannon effective rank of transported registers in [1, K]."""
+    mat = delta_r.detach().float()
+    if mat.ndim == 3:
+        mat = mat[0]
+    if mat.norm().item() < 1e-8:
+        return 0.0
+    sv = torch.linalg.svdvals(mat)
+    total = sv.sum().item()
+    if total <= 1e-12:
+        return 0.0
+    p = (sv / total).clamp_min(1e-12)
+    entropy = -(p * p.log()).sum().item()
+    return float(math.exp(entropy))
+
+
+class RegisterDispersionBank:
+    """Class-aware ring buffer preventing cross-sample mode collapse onto a single attractor.
+
+    Stores detached unit transport directions ``(u, defect_label)`` from recent defective
+    images and penalizes cosine similarity above ``margin`` between DIFFERENT defect classes.
+    Uses negligible memory (``max_size x D`` floats) and zero extra forward passes.
+    """
+
+    def __init__(self, max_size=48, margin=0.25):
+        self.max_size = int(max_size)
+        self.margin = float(margin)
+        self.entries = deque(maxlen=self.max_size)
+
+    def loss_and_update(self, delta_r, class_label):
+        """Compute differentiable dispersion loss for current defective delta_r, then enqueue."""
+        if not class_label:
+            return delta_r.new_zeros(())
+        vec = delta_r.float().mean(dim=(0, 1))  # [D]
+        norm = vec.norm().clamp_min(1e-6)
+        u = vec / norm
+
+        neg_vecs = [v for (v, lbl) in self.entries if lbl != class_label]
+        if neg_vecs and norm.item() > 1e-5:
+            bank = torch.stack(neg_vecs, dim=0).to(device=u.device, dtype=torch.float32)
+            sims = torch.mv(bank, u)  # [N_neg]
+            loss = F.relu(sims - self.margin).pow(2).mean()
+        else:
+            loss = delta_r.new_zeros(())
+
+        if norm.item() > 1e-5:
+            self.entries.append((u.detach().cpu(), str(class_label)))
+        return loss
 
 
 def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_token_id):
@@ -228,7 +420,6 @@ def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_toke
     ids = input_ids_1d.tolist()
     ends = [i for i, tok in enumerate(ids) if tok == vision_end_id]
     if not ends:
-        # Fallback if a mock/test input has image_token_id without explicit vision_end_id
         img_pos = [i for i, tok in enumerate(ids) if tok == image_token_id]
         if not img_pos:
             raise ValueError("No visual tokens found in input_ids; cannot place registers")
@@ -246,7 +437,6 @@ def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_toke
 
     roles = [0] * len(ids)
     for span_idx, (s, e) in enumerate(spans):
-        # Last span is always the query image (role=2); earlier span(s) are reference image(s) (role=1).
         role = 2 if span_idx == len(spans) - 1 else 1
         for pos in range(s, e + 1):
             if ids[pos] == image_token_id:
@@ -255,12 +445,7 @@ def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_toke
 
 
 def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id, image_token_id):
-    """Insert K register placeholder tokens right after the query image's <|vision_end|>.
-
-    Returns ``(new_inputs, meta)`` where ``new_inputs`` is ready for Qwen3VLForConditionalGeneration
-    (letting ``get_rope_index`` compute exact 3D M-RoPE automatically), and ``meta`` stores
-    register slices and visual role masks for the mid-layer hook.
-    """
+    """Insert K register placeholder tokens right after the query image's <|vision_end|>."""
     input_ids = inputs["input_ids"]
     bsz, seq_len = input_ids.shape
     device = input_ids.device
@@ -303,7 +488,6 @@ def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id
     new_inputs["attention_mask"] = torch.stack(new_mask_list, dim=0)
     for key in extra_seq_keys:
         new_inputs[key] = torch.stack(new_extras[key], dim=0)
-    # Force Qwen3VLModel to recompute 3D M-RoPE positions for the extended sequence.
     new_inputs.pop("position_ids", None)
     meta = dict(
         orig_seq_len=seq_len,
@@ -338,45 +522,46 @@ def default_placeholder_token_id(tokenizer):
         if len(ids) == 1:
             return int(ids[0])
     pad = getattr(tokenizer, "pad_token_id", None)
-    if pad is not None:
-        return int(pad)
-    return 0
+    return int(pad) if pad is not None else 0
+
+
+def _config_vision_ids(model, tokenizer=None):
+    cfg = model.config
+    vs = getattr(cfg, "vision_start_token_id", None)
+    ve = getattr(cfg, "vision_end_token_id", None)
+    im = getattr(cfg, "image_token_id", None)
+    if tokenizer is not None:
+        if vs is None:
+            vs = tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        if ve is None:
+            ve = tokenizer.convert_tokens_to_ids("<|vision_end|>")
+        if im is None:
+            im = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    return int(vs), int(ve), int(im)
 
 
 def _decoder_layers(base_model):
-    """Resolve Qwen3VLTextModel decoder layers across Qwen3VL wrappers or mock models."""
-    if hasattr(base_model, "model") and hasattr(base_model.model, "language_model"):
-        return base_model.model.language_model.layers
-    if hasattr(base_model, "language_model") and hasattr(base_model.language_model, "layers"):
-        return base_model.language_model.layers
-    raise AttributeError("Could not locate language_model.layers on base model")
+    candidates = [
+        lambda m: m.model.language_model.layers,
+        lambda m: m.language_model.model.layers,
+        lambda m: m.language_model.layers,
+        lambda m: m.model.layers,
+    ]
+    for fn in candidates:
+        try:
+            layers = fn(base_model)
+            if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+                return layers
+        except AttributeError:
+            continue
+    raise AttributeError("Could not locate decoder layers on Qwen3-VL model")
 
 
 def _embed_tokens(base_model):
-    if hasattr(base_model, "get_input_embeddings"):
-        emb = base_model.get_input_embeddings()
-        if emb is not None:
-            return emb
-    if hasattr(base_model, "model") and hasattr(base_model.model, "language_model"):
-        return base_model.model.language_model.embed_tokens
-    raise AttributeError("Could not locate embed_tokens on base model")
-
-
-def _config_vision_ids(base_model, tokenizer=None):
-    cfg = getattr(base_model, "config", None)
-    image_id = getattr(cfg, "image_token_id", None)
-    vstart_id = getattr(cfg, "vision_start_token_id", None)
-    vend_id = getattr(cfg, "vision_end_token_id", None)
-    if tokenizer is not None:
-        if image_id is None:
-            image_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        if vstart_id is None:
-            vstart_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
-        if vend_id is None:
-            vend_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
-    if image_id is None or vstart_id is None or vend_id is None:
-        raise ValueError(f"Missing vision token IDs: start={vstart_id}, end={vend_id}, image={image_id}")
-    return int(vstart_id), int(vend_id), int(image_id)
+    emb = base_model.get_input_embeddings()
+    if emb is None:
+        raise AttributeError("Base model has no input embedding module")
+    return emb
 
 
 def get_text_hidden_size(base_model):
@@ -458,7 +643,7 @@ def _extract_visual_context(hidden_states, visual_roles):
 
 
 def _extract_question_summary(hidden_states, reg_slices, attention_mask=None):
-    """Mean-pool post-register question tokens at layer l (only when condition_on_question=True)."""
+    """Mean-pool post-register question tokens at layer l."""
     bsz, seq_len, dim = hidden_states.shape
     summaries = []
     for b, (_, reg_end) in enumerate(reg_slices):
@@ -490,6 +675,8 @@ class FlowRegModule(nn.Module):
         flow_source="bridge",
         noise_sigma=0.05,
         condition_on_question=False,
+        use_gate=False,
+        num_slots=1,
         placeholder_token_id=0,
         init_register_embeds=None,
     ):
@@ -513,6 +700,8 @@ class FlowRegModule(nn.Module):
             flow_source=str(flow_source),
             noise_sigma=float(noise_sigma),
             condition_on_question=bool(condition_on_question),
+            use_gate=bool(use_gate),
+            num_slots=int(num_slots),
             placeholder_token_id=int(placeholder_token_id),
         )
         if init_register_embeds is not None:
@@ -532,6 +721,8 @@ class FlowRegModule(nn.Module):
                 num_blocks=num_blocks,
                 num_heads=num_heads,
                 condition_on_question=condition_on_question,
+                use_gate=use_gate,
+                num_slots=num_slots,
             )
         )
 
@@ -547,6 +738,9 @@ class FlowRegModule(nn.Module):
     def from_pretrained(cls, directory, map_location="cpu"):
         directory = Path(directory)
         cfg = json.loads((directory / "flowreg_config.json").read_text(encoding="utf-8"))
+        # Backward compatible with v1 checkpoints missing use_gate / num_slots
+        cfg.setdefault("use_gate", False)
+        cfg.setdefault("num_slots", 1)
         module = cls(**cfg)
         state = torch.load(directory / "flowreg_weights.pt", map_location=map_location, weights_only=True)
         module.load_state_dict(state, strict=True)
@@ -561,8 +755,20 @@ def make_fixed_length_tokens(tokenizer, text, num_tokens, pad_token_id):
     return ids + [int(pad_token_id)] * (num_tokens - len(ids))
 
 
+def make_factorized_teacher_tokens(tokenizer, slot_facts, num_registers, pad_token_id):
+    """Tokenize 4 disentangled semantic slots (Status/Spatial/Geometry/Photometry) to exact K tokens."""
+    per_slot = num_registers // len(SLOT_KEYS)
+    if per_slot * len(SLOT_KEYS) != num_registers:
+        raise ValueError(f"num_registers ({num_registers}) must be divisible by {len(SLOT_KEYS)} for factorized teacher")
+    out = []
+    for key in SLOT_KEYS:
+        text = " " + str(slot_facts.get(key, ""))
+        out.extend(make_fixed_length_tokens(tokenizer, text, per_slot, pad_token_id))
+    return out
+
+
 def concise_summary(record):
-    """Compact grounded defect/normal summary that fits cleanly within K=24 tokens."""
+    """Compact debiased defect/normal summary that fits cleanly within K=24 tokens."""
     if not record.get("defective"):
         return "Normal: no defect visible; surface matches normal reference."
     dtype = record.get("defect_type") or "surface defect"
@@ -571,7 +777,6 @@ def concise_summary(record):
     shape = record.get("shape") or "irregular"
     orient = record.get("orientation")
     shape_text = f"{orient} {shape}" if (shape == "elongated" and orient) else shape
-    tone = record.get("tone") or "discolored"
     contrast = record.get("contrast") or ""
     if "darker" in contrast:
         short_c = "darker"
@@ -579,7 +784,11 @@ def concise_summary(record):
         short_c = "brighter"
     else:
         short_c = "similar brightness"
-    return f"Defect: {dtype} at {loc} ({size_l}, {shape_text}, {tone}, {short_c})."
+    if record.get("photometric_salient", True):
+        tone = record.get("tone") or "discolored"
+        return f"Defect: {dtype} at {loc} ({size_l}, {shape_text}, {tone}, {short_c})."
+    regime = record.get("anomaly_regime") or "physical"
+    return f"{regime.capitalize()} defect: {dtype} at {loc} ({size_l}, {shape_text}, {short_c})."
 
 
 def load_zoom_crop(image_path, zoom_crop, min_edge=384, max_edge=768):
@@ -611,6 +820,7 @@ def build_teacher_inputs(
     num_registers,
     pad_token_id,
     teacher_mode="visual_semantic",
+    num_slots=1,
     device="cuda:0",
 ):
     """Construct Privileged Self-Teacher inputs whose final K tokens define x_1^(l)."""
@@ -639,10 +849,15 @@ def build_teacher_inputs(
 
     if teacher_mode == "visual_semantic":
         content.append({"type": "text", "text": "Grounded inspection evidence:"})
-        tail_text = " " + concise_summary(record)
+        slot_facts = record.get("slot_facts")
+        if int(num_slots) == len(SLOT_KEYS) and slot_facts and (num_registers % len(SLOT_KEYS) == 0):
+            tail_ids = make_factorized_teacher_tokens(processor.tokenizer, slot_facts, num_registers, pad_token_id)
+        else:
+            tail_text = " " + concise_summary(record)
+            tail_ids = make_fixed_length_tokens(processor.tokenizer, tail_text, num_registers, pad_token_id)
     else:
         content.append({"type": "text", "text": "Inspect the region carefully for any defect."})
-        tail_text = " Inspection evidence summary:"
+        tail_ids = make_fixed_length_tokens(processor.tokenizer, " Inspection evidence summary:", num_registers, pad_token_id)
 
     prompt = processor.apply_chat_template(
         [{"role": "user", "content": content}],
@@ -650,7 +865,6 @@ def build_teacher_inputs(
         add_generation_prompt=True,
     )
     inputs = processor(text=[prompt], images=images, return_tensors="pt").to(device)
-    tail_ids = make_fixed_length_tokens(processor.tokenizer, tail_text, num_registers, pad_token_id)
     tail_tensor = torch.tensor([tail_ids], dtype=inputs["input_ids"].dtype, device=device)
 
     inputs = dict(inputs)
@@ -663,19 +877,23 @@ def build_teacher_inputs(
     return inputs
 
 
-def build_student_chat(query_path, ref_path, question, options):
-    """Build the EXACT evaluate_full_qwen.py chat format (handles optional ref cleanly)."""
-    opts = "\n".join(f"{k}. {v}" for k, v in options.items())
+def build_student_chat(query_path, ref_path, question, options=None):
+    """Build the EXACT evaluate_full_qwen.py chat format (handles optional ref & open prompts)."""
     content = []
     if ref_path is not None:
         content.extend([
             {"type": "text", "text": "Inspect the product using this normal reference image."},
             {"type": "image", "image": str(ref_path)},
         ])
+    if options is not None:
+        opts = "\n".join(f"{k}. {v}" for k, v in options.items())
+        prompt_text = f"{question}\n{opts}\nReply with the option letter only."
+    else:
+        prompt_text = str(question)
     content.extend([
         {"type": "text", "text": "Here is the product image to inspect."},
         {"type": "image", "image": str(query_path)},
-        {"type": "text", "text": f"{question}\n{opts}\nReply with the option letter only."},
+        {"type": "text", "text": prompt_text},
     ])
     return [{"role": "user", "content": content}]
 
@@ -736,10 +954,8 @@ class FlowRegWrapper(nn.Module):
         is_tuple = isinstance(output, tuple)
         hidden = output[0] if is_tuple else output
         if hidden.shape[1] <= 1:
-            # Autoregressive decode step (token length 1): registers are already in KV cache.
             return output
 
-        # Teacher-extraction mode: capture last K tokens and stop early.
         if ctx.get("capture_last_k"):
             k = ctx["capture_last_k"]
             ctx["captured"] = hidden[:, -k:, :].detach().float()
@@ -749,37 +965,39 @@ class FlowRegWrapper(nn.Module):
         h_r = torch.stack([hidden[b, s:e, :] for b, (s, e) in enumerate(reg_slices)], dim=0)
         h_vis, vis_roles, vis_mask = _extract_visual_context(hidden, ctx["visual_roles"])
         q_summary = None
-        if self.flowreg.velocity_net is not None and self.flowreg.velocity_net.condition_on_question:
+        vnet = self.flowreg.velocity_net
+        if vnet is not None and (vnet.condition_on_question or vnet.use_gate):
             q_summary = _extract_question_summary(hidden, reg_slices, ctx.get("attention_mask"))
 
         mode = ctx.get("mode", self.flowreg.config["mode"])
+        gate_tensor = None
         if mode == "oracle":
             injected = ctx["oracle_target"].to(device=hidden.device, dtype=hidden.dtype)
-            transport_norm = (injected.float() - h_r.float()).pow(2).mean().sqrt().item()
+            delta_tensor = injected.float() - h_r.float()
+            transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "static":
-            # Static ablation: pass registers through 1-step cross-attn block with QA loss only
-            # (or identity if skip_velocity is requested).
             if ctx.get("skip_velocity", False):
+                delta_tensor = torch.zeros_like(h_r.float())
                 injected = h_r
             else:
                 t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
-                delta = self.flowreg.velocity_net(
-                    h_r, t0, h_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary
-                )
-                injected = (h_r.float() + delta).to(hidden.dtype)
-            transport_norm = (injected.float() - h_r.float()).pow(2).mean().sqrt().item()
+                vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles)
+                gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+                delta_tensor = vnet.forward_encoded(h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor)
+                injected = (h_r.float() + delta_tensor).to(hidden.dtype)
+            transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "mse":
             t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
-            delta = self.flowreg.velocity_net(
-                h_r, t0, h_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary
-            )
-            pred = h_r.float() + delta
+            vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles)
+            gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+            delta_tensor = vnet.forward_encoded(h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor)
+            pred = h_r.float() + delta_tensor
             injected = pred.to(hidden.dtype)
             if ctx.get("teacher_target") is not None:
                 target = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
                 scale = target.pow(2).mean().clamp_min(1e-4)
                 ctx["align_loss"] = F.mse_loss(pred, target) / scale
-            transport_norm = delta.detach().pow(2).mean().sqrt().item()
+            transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
             cfg = self.flowreg.config
             # 1. Flow Matching loss against privileged self-teacher target (training only)
@@ -796,14 +1014,13 @@ class FlowRegWrapper(nn.Module):
                 t_view = t[:, None, None]
                 x_t = (1.0 - t_view) * x0_fm + t_view * x1
                 u_target = x1 - x0_fm
-                v_pred = self.flowreg.velocity_net(
+                v_pred = vnet(
                     x_t, t, h_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary
                 )
                 ctx["align_loss"] = F.mse_loss(v_pred, u_target) / scale
 
             # 2. ODE integration from t=0 to t=1 to obtain transported registers
             if cfg["flow_source"] == "noise":
-                # Deterministic zero start at eval; Gaussian start during training
                 if self.training and ctx.get("ode_noise", False):
                     x_init = torch.randn_like(h_r.float()) * h_r.detach().float().pow(2).mean().clamp_min(1e-4).sqrt()
                 else:
@@ -812,20 +1029,23 @@ class FlowRegWrapper(nn.Module):
                 x_init = h_r.float()
             steps = ctx.get("ode_steps", cfg["ode_steps"])
             solver = ctx.get("solver", cfg["solver"])
-            pred = self.flowreg.velocity_net.integrate(
+            pred, gate_tensor = vnet.integrate(
                 x_init, h_vis, vis_roles=vis_roles, vis_mask=vis_mask,
-                q_summary=q_summary, steps=steps, solver=solver,
+                q_summary=q_summary, steps=steps, solver=solver, return_gate=True,
             )
+            delta_tensor = pred - h_r.float()
             injected = pred.to(hidden.dtype)
-            transport_norm = (pred.detach() - h_r.detach().float()).pow(2).mean().sqrt().item()
+            transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
         ctx["transport_norm"] = transport_norm
+        ctx["delta_tensor"] = delta_tensor
+        ctx["gate_tensor"] = gate_tensor
+        ctx["gate_mean"] = float(gate_tensor.detach().mean().item()) if gate_tensor is not None else 1.0
         ctx["captured_reg_before"] = h_r.detach().float()
         ctx["captured_reg_after"] = injected.detach().float()
 
-        # Out-of-place splice so autograd & gradient checkpointing stay 100% intact.
         pieces = []
         for b, (start, end) in enumerate(reg_slices):
             pieces.append(torch.cat([hidden[b, :start, :], injected[b], hidden[b, end:, :]], dim=0))
@@ -912,11 +1132,7 @@ class FlowRegWrapper(nn.Module):
 
     @torch.inference_mode()
     def generate(self, **inputs):
-        """Drop-in replacement for Qwen3VLForConditionalGeneration.generate().
-
-        Transparently inserts K registers before prefill and strips them from the returned
-        token sequences so callers slicing ``ids[:, orig_len:]`` work identically to baseline.
-        """
+        """Drop-in replacement for Qwen3VLForConditionalGeneration.generate()."""
         new_inputs, meta = insert_register_tokens(
             inputs,
             self._placeholder_ids(),

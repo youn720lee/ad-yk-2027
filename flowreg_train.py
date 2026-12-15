@@ -1,11 +1,20 @@
-"""Train FlowReg controlled arms (static, mse, flow) on frozen Qwen3-VL-8B-Instruct.
+"""Train FlowReg v2 (Anti-Collapse Null-Equilibrium Factorized Register Flow) on frozen Qwen3-VL.
 
-Only the compact FlowRegModule (K register embeddings + RegisterVelocityNet, ~30M params)
-is trained; the entire Qwen3-VL-8B backbone stays 100% frozen to prevent catastrophic
-forgetting of pretrained visual-language alignment.
+Only the compact FlowRegModule (K register embeddings + Gated RegisterVelocityNet, ~1.25% of
+8.88B params) is trained; the entire Qwen3-VL-8B backbone stays 100% frozen.
+
+Key v2 anti-collapse mechanisms (all individually ablatable via CLI flags):
+  1. Question-Conditioned Gated Flow (--use-gate --condition-on-question):
+     dx/dt = g_theta(H_V^role, q) * v_theta(x_t, t | H_V^role, q)
+  2. Self-Distillation KL + Null-Equilibrium Preservation (--lambda-kl, --lambda-gate, --lambda-null):
+     anchors object-analysis queries (OA/OC) and normal regions on the frozen backbone identity
+     manifold with zero external labels.
+  3. 4-Slot Factorized Registers + Anti-Collapse Regularization (--num-slots 4, --lambda-ortho, --lambda-disp):
+     decorrelates Status / Spatial / Geometry / Photometry subspaces and prevents cross-class
+     collapse onto a single dominant attractor (e.g., Discoloration).
 
 Example (run directly from the project root):
-    python scripts/ad-yk-2027/flowreg_train.py flow --layer-idx 4
+    python -u scripts/ad-yk-2027/flowreg_train.py flow --layer-idx 4 --data-dir runs/flowreg-v2/data
 """
 import argparse
 from collections import Counter, defaultdict
@@ -25,9 +34,13 @@ from evaluate_adapter import file_hash
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
+    RegisterDispersionBank,
     SOLVERS,
     SOURCES,
+    build_student_chat,
     build_teacher_inputs,
+    compute_effective_rank,
+    compute_slot_orthogonality_loss,
     default_placeholder_token_id,
     get_text_hidden_size,
 )
@@ -39,6 +52,27 @@ from flowreg_oracle_check import (
     select_eval_subset,
     summarize_scores,
 )
+
+
+OBJECT_PRESERVATION_PROMPTS = (
+    "What is the primary color of the intact object shown in the inspection image?",
+    "Describe the surface texture and finish of the intact industrial object.",
+    "What type of industrial product or component is shown in the inspection image?",
+    "How are the main structural elements of the object arranged?",
+    "What material does the inspected product appear to be made of?",
+    "Describe the overall geometric shape and layout of the object.",
+    "Where is the main functional opening or connector positioned on the object?",
+    "Does the intact surface of the product appear smooth, metallic, matte, or patterned?",
+    "What is the intended function of this industrial object?",
+    "How are the sub-parts aligned in the intact product?",
+)
+
+
+def encode_object_probe(processor, record, prompt_text, device):
+    chat = build_student_chat(record["image"], record.get("ref"), prompt_text, options=None)
+    return processor.apply_chat_template(
+        chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+    ).to(device)
 
 
 def format_duration(seconds):
@@ -64,12 +98,16 @@ def format_step_line(step, total_steps, epoch, total_epochs, log_row, task_acc, 
         val = task_acc.get(full)
         parts.append(f"{short}:{val:4.0f}%" if val is not None else f"{short}: -- ")
     acc_str = " ".join(parts)
+    anti_str = (
+        f"kl={log_row['kl_loss']:.3f}, anti={log_row['anti_loss']:.3f} | "
+        f"erank={log_row['erank']:.1f} cos={log_row['slot_cos']:.2f} "
+        f"g={log_row['gate_def']:.2f}/{log_row['gate_obj']:.2f}"
+    )
     return (
         f"[Step {step:4d}/{total_steps} ({pct:5.1f}%) | Ep {epoch + 1}/{total_epochs}] "
-        f"loss={log_row['loss']:.3f} (qa={log_row['qa_loss']:.3f}, {align_tag}) | "
-        f"train {acc_str} | norm={log_row['transport_norm']:.3f} | "
-        f"grad={log_row['grad_norm']:.2f} | lr={log_row['lr']:.1e} | "
-        f"{log_row['seconds']:.1f}s/st | elapsed {format_duration(elapsed_s)} | ETA {format_duration(eta_s)}"
+        f"loss={log_row['loss']:.3f} (qa={log_row['qa_loss']:.3f}, {align_tag}, {anti_str}) | "
+        f"train {acc_str} | norm={log_row['transport_norm']:.3f} | grad={log_row['grad_norm']:.2f} | "
+        f"lr={log_row['lr']:.1e} | {log_row['seconds']:.1f}s/st | elapsed {format_duration(elapsed_s)} | ETA {format_duration(eta_s)}"
     )
 
 
@@ -83,10 +121,12 @@ def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, 
     d_norm = val_sc.get("transport_norm_defective", 0.0)
     ratio = d_norm / max(1e-6, n_norm) if n_norm > 0 else 0.0
     star = "  <<< NEW BEST!" if is_new_best else ""
+    log_ad = val_sc.get("AD_logical", float("nan"))
+    log_dc = val_sc.get("DC_logical", float("nan"))
     lines = [
-        "=" * 94,
+        "=" * 102,
         f"  VALIDATION @ Step {step}/{total_steps} ({eval_seconds:.1f}s){star}",
-        "-" * 94,
+        "-" * 102,
         f"  Task    |    AD          |    DL          |    DC          |    DD          |   Macro",
         (
             f"  Score   | {val_sc['Anomaly Detection']:5.2f}% {_delta('Anomaly Detection'):>7s} "
@@ -97,11 +137,16 @@ def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, 
         ),
         (
             f"  Detail  | AD(norm={val_sc.get('AD_normal', float('nan')):.1f}%, "
-            f"def={val_sc.get('AD_defective', float('nan')):.1f}%) | "
-            f"Flow norm: normal={n_norm:.4f}, defect={d_norm:.4f} ({ratio:.2f}x) | "
-            f"Best Macro={best_val:.2f}%"
+            f"def={val_sc.get('AD_defective', float('nan')):.1f}%, "
+            f"logical={log_ad:.1f}%) | DC(logical={log_dc:.1f}%) | Best Macro={best_val:.2f}%"
         ),
-        "=" * 94,
+        (
+            f"  Geom    | Norm(norm={n_norm:.4f}, def={d_norm:.4f}, {ratio:.2f}x) | "
+            f"Gate(def={val_sc.get('gate_def', 1.0):.2f}, obj={val_sc.get('gate_obj', 1.0):.2f}) | "
+            f"ObjKL={val_sc.get('obj_kl', 0.0):.4f} | erank={val_sc.get('erank', 0.0):.1f} | "
+            f"slot_cos={val_sc.get('slot_cos', 0.0):.3f}"
+        ),
+        "=" * 102,
     ]
     return "\n".join(lines)
 
@@ -110,11 +155,12 @@ def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("static", "mse", "flow"))
     parser.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
-    parser.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v1/data"))
+    parser.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v2/data"))
     parser.add_argument("--out", type=Path, default=None,
                         help="Output dir (default: <data-dir>/../<mode>-L<layer>-K<K>)")
     parser.add_argument("--layer-idx", type=int, default=4)
     parser.add_argument("--num-registers", type=int, default=24)
+    parser.add_argument("--num-slots", type=int, default=4, help="4 = Status/Spatial/Geometry/Photometry factorized slots")
     parser.add_argument("--flow-dim", type=int, default=1024)
     parser.add_argument("--num-blocks", type=int, default=4)
     parser.add_argument("--num-heads", type=int, default=8)
@@ -123,22 +169,59 @@ def options():
     parser.add_argument("--flow-source", choices=SOURCES, default="bridge")
     parser.add_argument("--noise-sigma", type=float, default=0.05)
     parser.add_argument("--teacher-mode", choices=("visual_semantic", "visual_only"), default="visual_semantic")
-    parser.add_argument("--condition-on-question", action="store_true")
+
+    # v2 Anti-Collapse & Null-Equilibrium switches (enabled by default; disable cleanly for ablations)
+    parser.add_argument("--condition-on-question", dest="condition_on_question", action="store_true", default=True)
+    parser.add_argument("--no-condition-on-question", dest="condition_on_question", action="store_false")
+    parser.add_argument("--use-gate", dest="use_gate", action="store_true", default=True)
+    parser.add_argument("--no-gate", dest="use_gate", action="store_false")
+    parser.add_argument("--null-normal-flow", dest="null_normal_flow", action="store_true", default=True,
+                        help="Keep normal images near zero-transport null equilibrium instead of synthetic text target")
+    parser.add_argument("--no-null-normal-flow", dest="null_normal_flow", action="store_false")
+    parser.add_argument("--v1-compat", action="store_true",
+                        help="Reproduce v1 exactly (no gate, no question cond, 1 slot, no KL/ortho/disp/null)")
+
+    # Loss weights
     parser.add_argument("--lambda-align", type=float, default=1.0)
+    parser.add_argument("--lambda-kl", type=float, default=0.5, help="Self-distillation KL on zero-label object probes")
+    parser.add_argument("--lambda-gate", type=float, default=0.15, help="Close gate g -> 0 on object preservation probes")
+    parser.add_argument("--lambda-null", type=float, default=0.15, help="Null-equilibrium ||Delta R||^2 on object/normal")
+    parser.add_argument("--lambda-ortho", type=float, default=0.25, help="Inter-slot orthogonality penalty")
+    parser.add_argument("--lambda-disp", type=float, default=0.25, help="Class-aware cross-sample EMA dispersion penalty")
+    parser.add_argument("--disp-margin", type=float, default=0.25)
+    parser.add_argument("--preserve-prob", type=float, default=0.5, help="Fraction of images getting an object-preservation KL pass")
+
+    # Optimization & schedule
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--max-steps", type=int, default=0, help="0 = full epochs")
-    parser.add_argument("--grad-accum", type=int, default=8, help="Images per optimizer step")
+    parser.add_argument("--grad-accum", type=int, default=12, help="Images per optimizer step")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-pixels", type=int, default=1048576)
     parser.add_argument("--log-every", type=int, default=5, help="Print readable summary every N steps")
     parser.add_argument("--eval-every", type=int, default=200, help="Optimizer steps between val evals")
-    parser.add_argument("--val-max-images", type=int, default=200)
+    parser.add_argument("--val-max-images", type=int, default=240)
     parser.add_argument("--seed", type=int, default=17)
     args = parser.parse_args()
+
+    if args.v1_compat:
+        args.condition_on_question = False
+        args.use_gate = False
+        args.num_slots = 1
+        args.null_normal_flow = False
+        args.lambda_kl = 0.0
+        args.lambda_gate = 0.0
+        args.lambda_null = 0.0
+        args.lambda_ortho = 0.0
+        args.lambda_disp = 0.0
+        args.preserve_prob = 0.0
+
     if args.out is None:
-        args.out = args.data_dir.parent / f"{args.mode}-L{args.layer_idx}-K{args.num_registers}"
+        tag = f"{args.mode}-L{args.layer_idx}-K{args.num_registers}"
+        if args.use_gate and args.num_slots > 1:
+            tag += f"-S{args.num_slots}G"
+        args.out = args.data_dir.parent / tag
     if args.mode == "static":
         args.lambda_align = 0.0
     if args.grad_accum < 1 or args.epochs < 1 or args.lr <= 0 or args.num_registers < 1 or args.log_every < 1:
@@ -198,41 +281,103 @@ def _make_pbar(total, initial=0, desc="", unit="step", leave=True):
 
 
 @torch.inference_mode()
-def evaluate_validation(wrapper, processor, val_subset, letter_ids, device, desc="Val"):
+def evaluate_validation(wrapper, processor, val_subset, letter_ids, device, desc="Val", num_obj_probes=32):
     wrapper.flowreg.eval()
+    num_slots = int(wrapper.flowreg.config.get("num_slots", 1))
     records = []
     norms = {False: [], True: []}
+    logical_ad, logical_dc = [], []
+    gate_defs, eranks, slot_coss = [], [], []
+
     pbar = _make_pbar(len(val_subset), desc=desc, unit="img", leave=False)
     for record in val_subset:
+        is_logical = record.get("anomaly_regime") == "logical"
         for mcq in record["mcqs"]:
             s_inputs = encode_student(processor, record, mcq, device)
             out, ctx, _ = wrapper.forward_with_registers(s_inputs, use_cache=False, logits_to_keep=1)
             pred = predict_option_letter(out.logits[0, -1], mcq["options"], letter_ids)
-            records.append((mcq["task"], bool(record["defective"]), pred == mcq["answer"]))
+            ok = (pred == mcq["answer"])
+            records.append((mcq["task"], bool(record["defective"]), ok))
+            if is_logical:
+                if mcq["task"] == "Anomaly Detection":
+                    logical_ad.append(int(ok))
+                elif mcq["task"] == "Defect Classification":
+                    logical_dc.append(int(ok))
             if mcq["task"] == "Anomaly Detection":
                 norms[bool(record["defective"])].append(ctx["transport_norm"])
+                if record["defective"]:
+                    gate_defs.append(ctx.get("gate_mean", 1.0))
+                    delta = ctx.get("delta_tensor")
+                    if delta is not None:
+                        eranks.append(compute_effective_rank(delta))
+                        _, scos = compute_slot_orthogonality_loss(delta, num_slots=num_slots)
+                        slot_coss.append(scos)
         if pbar is not None:
             pbar.update(1)
     if pbar is not None:
         pbar.close()
+
+    # Measure zero-forgetting preservation on general object probes (KL vs frozen base_model + gate_obj)
+    obj_kls, gate_objs = [], []
+    probe_imgs = val_subset[:min(num_obj_probes, len(val_subset))]
+    for idx_p, record in enumerate(probe_imgs):
+        prompt = OBJECT_PRESERVATION_PROMPTS[idx_p % len(OBJECT_PRESERVATION_PROMPTS)]
+        o_inputs = encode_object_probe(processor, record, prompt, device)
+        base_logits = wrapper.base_model(**o_inputs, use_cache=False, logits_to_keep=1).logits[0, -1].float()
+        flow_out, o_ctx, _ = wrapper.forward_with_registers(o_inputs, use_cache=False, logits_to_keep=1)
+        flow_logits = flow_out.logits[0, -1].float()
+        kl = F.kl_div(
+            F.log_softmax(flow_logits.unsqueeze(0), dim=-1),
+            F.softmax(base_logits.unsqueeze(0), dim=-1),
+            reduction="batchmean",
+        ).item()
+        obj_kls.append(float(kl))
+        gate_objs.append(float(o_ctx.get("gate_mean", 1.0)))
+
     sc = summarize_scores(records)
-    n_mean = sum(norms[False]) / max(1, len(norms[False]))
-    d_mean = sum(norms[True]) / max(1, len(norms[True]))
-    sc["transport_norm_normal"] = n_mean
-    sc["transport_norm_defective"] = d_mean
+    sc["transport_norm_normal"] = sum(norms[False]) / max(1, len(norms[False]))
+    sc["transport_norm_defective"] = sum(norms[True]) / max(1, len(norms[True]))
+    sc["AD_logical"] = 100.0 * sum(logical_ad) / len(logical_ad) if logical_ad else float("nan")
+    sc["DC_logical"] = 100.0 * sum(logical_dc) / len(logical_dc) if logical_dc else float("nan")
+    sc["gate_def"] = sum(gate_defs) / max(1, len(gate_defs))
+    sc["gate_obj"] = sum(gate_objs) / max(1, len(gate_objs))
+    sc["obj_kl"] = sum(obj_kls) / max(1, len(obj_kls))
+    sc["erank"] = sum(eranks) / max(1, len(eranks))
+    sc["slot_cos"] = sum(slot_coss) / max(1, len(slot_coss))
     return sc
 
 
 def backward_image_losses(
-    wrapper, processor, record, letter_ids, placeholder_id,
-    teacher_mode, mode, lambda_align, grad_accum, device,
+    wrapper,
+    processor,
+    record,
+    letter_ids,
+    placeholder_id,
+    args,
+    dispersion_bank,
+    rng,
+    device,
 ):
-    """Run one image (its Privileged Teacher + all its MCQs) with immediate per-MCQ backward."""
+    """Run one image (Teacher + MCQs + Anti-Collapse + optional Self-KL Object Preservation)."""
+    num_slots = int(wrapper.flowreg.config.get("num_slots", 1))
+    is_defective = bool(record["defective"])
+
+    # 1. Privileged Teacher extraction (skip for normal images when null_normal_flow=True!)
     teacher_target = None
-    if mode in ("mse", "flow") and lambda_align > 0.0:
+    need_teacher = (
+        args.mode in ("mse", "flow")
+        and args.lambda_align > 0.0
+        and (is_defective or not args.null_normal_flow)
+    )
+    if need_teacher:
         t_inputs = build_teacher_inputs(
-            processor, record, wrapper.flowreg.config["num_registers"], placeholder_id,
-            teacher_mode=teacher_mode, device=device,
+            processor,
+            record,
+            wrapper.flowreg.config["num_registers"],
+            placeholder_id,
+            teacher_mode=args.teacher_mode,
+            num_slots=num_slots,
+            device=device,
         )
         teacher_target = wrapper.extract_teacher_target(t_inputs)
 
@@ -240,42 +385,101 @@ def backward_image_losses(
     n_mcqs = len(mcqs)
     qa_loss_sum = 0.0
     align_loss_val = 0.0
+    anti_loss_val = 0.0
+    kl_loss_val = 0.0
+    t_norm = 0.0
+    erank_val = 0.0
+    slot_cos_val = 0.0
+    gate_def_val = None
+    gate_obj_val = None
     correct_counts = Counter()
     total_counts = Counter()
-    t_norm = 0.0
 
+    # 2. Student MCQ passes (1:1 image-level QA balance regardless of MCQ count)
     for idx, mcq in enumerate(mcqs):
         s_inputs = encode_student(processor, record, mcq, device)
         gold_id = torch.tensor([letter_ids[mcq["answer"]]], dtype=torch.long, device=device)
-        # Compute alignment loss ONCE per image (first MCQ) so normal and defective images
-        # contribute equally to Flow Matching / MSE alignment.
         pass_teacher = teacher_target if (idx == 0 and teacher_target is not None) else None
         out, ctx, _ = wrapper.forward_with_registers(
             s_inputs, teacher_target=pass_teacher, use_cache=False, logits_to_keep=1
         )
         logits_last = out.logits[0, -1].float()
         qa_loss = F.cross_entropy(logits_last.unsqueeze(0), gold_id)
-        term = qa_loss / float(n_mcqs * grad_accum)
+        term = qa_loss / float(n_mcqs * args.grad_accum)
         qa_loss_sum += float(qa_loss.detach().item())
-        if pass_teacher is not None and "align_loss" in ctx:
-            align_loss = ctx["align_loss"]
-            align_loss_val = float(align_loss.detach().item())
-            term = term + (lambda_align / float(grad_accum)) * align_loss
-        term.backward()
+
         if idx == 0:
             t_norm = ctx.get("transport_norm", 0.0)
+            delta = ctx.get("delta_tensor")
+            if pass_teacher is not None and "align_loss" in ctx:
+                align_loss = ctx["align_loss"]
+                align_loss_val = float(align_loss.detach().item())
+                term = term + (args.lambda_align / float(args.grad_accum)) * align_loss
+
+            if is_defective and delta is not None:
+                gate_def_val = float(ctx.get("gate_mean", 1.0))
+                erank_val = compute_effective_rank(delta)
+                anti_term = delta.new_zeros(())
+                if args.lambda_ortho > 0.0 and num_slots > 1:
+                    ortho_l, scos = compute_slot_orthogonality_loss(delta, num_slots=num_slots)
+                    slot_cos_val = scos
+                    anti_term = anti_term + args.lambda_ortho * ortho_l
+                if args.lambda_disp > 0.0 and dispersion_bank is not None:
+                    cls_key = f"{record.get('anomaly_regime', 'phys')}:{record.get('defect_type') or 'unknown'}"
+                    disp_l = dispersion_bank.loss_and_update(delta, cls_key)
+                    anti_term = anti_term + args.lambda_disp * disp_l
+                if anti_term.requires_grad:
+                    anti_loss_val = float(anti_term.detach().item())
+                    term = term + anti_term / float(args.grad_accum)
+            elif (not is_defective) and args.null_normal_flow and delta is not None and args.lambda_null > 0.0:
+                # Null-equilibrium low-energy anchor for normal images (prevents 0.50 over-transport)
+                null_norm_loss = delta.pow(2).mean()
+                anti_loss_val += float((args.lambda_null * null_norm_loss).detach().item())
+                term = term + (args.lambda_null / float(args.grad_accum)) * null_norm_loss
+
+        term.backward()
         pred = predict_option_letter(logits_last.detach(), mcq["options"], letter_ids)
         task = mcq["task"]
         total_counts[task] += 1
         correct_counts[task] += int(pred == mcq["answer"])
 
+    # 3. Zero-Label Object-Preservation Self-Distillation KL + Gate Closure (prevents OA forgetting!)
+    do_preserve = (
+        args.preserve_prob > 0.0
+        and (args.lambda_kl > 0.0 or args.lambda_gate > 0.0 or args.lambda_null > 0.0)
+        and rng.random() < args.preserve_prob
+    )
+    if do_preserve:
+        prompt = rng.choice(OBJECT_PRESERVATION_PROMPTS)
+        o_inputs = encode_object_probe(processor, record, prompt, device)
+        with torch.no_grad():
+            base_logits = wrapper.base_model(**o_inputs, use_cache=False, logits_to_keep=1).logits[0, -1].float()
+            base_probs = F.softmax(base_logits.unsqueeze(0), dim=-1)
+        flow_out, o_ctx, _ = wrapper.forward_with_registers(o_inputs, use_cache=False, logits_to_keep=1)
+        flow_logits = flow_out.logits[0, -1].float()
+        kl = F.kl_div(F.log_softmax(flow_logits.unsqueeze(0), dim=-1), base_probs, reduction="batchmean")
+        pres_term = args.lambda_kl * kl
+        if args.lambda_gate > 0.0 and o_ctx.get("gate_tensor") is not None:
+            pres_term = pres_term + args.lambda_gate * o_ctx["gate_tensor"].pow(2).mean()
+        if args.lambda_null > 0.0 and o_ctx.get("delta_tensor") is not None:
+            pres_term = pres_term + args.lambda_null * o_ctx["delta_tensor"].pow(2).mean()
+        (pres_term / float(args.grad_accum)).backward()
+        kl_loss_val = float(kl.detach().item())
+        gate_obj_val = float(o_ctx.get("gate_mean", 1.0))
+
     mean_qa = qa_loss_sum / max(1, n_mcqs)
-    total_val = mean_qa + lambda_align * align_loss_val
+    total_val = mean_qa + args.lambda_align * align_loss_val + args.lambda_kl * kl_loss_val + anti_loss_val
     return dict(
         loss=total_val,
         qa_loss=mean_qa,
         align_loss=align_loss_val,
+        kl_loss=kl_loss_val,
+        anti_loss=anti_loss_val,
         transport_norm=t_norm,
+        erank=erank_val,
+        slot_cos=slot_cos_val,
+        gate_def=gate_def_val,
+        gate_obj=gate_obj_val,
         correct=dict(correct_counts),
         total=dict(total_counts),
     )
@@ -310,7 +514,6 @@ def run(args):
 
     args.out.mkdir(parents=True, exist_ok=True)
     code_dir = Path(__file__).resolve().parent
-    # Exclude pure display flags like log_every from provenance compatibility check
     provenance_args = {
         k: (str(v) if isinstance(v, Path) else v)
         for k, v in vars(args).items()
@@ -376,6 +579,8 @@ def run(args):
             flow_source=args.flow_source,
             noise_sigma=args.noise_sigma,
             condition_on_question=args.condition_on_question,
+            use_gate=args.use_gate,
+            num_slots=args.num_slots,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -389,6 +594,7 @@ def run(args):
     steps_per_epoch = math.ceil(len(train_rows) / args.grad_accum)
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
     warmup_steps = int(round(total_steps * args.warmup_ratio))
+    dispersion_bank = RegisterDispersionBank(max_size=48, margin=args.disp_margin) if args.lambda_disp > 0.0 else None
 
     step = 0
     start_epoch = 0
@@ -406,12 +612,19 @@ def run(args):
             torch.cuda.set_rng_state(state["cuda_rng"])
         random.setstate(state["python_rng"])
 
-    print("=" * 94, flush=True)
-    print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
+    n_norm = sum(not r["defective"] for r in train_rows)
+    n_phys = sum(r["defective"] and r.get("anomaly_regime", "physical") != "logical" for r in train_rows)
+    n_logi = sum(r.get("anomaly_regime") == "logical" for r in train_rows)
+    print("=" * 102, flush=True)
+    print(f"  FlowReg v2 Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | flow_dim={args.flow_dim} | "
-        f"blocks={args.num_blocks} | ODE={args.ode_steps} ({args.solver}, {args.flow_source}) | "
-        f"lambda={args.lambda_align}",
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (slots={args.num_slots}) | "
+        f"gate={args.use_gate} | q_cond={args.condition_on_question} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
+        flush=True,
+    )
+    print(
+        f"  Losses : align={args.lambda_align} | kl={args.lambda_kl} | gate={args.lambda_gate} | "
+        f"null={args.lambda_null} (normal_null={args.null_normal_flow}) | ortho={args.lambda_ortho} | disp={args.lambda_disp}",
         flush=True,
     )
     print(
@@ -419,8 +632,8 @@ def run(args):
         flush=True,
     )
     print(
-        f"  Data   : train={len(train_rows):,} img ({sum(len(r['mcqs']) for r in train_rows):,} MCQs) | "
-        f"val={len(val_subset):,} img ({sum(len(r['mcqs']) for r in val_subset):,} MCQs)",
+        f"  Data   : train={len(train_rows):,} img (norm={n_norm:,}, phys={n_phys:,}, logical={n_logi:,}; "
+        f"{sum(len(r['mcqs']) for r in train_rows):,} MCQs) | val={len(val_subset):,} img",
         flush=True,
     )
     print(
@@ -431,7 +644,7 @@ def run(args):
     print(f"  Output : {args.out.resolve()}", flush=True)
     if last_ckpt is not None:
         print(f"  Resume : {last_ckpt.name} (step {step}/{total_steps}, best val Macro={best_val:.2f}%)", flush=True)
-    print("=" * 94, flush=True)
+    print("=" * 102, flush=True)
 
     metrics_dir = args.out / "metrics"
     metrics_dir.mkdir(exist_ok=True)
@@ -451,8 +664,10 @@ def run(args):
 
     accum_count = 0
     accum_stats = defaultdict(float)
+    accum_counts = Counter()
     win_correct = Counter()
     win_total = Counter()
+    probe_rng = random.Random(args.seed + 999)
     t_run_start = time.monotonic()
     steps_done_this_session = 0
     t_step = time.monotonic()
@@ -471,13 +686,23 @@ def run(args):
                 record = train_rows[order[cursor]]
                 st = backward_image_losses(
                     wrapper, processor, record, letter_ids, placeholder_id,
-                    args.teacher_mode, args.mode, args.lambda_align, args.grad_accum, device,
+                    args, dispersion_bank, probe_rng, device,
                 )
                 accum_count += 1
-                accum_stats["loss"] += st["loss"]
-                accum_stats["qa_loss"] += st["qa_loss"]
-                accum_stats["align_loss"] += st["align_loss"]
-                accum_stats["transport_norm"] += st["transport_norm"]
+                for k in ("loss", "qa_loss", "align_loss", "kl_loss", "anti_loss", "transport_norm"):
+                    accum_stats[k] += st[k]
+                if st["erank"] > 0.0:
+                    accum_stats["erank"] += st["erank"]
+                    accum_counts["erank"] += 1
+                if st["slot_cos"] > 0.0:
+                    accum_stats["slot_cos"] += st["slot_cos"]
+                    accum_counts["slot_cos"] += 1
+                if st["gate_def"] is not None:
+                    accum_stats["gate_def"] += st["gate_def"]
+                    accum_counts["gate_def"] += 1
+                if st["gate_obj"] is not None:
+                    accum_stats["gate_obj"] += st["gate_obj"]
+                    accum_counts["gate_obj"] += 1
                 win_correct.update(st["correct"])
                 win_total.update(st["total"])
 
@@ -505,7 +730,13 @@ def run(args):
                         loss=accum_stats["loss"] / accum_count,
                         qa_loss=accum_stats["qa_loss"] / accum_count,
                         align_loss=accum_stats["align_loss"] / accum_count,
+                        kl_loss=accum_stats["kl_loss"] / accum_count,
+                        anti_loss=accum_stats["anti_loss"] / accum_count,
                         transport_norm=accum_stats["transport_norm"] / accum_count,
+                        erank=accum_stats["erank"] / max(1, accum_counts["erank"]),
+                        slot_cos=accum_stats["slot_cos"] / max(1, accum_counts["slot_cos"]),
+                        gate_def=accum_stats["gate_def"] / max(1, accum_counts["gate_def"]) if accum_counts["gate_def"] else 1.0,
+                        gate_obj=accum_stats["gate_obj"] / max(1, accum_counts["gate_obj"]) if accum_counts["gate_obj"] else 1.0,
                         grad_norm=grad_norm,
                         seconds=round(step_sec, 2),
                     )
@@ -516,7 +747,8 @@ def run(args):
                         pbar.set_postfix(
                             loss=f"{log_row['loss']:.3f}",
                             qa=f"{log_row['qa_loss']:.3f}",
-                            al=f"{log_row['align_loss']:.3f}",
+                            kl=f"{log_row['kl_loss']:.3f}",
+                            er=f"{log_row['erank']:.1f}",
                             best=f"{best_val:.1f}%",
                             refresh=False,
                         )
@@ -539,6 +771,7 @@ def run(args):
 
                     accum_count = 0
                     accum_stats = defaultdict(float)
+                    accum_counts.clear()
                     t_step = time.monotonic()
 
                     if step % args.eval_every == 0 or step == total_steps:
@@ -566,7 +799,6 @@ def run(args):
                         ckpt_path = args.out / f"checkpoint-{step:07d}"
                         if not ckpt_path.exists():
                             save_checkpoint(ckpt_path, flowreg, optimizer, step, next_epoch, next_cursor, best_val)
-                        # Exclude validation time from next step's timing
                         t_step = time.monotonic()
             if step >= total_steps:
                 break
@@ -576,11 +808,11 @@ def run(args):
 
     save_checkpoint(final_dir, flowreg)
     total_elapsed = time.monotonic() - t_run_start
-    print("=" * 94, flush=True)
+    print("=" * 102, flush=True)
     print(f"  DONE ({format_duration(total_elapsed)}) | Best Val Macro Avg: {best_val:.2f}%", flush=True)
     print(f"  Best  ckpt : {args.out / 'best'}", flush=True)
     print(f"  Final ckpt : {final_dir}", flush=True)
-    print("=" * 94, flush=True)
+    print("=" * 102, flush=True)
 
 
 def main():

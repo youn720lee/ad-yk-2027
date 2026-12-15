@@ -15,24 +15,31 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flowreg_data import (
+    LOGICAL_ANOMALY_KINDS,
     assign_references,
     build_mcqs,
     extract_defect_facts,
+    is_photometric_defect,
     select_stratified,
+    synthesize_one_logical_image,
 )
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
+    RegisterDispersionBank,
     RegisterVelocityNet,
+    compute_effective_rank,
+    compute_slot_orthogonality_loss,
     concise_summary,
     extract_teacher_targets_multi_layer,
     get_text_hidden_size,
     insert_register_tokens,
     locate_visual_spans,
+    make_factorized_teacher_tokens,
     make_fixed_length_tokens,
     strip_register_tokens,
 )
-from flowreg_oracle_check import summarize_scores
+from flowreg_oracle_check import select_eval_subset, summarize_scores
 from flowreg_train import format_duration, format_step_line, format_val_block, lr_multiplier
 
 
@@ -339,16 +346,189 @@ class FlowRegModelTests(unittest.TestCase):
         self.assertEqual(format_duration(125), "2m 05s")
         line = format_step_line(
             10, 100, 0, 2,
-            dict(loss=1.2, qa_loss=0.9, align_loss=0.3, transport_norm=0.4, grad_norm=0.5, lr=1e-4, seconds=3.5),
+            dict(
+                loss=1.2, qa_loss=0.9, align_loss=0.3, kl_loss=0.05, anti_loss=0.04,
+                transport_norm=0.4, erank=12.3, slot_cos=0.11, gate_def=0.82, gate_obj=0.09,
+                grad_norm=0.5, lr=1e-4, seconds=3.5,
+            ),
             {"Anomaly Detection": 80.0, "Defect Localization": 70.0},
             35.0, 315.0, "flow",
         )
         self.assertIn("Step   10/100", line)
         self.assertIn("ETA 5m 15s", line)
         self.assertIn("fm=0.300", line)
-        vblock = format_val_block(200, 1470, dict(scores, AD_normal=50.0, AD_defective=100.0, transport_norm_normal=0.2, transport_norm_defective=0.4), scores, 68.75, True, 42.0)
+        self.assertIn("erank=12.3", line)
+        vblock = format_val_block(
+            200, 1470,
+            dict(
+                scores, AD_normal=50.0, AD_defective=100.0, AD_logical=75.0, DC_logical=80.0,
+                transport_norm_normal=0.2, transport_norm_defective=0.4,
+                gate_def=0.85, gate_obj=0.07, obj_kl=0.0021, erank=14.5, slot_cos=0.08,
+            ),
+            scores, 68.75, True, 42.0,
+        )
         self.assertIn("NEW BEST", vblock)
         self.assertIn("2.00x", vblock)
+        self.assertIn("Gate(def=0.85, obj=0.07)", vblock)
+
+    def test_v2_photometric_debiasing_and_synthetic_logical_anomalies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Geometric scratch on brownish background must NOT trigger photometric discoloration language
+            img = np.full((128, 128, 3), [170, 130, 80], dtype=np.uint8)
+            mask = np.zeros((128, 128), dtype=bool)
+            mask[20:26, 15:65] = True
+            img[mask] = [110, 75, 40]
+            p = root / "scratch.png"
+            Image.fromarray(img).save(p)
+
+            facts_sc = extract_defect_facts(p, mask, "scratch", anomaly_regime="physical")
+            self.assertFalse(facts_sc["photometric_salient"])
+            self.assertNotIn("brownish", facts_sc["slot_facts"]["photometry"])
+            self.assertNotIn("discolored", facts_sc["slot_facts"]["photometry"])
+            self.assertIn("structural", facts_sc["slot_facts"]["photometry"])
+
+            # Genuine rust MUST keep photometric salience
+            self.assertTrue(is_photometric_defect("major rust", 30.0))
+            facts_rust = extract_defect_facts(p, mask, "major rust", anomaly_regime="physical")
+            self.assertTrue(facts_rust["photometric_salient"])
+
+            # Synthetic logical anomalies across all 4 kinds
+            base_arr = np.full((160, 160, 3), 230, dtype=np.uint8)
+            base_arr[40:120, 40:120] = [60, 110, 180]
+            base_arr[55:75, 55:75] = [210, 180, 60]
+            src_norm = root / "norm.png"
+            Image.fromarray(base_arr).save(src_norm)
+            for idx, kind in enumerate(LOGICAL_ANOMALY_KINDS):
+                dst = root / f"synth_{idx}.jpg"
+                m = synthesize_one_logical_image(src_norm, dst, kind, seed=17 + idx)
+                self.assertTrue(dst.is_file())
+                self.assertTrue(m.any())
+                lf = extract_defect_facts(dst, m, kind, anomaly_regime="logical")
+                self.assertEqual(lf["anomaly_regime"], "logical")
+                self.assertIn("logical", lf["slot_facts"]["status"])
+                mcqs = build_mcqs(dict(id=f"synth:{idx}", **lf), set(LOGICAL_ANOMALY_KINDS), set(LOGICAL_ANOMALY_KINDS), seed=17)
+                self.assertEqual(len(mcqs), 4)
+
+    def test_v2_gated_factorized_velocity_and_anti_collapse_metrics(self):
+        torch.manual_seed(11)
+        net = RegisterVelocityNet(
+            hidden_size=32, num_registers=8, flow_dim=16, num_blocks=2, num_heads=4,
+            condition_on_question=True, use_gate=True, num_slots=4,
+        )
+        x0 = torch.randn(2, 8, 32)
+        h_vis = torch.randn(2, 6, 32)
+        roles = torch.tensor([[1, 1, 2, 2, 2, 2], [2, 2, 2, 0, 0, 0]])
+        vmask = torch.tensor([[True] * 6, [True, True, True, False, False, False]])
+        q_sum = torch.randn(2, 32)
+        t = torch.tensor([0.3, 0.7])
+
+        # Exact zero-init at step 0 even with gate=0.5 & 4 slots
+        v0 = net(x0, t, h_vis, vis_roles=roles, vis_mask=vmask, q_summary=q_sum)
+        self.assertEqual(float(v0.abs().max().item()), 0.0)
+        x1, gate = net.integrate(x0, h_vis, vis_roles=roles, vis_mask=vmask, q_summary=q_sum, steps=4, return_gate=True)
+        self.assertTrue(torch.allclose(x1, x0, atol=1e-6))
+        self.assertTrue(torch.allclose(gate, torch.full((2, 8, 1), 0.5), atol=1e-6))
+
+        # Anti-collapse slot orthogonality & effective rank diagnostics
+        # Rank-1 collapsed registers -> ortho ~ 1.0, erank ~ 1.0
+        collapsed = torch.randn(1, 1, 32).repeat(1, 8, 1)
+        ortho_col, cos_col = compute_slot_orthogonality_loss(collapsed, num_slots=4)
+        self.assertGreater(float(ortho_col.item()), 0.99)
+        self.assertGreater(cos_col, 0.99)
+        self.assertLess(compute_effective_rank(collapsed), 1.05)
+
+        # Orthogonal 4-slot registers -> ortho ~ 0.0, erank >= 4.0
+        eye = torch.eye(8, 32).unsqueeze(0)
+        ortho_ok, cos_ok = compute_slot_orthogonality_loss(eye, num_slots=4)
+        self.assertLess(float(ortho_ok.item()), 1e-6)
+        self.assertLess(cos_ok, 1e-5)
+        self.assertGreater(compute_effective_rank(eye), 7.9)
+
+        # Class-aware dispersion bank: repels different classes, ignores same class
+        bank = RegisterDispersionBank(max_size=16, margin=0.25)
+        u_a = torch.zeros(1, 4, 32)
+        u_a[:, :, 0] = 1.0
+        u_a.requires_grad_(True)
+        l0 = bank.loss_and_update(u_a, "phys:scratch")
+        self.assertEqual(float(l0.item()), 0.0)
+        # Same class -> zero repulsion
+        l_same = bank.loss_and_update(u_a, "phys:scratch")
+        self.assertEqual(float(l_same.item()), 0.0)
+        # Different class collapsed onto same direction -> strong positive repulsion with grad!
+        u_b = torch.zeros(1, 4, 32)
+        u_b[:, :, 0] = 1.0
+        u_b.requires_grad_(True)
+        l_diff = bank.loss_and_update(u_b, "phys:discoloration")
+        self.assertGreater(float(l_diff.item()), 0.5)
+        l_diff.backward()
+        self.assertIsNotNone(u_b.grad)
+
+    def test_v2_self_kl_preservation_and_v1_checkpoint_compat(self):
+        torch.manual_seed(13)
+        base = _MockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        for p in base.parameters():
+            p.requires_grad_(False)
+
+        mod_v2 = FlowRegModule(
+            hidden_size=32, num_registers=8, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            condition_on_question=True, use_gate=True, num_slots=4, placeholder_token_id=9,
+        )
+        wrapper = FlowRegWrapper(base, mod_v2)
+        obj_in = dict(input_ids=torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 7, 8]]))
+        opt = torch.optim.AdamW(mod_v2.parameters(), lr=1e-2)
+
+        # Gate closure + KL preservation + ortho + teacher flow update cleanly with frozen backbone
+        for _ in range(2):
+            opt.zero_grad()
+            with torch.no_grad():
+                b_logits = base(**obj_in, logits_to_keep=1).logits[0, -1].float()
+            out, ctx, _ = wrapper.forward_with_registers(obj_in, teacher_target=torch.randn(1, 8, 32), logits_to_keep=1)
+            kl = F.kl_div(
+                F.log_softmax(out.logits[0, -1].float().unsqueeze(0), dim=-1),
+                F.softmax(b_logits.unsqueeze(0), dim=-1),
+                reduction="batchmean",
+            )
+            ortho, _ = compute_slot_orthogonality_loss(ctx["delta_tensor"], num_slots=4)
+            gate_pen = ctx["gate_tensor"].pow(2).mean()
+            loss = ctx["align_loss"] + 0.5 * kl + 0.2 * ortho + 0.2 * gate_pen
+            loss.backward()
+            opt.step()
+
+        for p in base.parameters():
+            self.assertIsNone(p.grad)
+        self.assertGreater(float(mod_v2.velocity_net.gate_net[2].weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(mod_v2.velocity_net.slot_emb.weight.grad.abs().sum().item()), 0.0)
+
+        # Verify v1-style config (no use_gate / num_slots keys) loads cleanly with strict=True
+        mod_v1 = FlowRegModule(
+            hidden_size=32, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, placeholder_token_id=9,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "v1_ckpt"
+            mod_v1.save_pretrained(d)
+            cfg_path = d / "flowreg_config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.pop("use_gate", None)
+            cfg.pop("num_slots", None)
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            reloaded = FlowRegModule.from_pretrained(d)
+            self.assertFalse(reloaded.config["use_gate"])
+            self.assertEqual(reloaded.config["num_slots"], 1)
+
+        # Verify select_eval_subset stratifies normal / physical / logical regimes
+        rows = (
+            [dict(source="realiad", defective=False, anomaly_regime="normal", id=f"n{i}") for i in range(10)]
+            + [dict(source="realiad", defective=True, anomaly_regime="physical", id=f"p{i}") for i in range(10)]
+            + [dict(source="realiad", defective=True, anomaly_regime="logical", id=f"l{i}") for i in range(10)]
+        )
+        sub = select_eval_subset(rows, 9)
+        regimes = [r["anomaly_regime"] for r in sub]
+        self.assertEqual(regimes.count("normal"), 3)
+        self.assertEqual(regimes.count("physical"), 3)
+        self.assertEqual(regimes.count("logical"), 3)
 
     def test_flowreg_shell_uses_lf_line_endings(self):
         sh_path = Path(__file__).resolve().parents[1] / "flowreg.sh"
