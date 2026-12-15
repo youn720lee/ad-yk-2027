@@ -285,8 +285,44 @@ def _strided_pick(seq, k):
 
 
 @torch.inference_mode()
-def generate_batch_with_oom_fallback(model, processor, items, pad_token_id, max_new_tokens):
-    """Run greedy generate() on a left-padded batch; cleanly split in half on CUDA OOM."""
+def generate_batch_with_oom_fallback(
+    model, processor, items, pad_token_id, max_new_tokens,
+    max_batch_tokens=65536, adaptive_state=None,
+):
+    """Run greedy generate() respecting a dynamic token budget; remembers OOM reductions."""
+    if adaptive_state is None:
+        adaptive_state = {"token_cap": int(max_batch_tokens)}
+
+    # Pre-split items into sub-batches that fit within adaptive token_cap so high-res GoodsAD
+    # images never trigger repeated OOM thrashing!
+    token_cap = max(1, int(adaptive_state["token_cap"]))
+    if len(items) > 1:
+        max_len = max(it["inputs"]["input_ids"].shape[1] for it in items)
+        if len(items) * max_len > token_cap:
+            sub_rows = []
+            cur, cur_max = [], 0
+            for it in items:
+                l = it["inputs"]["input_ids"].shape[1]
+                new_max = max(cur_max, l)
+                if cur and (len(cur) + 1) * new_max > token_cap:
+                    sub_rows.extend(
+                        generate_batch_with_oom_fallback(
+                            model, processor, cur, pad_token_id, max_new_tokens,
+                            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+                        )
+                    )
+                    cur, cur_max = [], 0
+                cur.append(it)
+                cur_max = max(cur_max, l)
+            if cur:
+                sub_rows.extend(
+                    generate_batch_with_oom_fallback(
+                        model, processor, cur, pad_token_id, max_new_tokens,
+                        max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+                    )
+                )
+            return sub_rows
+
     batch = collate_left_padded(items, pad_token_id)
     device = model.device
     batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
@@ -304,9 +340,25 @@ def generate_batch_with_oom_fallback(model, processor, items, pad_token_id, max_
         torch.cuda.empty_cache()
         if len(items) == 1:
             raise
+        # Permanently lower token_cap so subsequent high-res batches don't repeat OOM retries!
+        failed_tokens = len(items) * prompt_len
+        new_cap = max(prompt_len, int(failed_tokens * 0.5))
+        if new_cap < adaptive_state["token_cap"]:
+            adaptive_state["token_cap"] = new_cap
+            print(
+                f"\n[OOM adapt] High-res batch ({len(items)}x{prompt_len} tok) hit OOM -> "
+                f"lowering adaptive token_cap to {new_cap:,} (zero repeated OOM retries)",
+                flush=True,
+            )
         mid = len(items) // 2
-        left = generate_batch_with_oom_fallback(model, processor, items[:mid], pad_token_id, max_new_tokens)
-        right = generate_batch_with_oom_fallback(model, processor, items[mid:], pad_token_id, max_new_tokens)
+        left = generate_batch_with_oom_fallback(
+            model, processor, items[:mid], pad_token_id, max_new_tokens,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+        )
+        right = generate_batch_with_oom_fallback(
+            model, processor, items[mid:], pad_token_id, max_new_tokens,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+        )
         return left + right
 
     gen_ids = ids[:, prompt_len:]
@@ -341,7 +393,7 @@ def compute_scores_table(df):
     return table, df
 
 
-def print_rolling_summary(db, done_imgs, total_imgs, elapsed_s):
+def print_rolling_summary(db, done_imgs, total_imgs, elapsed_s, session_qas=None):
     df = pd.read_sql_query("SELECT image, task, gold, pred FROM answers", db)
     if len(df) == 0:
         return
@@ -355,7 +407,7 @@ def print_rolling_summary(db, done_imgs, total_imgs, elapsed_s):
         for c in cols
     )
     qas = len(df2)
-    qps = qas / max(1e-3, elapsed_s)
+    qps = (session_qas if session_qas is not None else qas) / max(1e-3, elapsed_s)
     inv = int(df2["pred"].eq("").sum())
     print(
         f"\n[Live {done_imgs:,}/{total_imgs:,} img | {qas:,} QAs | {qps:.2f} QA/s | inv={inv}] "
@@ -442,21 +494,29 @@ def run_eval(args):
             "ode_steps": args.ode_steps if args.ode_steps is not None else cfg["ode_steps"],
             "solver": args.solver if args.solver is not None else cfg["solver"],
         })
-    settings = json.dumps({
+    def _semantic_settings(cfg_dict):
+        # Ignore purely runtime/code-hash keys so resuming after speed tuning stays seamless.
+        ignore = {"evaluator_sha256", "max_batch_qas", "max_batch_tokens"}
+        return {k: v for k, v in cfg_dict.items() if k not in ignore}
+
+    settings_dict = {
         "evaluator": "flowreg_eval_fast.py",
         "evaluator_sha256": file_hash(Path(__file__)),
         "annotation_sha256": digest,
         "images": str(images_root),
         "per_source": int(args.per_source),
         "max_batch_qas": int(args.max_batch_qas),
+        "max_batch_tokens": int(args.max_batch_tokens),
         "max_new_tokens": int(args.max_new_tokens),
         "torch": str(torch.__version__),
         "transformers": transformers.__version__,
         **model_info,
-    }, sort_keys=True)
+    }
+    settings = json.dumps(settings_dict, sort_keys=True)
     prior = db.execute("SELECT value FROM settings").fetchone()
-    if prior and prior[0] != settings and args.verify_against is None:
-        raise SystemExit("Settings changed. Use a fresh --out directory.")
+    if prior and args.verify_against is None:
+        if _semantic_settings(json.loads(prior[0])) != _semantic_settings(settings_dict):
+            raise SystemExit("Model/data settings changed. Use a fresh --out directory.")
     with db:
         db.execute("INSERT OR IGNORE INTO settings VALUES (?)", (settings,))
 
@@ -584,6 +644,8 @@ def run_eval(args):
         t_start = time.monotonic()
         done_imgs_now = len(target_images) - len(pending_images)
         since_report = 0
+        session_qas = 0
+        adaptive_state = {"token_cap": int(args.max_batch_tokens)}
 
         with tqdm(total=total_qas, initial=already_qas, unit="QA", dynamic_ncols=True) as bar:
             try:
@@ -593,18 +655,22 @@ def run_eval(args):
                         break
                     im_list, batch_items = packet
                     rows = generate_batch_with_oom_fallback(
-                        model, processor, batch_items, pad_id, max_new_tokens=args.max_new_tokens
+                        model, processor, batch_items, pad_id,
+                        max_new_tokens=args.max_new_tokens,
+                        max_batch_tokens=args.max_batch_tokens,
+                        adaptive_state=adaptive_state,
                     )
                     with db:
                         db.executemany("INSERT INTO answers VALUES (?,?,?,?,?,?,?)", rows)
                     if args.verify_against is not None:
                         verified_rows.extend(rows)
                     bar.update(len(rows))
+                    session_qas += len(rows)
                     done_imgs_now += len(im_list)
                     since_report += len(im_list)
                     if args.report_every > 0 and since_report >= args.report_every:
                         since_report = 0
-                        print_rolling_summary(db, done_imgs_now, len(target_images), time.monotonic() - t_start)
+                        print_rolling_summary(db, done_imgs_now, len(target_images), time.monotonic() - t_start, session_qas=session_qas)
             finally:
                 stop_event.set()
                 t_prod.join(timeout=5.0)
@@ -647,6 +713,7 @@ def main():
     parser.add_argument("--ode-steps", type=int, default=None)
     parser.add_argument("--solver", choices=("euler", "heun"), default=None)
     parser.add_argument("--max-batch-qas", type=int, default=24, help="Max QAs per B300 forward batch (default 24)")
+    parser.add_argument("--max-batch-tokens", type=int, default=65536, help="Dynamic token cap per forward batch to prevent high-res OOM thrashing")
     parser.add_argument("--max-new-tokens", type=int, default=16, help="Greedy generation cap (official regex reads leading letter)")
     parser.add_argument("--workers", type=int, default=6, help="CPU image decode/preprocess threads per batch")
     parser.add_argument("--prefetch", type=int, default=4, help="Prefetched GPU batches queued in RAM")
