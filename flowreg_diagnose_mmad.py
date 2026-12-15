@@ -47,7 +47,9 @@ def category_of(image_rel):
 
 
 def load_answers(db_path):
-    con = sqlite3.connect(str(db_path))
+    # Open read-only with busy timeout so we can safely inspect an in-progress evaluation DB.
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=15.0)
     rows = con.execute(
         "SELECT image, idx, task, gold, pred, raw FROM answers ORDER BY image, idx"
     ).fetchall()
@@ -247,15 +249,15 @@ def print_ad_balance(rec_flow, rec_base):
     print(f"{'Source':12s} | {'Norm Base':>9s} {'Norm Flow':>9s} {'dNorm':>7s} | {'Def Base':>9s} {'Def Flow':>9s} {'dDef':>7s}")
     print("-" * 74)
     for s in SOURCES:
-        vals = {}
-        for is_norm in (True, False):
-            ks = [k for k, r in rec_base.items() if r["source"] == s and r["task"] == "Anomaly Detection" and r["normal"] == is_norm]
-            b = 100.0 * sum(rec_base[k]["correct"] for k in ks) / max(1, len(ks))
-            f = 100.0 * sum(rec_flow[k]["correct"] for k in ks) / max(1, len(ks))
-            vals[is_norm] = (b, f, f - b)
-        bn, fn, dn = vals[True]
-        bd, fd, dd = vals[False]
-        print(f"{s:12s} | {bn:8.2f}% {fn:8.2f}% {dn:+6.2f}p | {bd:8.2f}% {fd:8.2f}% {dd:+6.2f}p")
+        ks_n = [k for k, r in rec_base.items() if r["source"] == s and r["task"] == "Anomaly Detection" and r["normal"]]
+        ks_d = [k for k, r in rec_base.items() if r["source"] == s and r["task"] == "Anomaly Detection" and not r["normal"]]
+        if not ks_n and not ks_d:
+            continue
+        bn = 100.0 * sum(rec_base[k]["correct"] for k in ks_n) / max(1, len(ks_n)) if ks_n else float("nan")
+        fn = 100.0 * sum(rec_flow[k]["correct"] for k in ks_n) / max(1, len(ks_n)) if ks_n else float("nan")
+        bd = 100.0 * sum(rec_base[k]["correct"] for k in ks_d) / max(1, len(ks_d)) if ks_d else float("nan")
+        fd = 100.0 * sum(rec_flow[k]["correct"] for k in ks_d) / max(1, len(ks_d)) if ks_d else float("nan")
+        print(f"{s:12s} | {bn:8.2f}% {fn:8.2f}% {fn - bn:+6.2f}p | {bd:8.2f}% {fd:8.2f}% {fd - bd:+6.2f}p")
 
 
 def print_letter_bias(rec_flow, rec_base, tasks=("Defect Classification", "Defect Description", "Object Analysis")):
@@ -357,6 +359,67 @@ def print_task_forensics(rec_flow, rec_base, mmad_data, task_name, top_k=12, sho
             print(f"    FLOW: {fp}. {opts.get(fp, '<INVALID>')[:100]}  (FlowReg ✗)")
 
 
+def print_partial_block(label_a, rec_a, label_b, rec_b, total_expected=39670):
+    """Print live apples-to-apples paired comparison on whatever images are finished so far."""
+    common = sorted(rec_a.keys() & rec_b.keys())
+    if not common:
+        print("No completed questions yet in FlowReg database.")
+        return
+    imgs_done = len({k[0] for k in common})
+    pct = 100.0 * len(common) / max(1, total_expected)
+    sources_seen = sorted({rec_a[k]["source"] for k in common})
+    n10_all = sum(rec_a[k]["correct"] == 1 and rec_b[k]["correct"] == 0 for k in common)
+    n01_all = sum(rec_a[k]["correct"] == 0 and rec_b[k]["correct"] == 1 for k in common)
+    diff_all = sum(rec_a[k]["pred"] != rec_b[k]["pred"] for k in common)
+    p_all = mcnemar_exact_p(n10_all, n01_all)
+
+    print(f"\n=== LIVE PARTIAL CHECK: {label_a} vs {label_b} ===")
+    print(f"Progress : {len(common):,}/{total_expected:,} QAs ({pct:5.2f}%) | {imgs_done:,}/8,366 images | Sources so far: {', '.join(sources_seen)}")
+    print(f"Flips    : only_{label_a}={n10_all}, only_{label_b}={n01_all}, net={n10_all - n01_all:+d}, McNemar p={p_all:.3e} | pred differs {100.0 * diff_all / len(common):.2f}%")
+    print(f"{'Task':24s} | {'N':>6s} | {'Diff':>7s} | {label_a:>8s} | {label_b:>8s} | {'only1/only2':>11s} | {'p-val':>9s}")
+    print("-" * 88)
+
+    task_means_a, task_means_b = [], []
+    for t in TASKS:
+        tk = [k for k in common if rec_a[k]["task"] == t]
+        if not tk:
+            continue
+        if t == "Anomaly Detection":
+            norm_k = [k for k in tk if rec_a[k]["normal"]]
+            def_k = [k for k in tk if not rec_a[k]["normal"]]
+            if norm_k and def_k:
+                va = 50.0 * (sum(rec_a[k]["correct"] for k in norm_k) / len(norm_k) + sum(rec_a[k]["correct"] for k in def_k) / len(def_k))
+                vb = 50.0 * (sum(rec_b[k]["correct"] for k in norm_k) / len(norm_k) + sum(rec_b[k]["correct"] for k in def_k) / len(def_k))
+            else:
+                va = 100.0 * sum(rec_a[k]["correct"] for k in tk) / len(tk)
+                vb = 100.0 * sum(rec_b[k]["correct"] for k in tk) / len(tk)
+        else:
+            va = 100.0 * sum(rec_a[k]["correct"] for k in tk) / len(tk)
+            vb = 100.0 * sum(rec_b[k]["correct"] for k in tk) / len(tk)
+        task_means_a.append(va)
+        task_means_b.append(vb)
+        n10 = sum(rec_a[k]["correct"] == 1 and rec_b[k]["correct"] == 0 for k in tk)
+        n01 = sum(rec_a[k]["correct"] == 0 and rec_b[k]["correct"] == 1 for k in tk)
+        p = mcnemar_exact_p(n10, n01)
+        print(f"{t:24s} | {len(tk):6d} | {va - vb:+6.2f}p | {va:7.2f}% | {vb:7.2f}% | {n10:5d}/{n01:<5d} | {p:9.2e}")
+
+    micro_a = 100.0 * sum(rec_a[k]["correct"] for k in common) / len(common)
+    micro_b = 100.0 * sum(rec_b[k]["correct"] for k in common) / len(common)
+    macro_a = sum(task_means_a) / max(1, len(task_means_a))
+    macro_b = sum(task_means_b) / max(1, len(task_means_b))
+    print("-" * 88)
+    print(f"{'Macro (seen tasks)':24s} | {len(common):6d} | {macro_a - macro_b:+6.2f}p | {macro_a:7.2f}% | {macro_b:7.2f}% | {n10_all:5d}/{n01_all:<5d} | {p_all:9.2e}")
+    print(f"{'Micro (all seen QAs)':24s} | {len(common):6d} | {micro_a - micro_b:+6.2f}p | {micro_a:7.2f}% | {micro_b:7.2f}%")
+
+    print("\n-- By Source (completed so far) --")
+    for s in sources_seen:
+        sk = [k for k in common if rec_a[k]["source"] == s]
+        sa = 100.0 * sum(rec_a[k]["correct"] for k in sk) / len(sk)
+        sb = 100.0 * sum(rec_b[k]["correct"] for k in sk) / len(sk)
+        n_im = len({k[0] for k in sk})
+        print(f"  {s:12s} ({n_im:4d} img, {len(sk):5d} QAs): {sa - sb:+6.2f} pp  ({sa:6.2f}% vs {sb:6.2f}%)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, default=Path("runs/mmad-full-qwen3vl8b-1shot-v1/answers.sqlite"))
@@ -364,11 +427,28 @@ def main():
     parser.add_argument("--sft", type=Path, default=Path("runs/multidomain-sft-cap1000-seed17-v1/answers.sqlite"))
     parser.add_argument("--mmad-json", type=Path, default=Path("data/mmad/official-20261022/mmad.json"))
     parser.add_argument("--boot", type=int, default=3000)
+    parser.add_argument("--partial", action="store_true", help="Inspect an in-progress evaluation DB safely (auto-enabled if incomplete)")
     args = parser.parse_args()
 
     rec_base = load_answers(args.baseline)
     rec_flow = load_answers(args.flowreg)
     mmad_data = json.loads(args.mmad_json.read_text(encoding="utf-8")) if args.mmad_json.is_file() else None
+
+    is_partial = args.partial or (len(rec_flow) < len(rec_base))
+    if is_partial:
+        common = rec_flow.keys() & rec_base.keys()
+        sub_base = {k: rec_base[k] for k in common}
+        sub_flow = {k: rec_flow[k] for k in common}
+        print_partial_block("FlowReg", sub_flow, "Baseline", sub_base, total_expected=len(rec_base))
+        if args.sft and args.sft.is_file():
+            rec_sft = load_answers(args.sft)
+            c_sft = rec_flow.keys() & rec_sft.keys()
+            if c_sft:
+                print_partial_block("FlowReg", {k: rec_flow[k] for k in c_sft}, "SFT", {k: rec_sft[k] for k in c_sft}, total_expected=len(rec_sft))
+        print_ad_balance(sub_flow, sub_base)
+        print_task_forensics(sub_flow, sub_base, mmad_data, "Defect Classification", top_k=8, show_examples=4)
+        print_task_forensics(sub_flow, sub_base, mmad_data, "Object Analysis", top_k=6, show_examples=4)
+        return
 
     print_paired_block("FlowReg", rec_flow, "Baseline", rec_base, n_boot=args.boot)
     if args.sft and args.sft.is_file():

@@ -66,6 +66,12 @@ class FlowRegDiagnoseTests(unittest.TestCase):
             p = diag.mcnemar_exact_p(10, 0)
             self.assertLess(p, 0.01)
 
+            # Verify partial live check works on an incomplete subset (1 source only)
+            sub_f = {k: v for k, v in rf.items() if v["source"] == "MVTec-AD"}
+            sub_b = {k: rb[k] for k in sub_f}
+            diag.print_partial_block("FlowReg", sub_f, "Baseline", sub_b, total_expected=len(rb))
+            diag.print_ad_balance(sub_f, sub_b)
+
 
 if __name__ == "__main__":
     unittest.main()
