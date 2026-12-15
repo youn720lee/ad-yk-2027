@@ -47,9 +47,24 @@ def category_of(image_rel):
 
 
 def load_answers(db_path):
+    p = Path(db_path)
+    if not p.is_file():
+        hint = ""
+        runs_dir = Path("runs")
+        if runs_dir.is_dir():
+            found = sorted(str(x) for x in runs_dir.glob("flowreg*/mmad/*/answers.sqlite"))
+            if found:
+                hint = "\nFound existing FlowReg MMAD DBs:\n  - " + "\n  - ".join(found)
+        raise SystemExit(
+            f"Database file not found yet: {p}\n"
+            f"Make sure flowreg_eval.py has been started and has finished loading the model (~15s).{hint}"
+        )
     # Open read-only with busy timeout so we can safely inspect an in-progress evaluation DB.
-    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=15.0)
+    uri = f"{p.resolve().as_uri()}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=15.0)
+    except sqlite3.OperationalError:
+        con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=15.0)
     rows = con.execute(
         "SELECT image, idx, task, gold, pred, raw FROM answers ORDER BY image, idx"
     ).fetchall()
