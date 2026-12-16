@@ -173,8 +173,67 @@ def _pool_role_visual_summary(vis_encoded, vis_roles=None, vis_mask=None):
     return q_mean, vis_diff
 
 
+def _compute_l0_discrepancy(h_vis_l0, vis_roles=None, vis_mask=None, tau=0.07, chunk_size=2048):
+    """Compute per-sample translation-invariant L0 post-ViT cross-image patch discrepancy.
+
+    For each query patch i, matches against all normal-reference patches j via cosine
+    soft-attention (exact PatchCore / Comparison-Encoder style residual in pure Layer-0 ViT
+    feature space, where Step-1 probe confirmed L0 beats L4/L8 across every spatial & logical
+    metric). Falls back cleanly to local-vs-global discrepancy when no reference image exists.
+
+    Returns:
+        delta_l0: [B, max_V, D] float32 discrepancy vectors (nonzero on query patches)
+        sal_l0:   [B, max_V] float32 scalar anomaly saliency in [0, 2]
+    """
+    bsz, max_v, dim = h_vis_l0.shape
+    device = h_vis_l0.device
+    delta_out = torch.zeros((bsz, max_v, dim), device=device, dtype=torch.float32)
+    sal_out = torch.zeros((bsz, max_v), device=device, dtype=torch.float32)
+    if max_v == 0:
+        return delta_out, sal_out
+
+    valid = vis_mask if vis_mask is not None else torch.ones((bsz, max_v), device=device, dtype=torch.bool)
+    for b in range(bsz):
+        if vis_roles is not None:
+            q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
+            r_idx = ((vis_roles[b] == 1) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
+        else:
+            q_idx = valid[b].nonzero(as_tuple=False).squeeze(-1)
+            r_idx = torch.empty((0,), device=device, dtype=torch.long)
+
+        if q_idx.numel() == 0:
+            continue
+        hq = h_vis_l0[b, q_idx].float()
+        fq = F.normalize(hq, dim=-1)
+
+        if r_idx.numel() > 0:
+            hr = h_vis_l0[b, r_idx].float()
+            fr = F.normalize(hr, dim=-1)
+            nq = hq.shape[0]
+            delta_q = torch.empty_like(hq)
+            sal_q = torch.empty((nq,), device=device, dtype=torch.float32)
+            for start in range(0, nq, chunk_size):
+                end = min(nq, start + chunk_size)
+                sim = torch.matmul(fq[start:end], fr.transpose(0, 1))
+                max_sim = sim.max(dim=-1).values
+                sal_q[start:end] = (1.0 - max_sim).clamp(0.0, 2.0)
+                weights = F.softmax(sim / float(tau), dim=-1)
+                matched_r = torch.matmul(weights, hr)
+                delta_q[start:end] = hq[start:end] - matched_r
+            delta_out[b, q_idx] = delta_q
+            sal_out[b, q_idx] = sal_q
+        else:
+            # Single-image fallback (e.g., VISION without normal ref): local vs global self-discrepancy
+            mean_q = hq.mean(dim=0, keepdim=True)
+            f_mean = F.normalize(mean_q, dim=-1)
+            delta_out[b, q_idx] = hq - mean_q
+            sal_out[b, q_idx] = (1.0 - (fq * f_mean).sum(dim=-1)).clamp(0.0, 2.0)
+
+    return delta_out, sal_out
+
+
 class RegisterVelocityNet(nn.Module):
-    """Conditional (and optionally gated/slot-factorized) velocity field v_theta in float32."""
+    """Conditional (and optionally L0-comparison / gated / slot-factorized) velocity field in float32."""
 
     def __init__(
         self,
@@ -186,6 +245,7 @@ class RegisterVelocityNet(nn.Module):
         condition_on_question=False,
         use_gate=False,
         num_slots=1,
+        use_l0_comparison=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -196,6 +256,7 @@ class RegisterVelocityNet(nn.Module):
         self.condition_on_question = bool(condition_on_question)
         self.use_gate = bool(use_gate)
         self.num_slots = int(num_slots)
+        self.use_l0_comparison = bool(use_l0_comparison)
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
                 f"num_registers ({self.num_registers}) must be divisible by num_slots ({self.num_slots})"
@@ -203,6 +264,14 @@ class RegisterVelocityNet(nn.Module):
 
         self.x_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         self.vis_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
+        if self.use_l0_comparison:
+            self.cmp_proj = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
+            self.sal_proj = nn.Linear(1, flow_dim, bias=False)
+            nn.init.zeros_(self.cmp_proj[1].weight)
+            nn.init.zeros_(self.sal_proj.weight)
+        else:
+            self.cmp_proj = None
+            self.sal_proj = None
         self.reg_pos = nn.Parameter(torch.randn(1, num_registers, flow_dim) * 0.02)
         if self.num_slots > 1:
             self.slot_emb = nn.Embedding(self.num_slots, flow_dim)
@@ -248,12 +317,16 @@ class RegisterVelocityNet(nn.Module):
         nn.init.zeros_(self.out_ada[1].bias)
         nn.init.zeros_(self.out_proj.weight)
 
-    def encode_visual(self, h_vis, vis_roles=None):
+    def encode_visual(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None):
         if h_vis is None or h_vis.shape[1] == 0:
             return None
         v = self.vis_in(h_vis.float())
         if vis_roles is not None:
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
+        if self.use_l0_comparison and self.cmp_proj is not None and h_vis_l0 is not None:
+            with torch.no_grad():
+                delta_l0, sal_l0 = _compute_l0_discrepancy(h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask)
+            v = v + self.cmp_proj(delta_l0) + self.sal_proj(sal_l0.unsqueeze(-1))
         return v
 
     def compute_gate(self, vis_encoded, vis_roles=None, vis_mask=None, q_summary=None):
@@ -298,8 +371,8 @@ class RegisterVelocityNet(nn.Module):
             v = v * gate[:, :k_len, :]
         return v
 
-    def forward(self, x_t, t, h_vis, vis_roles=None, vis_mask=None, q_summary=None):
-        vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles)
+    def forward(self, x_t, t, h_vis, vis_roles=None, vis_mask=None, q_summary=None, h_vis_l0=None):
+        vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask)
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
         return self.forward_encoded(x_t, t, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate)
 
@@ -310,16 +383,17 @@ class RegisterVelocityNet(nn.Module):
         vis_roles=None,
         vis_mask=None,
         q_summary=None,
+        h_vis_l0=None,
         steps=4,
         solver="euler",
         return_gate=False,
     ):
-        """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, q) from t=0 to t=1."""
+        """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, Delta_L0, q) from t=0 to t=1."""
         if steps < 1:
             raise ValueError("ODE integration steps must be >= 1")
         if solver not in SOLVERS:
             raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
-        vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles)
+        vis_encoded = self.encode_visual(h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask)
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
         x = x_init.float()
         bsz = x.shape[0]
@@ -541,6 +615,7 @@ def _config_vision_ids(model, tokenizer=None):
 
 
 def _decoder_layers(base_model):
+    root = base_model.get_base_model() if hasattr(base_model, "get_base_model") else base_model
     candidates = [
         lambda m: m.model.language_model.layers,
         lambda m: m.language_model.model.layers,
@@ -549,7 +624,7 @@ def _decoder_layers(base_model):
     ]
     for fn in candidates:
         try:
-            layers = fn(base_model)
+            layers = fn(root)
             if isinstance(layers, nn.ModuleList) and len(layers) > 0:
                 return layers
         except AttributeError:
@@ -677,6 +752,7 @@ class FlowRegModule(nn.Module):
         condition_on_question=False,
         use_gate=False,
         num_slots=1,
+        use_l0_comparison=False,
         placeholder_token_id=0,
         init_register_embeds=None,
     ):
@@ -702,6 +778,7 @@ class FlowRegModule(nn.Module):
             condition_on_question=bool(condition_on_question),
             use_gate=bool(use_gate),
             num_slots=int(num_slots),
+            use_l0_comparison=bool(use_l0_comparison),
             placeholder_token_id=int(placeholder_token_id),
         )
         if init_register_embeds is not None:
@@ -723,6 +800,7 @@ class FlowRegModule(nn.Module):
                 condition_on_question=condition_on_question,
                 use_gate=use_gate,
                 num_slots=num_slots,
+                use_l0_comparison=use_l0_comparison,
             )
         )
 
@@ -738,9 +816,10 @@ class FlowRegModule(nn.Module):
     def from_pretrained(cls, directory, map_location="cpu"):
         directory = Path(directory)
         cfg = json.loads((directory / "flowreg_config.json").read_text(encoding="utf-8"))
-        # Backward compatible with v1 checkpoints missing use_gate / num_slots
+        # Backward compatible with v1/v2 checkpoints missing newer flags
         cfg.setdefault("use_gate", False)
         cfg.setdefault("num_slots", 1)
+        cfg.setdefault("use_l0_comparison", False)
         module = cls(**cfg)
         state = torch.load(directory / "flowreg_weights.pt", map_location=map_location, weights_only=True)
         module.load_state_dict(state, strict=True)
@@ -849,11 +928,14 @@ def build_teacher_inputs(
 
     if teacher_mode == "visual_semantic":
         content.append({"type": "text", "text": "Grounded inspection evidence:"})
+        rich_ev = str(record.get("rich_evidence") or "").strip()
         slot_facts = record.get("slot_facts")
-        if int(num_slots) == len(SLOT_KEYS) and slot_facts and (num_registers % len(SLOT_KEYS) == 0):
+        if rich_ev and int(num_slots) == 1:
+            tail_ids = make_fixed_length_tokens(processor.tokenizer, " " + rich_ev, num_registers, pad_token_id)
+        elif int(num_slots) == len(SLOT_KEYS) and slot_facts and (num_registers % len(SLOT_KEYS) == 0):
             tail_ids = make_factorized_teacher_tokens(processor.tokenizer, slot_facts, num_registers, pad_token_id)
         else:
-            tail_text = " " + concise_summary(record)
+            tail_text = " " + (rich_ev or concise_summary(record))
             tail_ids = make_fixed_length_tokens(processor.tokenizer, tail_text, num_registers, pad_token_id)
     else:
         content.append({"type": "text", "text": "Inspect the region carefully for any defect."})
@@ -947,6 +1029,16 @@ class FlowRegWrapper(nn.Module):
             pieces.append(torch.cat([output[b, :start, :], reg_embeds, output[b, end:, :]], dim=0))
         return torch.stack(pieces, dim=0)
 
+    def _l0_pre_hook(self, _module, args, kwargs):
+        ctx = self._active_ctx
+        if ctx is None or ctx.get("capture_last_k"):
+            return
+        h0 = args[0] if args else kwargs.get("hidden_states")
+        if h0 is None or h0.shape[1] <= 1:
+            return
+        h_vis_l0, _, _ = _extract_visual_context(h0.detach(), ctx["visual_roles"])
+        ctx["h_vis_l0"] = h_vis_l0
+
     def _layer_hook(self, _module, _args, output):
         ctx = self._active_ctx
         if ctx is None:
@@ -964,6 +1056,7 @@ class FlowRegWrapper(nn.Module):
         reg_slices = ctx["reg_slices"]
         h_r = torch.stack([hidden[b, s:e, :] for b, (s, e) in enumerate(reg_slices)], dim=0)
         h_vis, vis_roles, vis_mask = _extract_visual_context(hidden, ctx["visual_roles"])
+        h_vis_l0 = ctx.get("h_vis_l0")
         q_summary = None
         vnet = self.flowreg.velocity_net
         if vnet is not None and (vnet.condition_on_question or vnet.use_gate):
@@ -981,14 +1074,14 @@ class FlowRegWrapper(nn.Module):
                 injected = h_r
             else:
                 t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
-                vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles)
+                vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask)
                 gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
                 delta_tensor = vnet.forward_encoded(h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor)
                 injected = (h_r.float() + delta_tensor).to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "mse":
             t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
-            vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles)
+            vis_enc = vnet.encode_visual(h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask)
             gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
             delta_tensor = vnet.forward_encoded(h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor)
             pred = h_r.float() + delta_tensor
@@ -1015,7 +1108,8 @@ class FlowRegWrapper(nn.Module):
                 x_t = (1.0 - t_view) * x0_fm + t_view * x1
                 u_target = x1 - x0_fm
                 v_pred = vnet(
-                    x_t, t, h_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary
+                    x_t, t, h_vis, vis_roles=vis_roles, vis_mask=vis_mask,
+                    q_summary=q_summary, h_vis_l0=h_vis_l0,
                 )
                 ctx["align_loss"] = F.mse_loss(v_pred, u_target) / scale
 
@@ -1031,7 +1125,7 @@ class FlowRegWrapper(nn.Module):
             solver = ctx.get("solver", cfg["solver"])
             pred, gate_tensor = vnet.integrate(
                 x_init, h_vis, vis_roles=vis_roles, vis_mask=vis_mask,
-                q_summary=q_summary, steps=steps, solver=solver, return_gate=True,
+                q_summary=q_summary, h_vis_l0=h_vis_l0, steps=steps, solver=solver, return_gate=True,
             )
             delta_tensor = pred - h_r.float()
             injected = pred.to(hidden.dtype)
@@ -1057,11 +1151,16 @@ class FlowRegWrapper(nn.Module):
         layer_idx = self.flowreg.config["layer_idx"]
         self._active_ctx = ctx
         h_emb = self.embed_module.register_forward_hook(self._embed_hook)
+        h_l0 = None
+        if self.flowreg.config.get("use_l0_comparison", False) and not ctx.get("capture_last_k"):
+            h_l0 = self.layers[0].register_forward_pre_hook(self._l0_pre_hook, with_kwargs=True)
         h_lay = self.layers[layer_idx].register_forward_hook(self._layer_hook)
         try:
             yield ctx
         finally:
             h_emb.remove()
+            if h_l0 is not None:
+                h_l0.remove()
             h_lay.remove()
             self._active_ctx = None
 

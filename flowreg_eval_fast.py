@@ -531,10 +531,11 @@ def run_eval(args):
     print(f"  FlowReg Fast B300 MMAD Evaluator | mode={model_info['mode'].upper()}", flush=True)
     if args.flowreg is not None:
         c = model_info["flowreg_config"]
+        has_lora = (args.flowreg.resolve() / "lora_adapter").is_dir()
         print(
             f"  Ckpt   : {args.flowreg} (L={c['layer_idx']}, K={c['num_registers']}, "
-            f"slots={c.get('num_slots', 1)}, gate={c.get('use_gate', False)}, "
-            f"S={model_info['ode_steps']}/{model_info['solver']})",
+            f"L0_cmp={c.get('use_l0_comparison', False)}, slots={c.get('num_slots', 1)}, "
+            f"gate={c.get('use_gate', False)}, lora={has_lora}, S={model_info['ode_steps']}/{model_info['solver']})",
             flush=True,
         )
     print(
@@ -571,8 +572,13 @@ def run_eval(args):
         ).eval()
 
         if args.flowreg is not None:
+            ckpt_dir = args.flowreg.resolve()
             device = next(base_model.parameters()).device
-            module = FlowRegModule.from_pretrained(args.flowreg.resolve(), map_location=device).to(device).eval()
+            lora_dir = ckpt_dir / "lora_adapter"
+            if lora_dir.is_dir():
+                from peft import PeftModel
+                base_model = PeftModel.from_pretrained(base_model, lora_dir).eval()
+            module = FlowRegModule.from_pretrained(ckpt_dir, map_location=device).to(device).eval()
             if args.ode_steps is not None:
                 module.config["ode_steps"] = int(args.ode_steps)
             if args.solver is not None:

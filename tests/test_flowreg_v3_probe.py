@@ -1,5 +1,9 @@
+from pathlib import Path
+import sys
 import unittest
 from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PIL import Image
 import torch

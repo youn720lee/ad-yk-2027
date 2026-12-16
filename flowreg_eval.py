@@ -70,6 +70,10 @@ def main():
     def attach(base_model):
         from transformers import AutoTokenizer
         device = next(base_model.parameters()).device
+        lora_dir = ckpt / "lora_adapter"
+        if lora_dir.is_dir():
+            from peft import PeftModel
+            base_model = PeftModel.from_pretrained(base_model, lora_dir).eval()
         module = FlowRegModule.from_pretrained(ckpt, map_location=device).to(device).eval()
         if args.ode_steps is not None:
             module.config["ode_steps"] = int(args.ode_steps)

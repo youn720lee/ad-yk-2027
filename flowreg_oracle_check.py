@@ -23,7 +23,15 @@ from flowreg_model import (
 )
 
 
-TASKS = ("Anomaly Detection", "Defect Localization", "Defect Classification", "Defect Description")
+TASKS = (
+    "Anomaly Detection",
+    "Defect Localization",
+    "Defect Classification",
+    "Defect Description",
+    "Defect Analysis",
+    "Object Analysis",
+    "Object Classification",
+)
 
 
 def select_eval_subset(rows, max_images):
