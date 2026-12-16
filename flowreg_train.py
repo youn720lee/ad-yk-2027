@@ -353,6 +353,49 @@ def split_qa_subbatches(qa_items, max_tokens):
     return batches
 
 
+def prepare_training_job(
+    proc,
+    job,
+    num_registers,
+    placeholder_id,
+    teacher_mode="visual_semantic",
+    num_slots=1,
+    letter_ids=None,
+    allow_prefix_cache=True,
+):
+    """Worker entry point unpacking 6-tuple epoch job and preprocessing Teacher + Student MCQs on CPU."""
+    rec, think_flags, need_t, build_t_inp, pres_prompt, cur_idx = job
+    t_inp = (
+        build_teacher_inputs(
+            proc,
+            rec,
+            num_registers,
+            placeholder_id,
+            teacher_mode=teacher_mode,
+            num_slots=int(num_slots),
+            device="cpu",
+        )
+        if build_t_inp
+        else None
+    )
+    qas = preprocess_record_mcqs(
+        proc,
+        rec,
+        letter_ids=letter_ids,
+        use_think_flags=think_flags,
+        allow_prefix_cache=allow_prefix_cache,
+        for_generation=False,
+    )
+    return {
+        "cursor": int(cur_idx),
+        "record": rec,
+        "qa_items": qas,
+        "need_teacher": bool(need_t),
+        "teacher_inputs": t_inp,
+        "preserve_prompt": pres_prompt,
+    }
+
+
 def format_duration(seconds):
     """Format seconds into compact human-readable duration (e.g. '1h 12m', '4m 32s')."""
     seconds = max(0, int(round(float(seconds))))
@@ -623,6 +666,8 @@ def save_checkpoint(path, flowreg: FlowRegModule, optimizer=None, step=0, epoch=
             ),
             tmp / "trainer.pt",
         )
+    if path.exists():
+        shutil.rmtree(path)
     tmp.rename(path)
 
 
@@ -1441,13 +1486,28 @@ def run(args):
     checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
     run_file = args.out / "run.json"
     if run_file.is_file():
-        if json.loads(run_file.read_text(encoding="utf-8")) != settings:
+        prev_settings = json.loads(run_file.read_text(encoding="utf-8"))
+        if prev_settings != settings:
             if not checkpoints and not (final_dir / "flowreg_weights.pt").is_file():
-                print(f"[Auto-Reset] Cleaning aborted Step-0 directory (no checkpoints found): {args.out}", flush=True)
-                for sub_name in ("metrics", "best", "best_direct", "best_think"):
-                    sub_p = args.out / sub_name
-                    if sub_p.is_dir():
-                        shutil.rmtree(sub_p)
+                # Keep already-computed Step-0 val JSONs if data, model code, and val subset settings match!
+                prev_args = prev_settings.get("args", {})
+                can_keep_val0 = (
+                    prev_settings.get("val_sha256") == settings["val_sha256"]
+                    and prev_settings.get("code", {}).get("flowreg_model.py") == settings["code"]["flowreg_model.py"]
+                    and prev_args.get("layer_idx") == provenance_args.get("layer_idx")
+                    and prev_args.get("num_registers") == provenance_args.get("num_registers")
+                    and prev_args.get("val_max_images") == provenance_args.get("val_max_images")
+                    and prev_args.get("val_think_images") == provenance_args.get("val_think_images")
+                    and prev_args.get("seed") == provenance_args.get("seed")
+                )
+                if can_keep_val0:
+                    print(f"[Auto-Reset] Updating run.json while reusing cached Step-0 validation in {args.out}", flush=True)
+                else:
+                    print(f"[Auto-Reset] Cleaning aborted Step-0 directory (no checkpoints found): {args.out}", flush=True)
+                    for sub_name in ("metrics", "best", "best_direct", "best_think"):
+                        sub_p = args.out / sub_name
+                        if sub_p.is_dir():
+                            shutil.rmtree(sub_p)
                 write_json(run_file, settings)
             else:
                 raise ValueError(f"Settings or data changed; choose a fresh --out directory: {args.out}")
@@ -1646,25 +1706,34 @@ def run(args):
         tmp_d.rename(target_d)
 
     if step == 0:
-        t_v0 = time.monotonic()
-        val0 = evaluate_validation(
-            wrapper, processor, val_subset, letter_ids, device,
-            desc="Val-Direct @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
-        )
-        write_json(val0_path, dict(step=0, **val0))
-        base_val_sc = val0
-        best_direct_val = val0["Macro Avg"]
-        print(format_val_block(0, total_steps, val0, None, best_direct_val, True, time.monotonic() - t_v0, label="DIRECT VAL"), flush=True)
-        if think_val_subset:
-            t_vt0 = time.monotonic()
-            tval0 = evaluate_thinking_validation(
-                wrapper, processor, think_val_subset, device,
-                desc="Val-Think @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+        if base_val_sc is not None:
+            best_direct_val = base_val_sc["Macro Avg"]
+            print(format_val_block(0, total_steps, base_val_sc, None, best_direct_val, True, 0.0, label="DIRECT VAL (cached)"), flush=True)
+        else:
+            t_v0 = time.monotonic()
+            val0 = evaluate_validation(
+                wrapper, processor, val_subset, letter_ids, device,
+                desc="Val-Direct @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
             )
-            write_json(val0_think_path, dict(step=0, **tval0))
-            base_think_sc = tval0
-            best_think_val = tval0["Macro Avg"]
-            print(format_val_block(0, total_steps, tval0, None, best_think_val, True, time.monotonic() - t_vt0, label="THINKING VAL"), flush=True)
+            write_json(val0_path, dict(step=0, **val0))
+            base_val_sc = val0
+            best_direct_val = val0["Macro Avg"]
+            print(format_val_block(0, total_steps, val0, None, best_direct_val, True, time.monotonic() - t_v0, label="DIRECT VAL"), flush=True)
+
+        if think_val_subset:
+            if base_think_sc is not None:
+                best_think_val = base_think_sc["Macro Avg"]
+                print(format_val_block(0, total_steps, base_think_sc, None, best_think_val, True, 0.0, label="THINKING VAL (cached)"), flush=True)
+            else:
+                t_vt0 = time.monotonic()
+                tval0 = evaluate_thinking_validation(
+                    wrapper, processor, think_val_subset, device,
+                    desc="Val-Think @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+                )
+                write_json(val0_think_path, dict(step=0, **tval0))
+                base_think_sc = tval0
+                best_think_val = tval0["Macro Avg"]
+                print(format_val_block(0, total_steps, tval0, None, best_think_val, True, time.monotonic() - t_vt0, label="THINKING VAL"), flush=True)
             best_val = best_think_val
         else:
             best_val = best_direct_val
@@ -1686,36 +1755,16 @@ def run(args):
     pbar = _make_pbar(total_steps, initial=step, desc=f"Train[{args.mode}]", unit="step", leave=True)
 
     def _prep_train_job(proc, job):
-        rec, think_flags, need_t, build_t_inp, pres_prompt = job
-        t_inp = (
-            build_teacher_inputs(
-                proc,
-                rec,
-                args.num_registers,
-                placeholder_id,
-                teacher_mode=args.teacher_mode,
-                num_slots=int(args.num_slots),
-                device="cpu",
-            )
-            if build_t_inp
-            else None
-        )
-        qas = preprocess_record_mcqs(
+        return prepare_training_job(
             proc,
-            rec,
+            job,
+            num_registers=args.num_registers,
+            placeholder_id=placeholder_id,
+            teacher_mode=args.teacher_mode,
+            num_slots=int(args.num_slots),
             letter_ids=letter_ids,
-            use_think_flags=think_flags,
             allow_prefix_cache=allow_prefix_cache,
-            for_generation=False,
         )
-        return {
-            "cursor": job[5],
-            "record": rec,
-            "qa_items": qas,
-            "need_teacher": need_t,
-            "teacher_inputs": t_inp,
-            "preserve_prompt": pres_prompt,
-        }
 
     try:
         for epoch in range(start_epoch, args.epochs):

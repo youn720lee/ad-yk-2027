@@ -23,9 +23,12 @@ from flowreg_train import (
     backward_micro_batch,
     build_thinking_rationale,
     compute_decoupled_thinking_loss,
+    evaluate_validation,
     format_step_line,
     format_val_block,
+    prepare_training_job,
     split_qa_subbatches,
+    verify_train_prefix_bit_exact,
 )
 from flowreg_v3_distill import (
     build_distillation_prompt,
@@ -351,6 +354,157 @@ class FlowRegV3Tests(unittest.TestCase):
         ))
         self.assertEqual(streamed, [x * 10 for x in range(25)])
         self.assertEqual(len(split_qa_subbatches(rec0_qas + rec1_qas, max_tokens=40)), 3)
+
+    def test_end_to_end_multithreaded_prepare_training_job_and_batched_validation(self):
+        import random
+        from types import SimpleNamespace
+
+        class _MockTokenizer:
+            pad_token_id = 0
+            eos_token_id = 2
+
+            def convert_tokens_to_ids(self, tok):
+                return {"<|vision_start|>": 11, "<|vision_end|>": 12, "<|image_pad|>": 10}.get(tok, 5)
+
+            def encode(self, text, add_special_tokens=False):
+                out = []
+                i = 0
+                while i < len(text):
+                    if text.startswith("<|vision_start|>", i):
+                        out.append(11)
+                        i += len("<|vision_start|>")
+                    elif text.startswith("<|image_pad|>", i):
+                        out.extend([10, 10, 10])
+                        i += len("<|image_pad|>")
+                    elif text.startswith("<|vision_end|>", i):
+                        out.append(12)
+                        i += len("<|vision_end|>")
+                    else:
+                        ch = text[i]
+                        if ch in ("A", "B", "C", "D") and i > 0 and text[i - 1] == " ":
+                            out.append({"A": 31, "B": 32, "C": 33, "D": 34}[ch])
+                        elif ch in ("A", "B", "C", "D") and len(text) == 1:
+                            out.append({"A": 21, "B": 22, "C": 23, "D": 24}[ch])
+                        else:
+                            out.append(15 + (ord(ch) % 35))
+                        i += 1
+                return out or [5]
+
+        class _MockProcessor:
+            def __init__(self):
+                self.tokenizer = _MockTokenizer()
+
+            def apply_chat_template(self, chat, tokenize=False, add_generation_prompt=True, return_dict=False, return_tensors=None):
+                parts = []
+                n_imgs = 0
+                for msg in chat:
+                    for item in msg["content"]:
+                        if item["type"] == "image":
+                            parts.append("<|vision_start|><|image_pad|><|vision_end|>")
+                            n_imgs += 1
+                        else:
+                            parts.append(item["text"])
+                prompt = "\n".join(parts) + ("\nASSISTANT:" if add_generation_prompt else "")
+                if not tokenize:
+                    return prompt
+                return self(text=[prompt], images=[None] * max(1, n_imgs), return_tensors=return_tensors)
+
+            def __call__(self, text, images=None, return_tensors="pt"):
+                ids = torch.tensor([self.tokenizer.encode(text[0])], dtype=torch.long)
+                n_im = len(images) if images else 1
+                return {
+                    "input_ids": ids,
+                    "attention_mask": torch.ones_like(ids),
+                    "pixel_values": torch.zeros((n_im * 4, 8), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]] * n_im, dtype=torch.long),
+                }
+
+        proc = _MockProcessor()
+        letter_ids = {"A": 21, "B": 22, "C": 23, "D": 24}
+        space_letter_ids = {"A": 31, "B": 32, "C": 33, "D": 34}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_p = Path(tmp) / "q.png"
+            r_p = Path(tmp) / "r.png"
+            Image.new("RGB", (48, 48), (120, 80, 60)).save(q_p)
+            Image.new("RGB", (48, 48), (120, 120, 120)).save(r_p)
+
+            rec_paired = {
+                "id": "pair_0",
+                "image": str(q_p),
+                "ref": str(r_p),
+                "defective": True,
+                "category": "bracket",
+                "defect_type": "scratch",
+                "zoom_crop": [4, 4, 36, 36],
+                "rich_evidence": "Linear white scratch on glossy black bracket.",
+                "mcqs": [
+                    {"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "No", "B": "Yes"}, "answer": "B"},
+                    {"task": "Defect Classification", "question": "Type?", "options": {"A": "Scratch", "B": "Dent", "C": "Pit", "D": "Stain"}, "answer": "A"},
+                    {"task": "Object Analysis", "question": "Color?", "options": {"A": "Red", "B": "Black", "C": "Blue", "D": "Gold"}, "answer": "B"},
+                ],
+            }
+            rec_vision = {
+                "id": "vis_1",
+                "image": str(q_p),
+                "ref": None,
+                "defective": False,
+                "category": "pcb",
+                "rich_evidence": "Intact green PCB surface.",
+                "mcqs": [
+                    {"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "No", "B": "Yes"}, "answer": "A"},
+                    {"task": "Object Classification", "question": "Obj?", "options": {"A": "PCB", "B": "Nut", "C": "Can", "D": "Box"}, "answer": "A"},
+                ],
+            }
+            self.assertTrue(verify_train_prefix_bit_exact(proc, [rec_paired, rec_vision], letter_ids))
+
+            epoch_jobs = [
+                (rec_paired, [False, True, True], True, True, None, 0),
+                (rec_vision, [False, False], True, True, None, 1),
+            ]
+            prepared = list(_iter_preprocessed_records(
+                epoch_jobs, proc, workers=2, prefetch=4,
+                worker_fn=lambda p, job: prepare_training_job(
+                    p, job, num_registers=6, placeholder_id=5,
+                    teacher_mode="visual_semantic", num_slots=1,
+                    letter_ids=letter_ids, allow_prefix_cache=True,
+                ),
+            ))
+            self.assertEqual([x["cursor"] for x in prepared], [0, 1])
+
+            base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+            for p in base.parameters():
+                p.requires_grad_(False)
+            mod = FlowRegModule(
+                hidden_size=32, num_registers=6, layer_idx=2, mode="flow",
+                flow_dim=32, num_blocks=1, num_heads=4, ode_steps=2,
+                use_l0_comparison=True, placeholder_token_id=5,
+            )
+            wrapper = FlowRegWrapper(base, mod)
+            trainable = [p for p in mod.parameters() if p.requires_grad]
+            args = SimpleNamespace(
+                mode="flow", grad_accum=2, max_micro_tokens=36864,
+                stratified_fm=True, lambda_ev=0.35, lambda_kl=0.35, lambda_align=1.0,
+                lambda_gate=0.0, lambda_ortho=0.0, lambda_disp=0.0, lambda_null=0.0,
+                null_normal_flow=False,
+            )
+            cache = {}
+            st = backward_micro_batch(
+                wrapper=wrapper, processor=proc, prepared_records=prepared,
+                trainable_params=trainable, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
+                pad_token_id=0, args=args, dispersion_bank=None,
+                rng=random.Random(7), device=torch.device("cpu"),
+                ad_norm_weight=1.0, teacher_cache=cache,
+            )
+            self.assertEqual(st["n_images"], 2)
+            self.assertEqual(len(cache), 2)
+
+            val_sc = evaluate_validation(
+                wrapper, proc, [rec_paired, rec_vision], letter_ids,
+                device=torch.device("cpu"), workers=2, val_batch_images=2,
+            )
+            self.assertIn("Macro Avg", val_sc)
+            self.assertGreaterEqual(val_sc["obj_kl"], 0.0)
 
 
 if __name__ == "__main__":
