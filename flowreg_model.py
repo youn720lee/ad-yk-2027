@@ -1118,22 +1118,34 @@ class FlowRegWrapper(nn.Module):
             injected = pred.to(hidden.dtype)
             if ctx.get("teacher_target") is not None:
                 target = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
-                scale = target.pow(2).mean().clamp_min(1e-4)
-                ctx["align_loss"] = F.mse_loss(pred, target) / scale
+                if target.shape[0] == 1 and pred.shape[0] > 1:
+                    target = target.expand(pred.shape[0], -1, -1)
+                scale_b = target.pow(2).mean(dim=(1, 2)).clamp_min(1e-4)
+                mse_b = (pred - target).pow(2).mean(dim=(1, 2)) / scale_b
+                ctx["align_loss"] = mse_b.mean()
+                if ctx.get("teacher_weights") is not None:
+                    w_b = ctx["teacher_weights"].to(device=mse_b.device, dtype=mse_b.dtype)
+                    ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
             cfg = self.flowreg.config
             # 1. Flow Matching loss against privileged self-teacher target (training only)
             if ctx.get("teacher_target") is not None:
                 x1 = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
-                scale = x1.pow(2).mean().clamp_min(1e-4)
-                rms_x1 = scale.sqrt()
+                if x1.shape[0] == 1 and hidden.shape[0] > 1:
+                    x1 = x1.expand(hidden.shape[0], -1, -1)
+                scale_b = x1.pow(2).mean(dim=(1, 2)).clamp_min(1e-4)
+                rms_b = scale_b.sqrt()[:, None, None]
                 if cfg["flow_source"] == "noise":
-                    x0_fm = torch.randn_like(x1) * rms_x1
+                    x0_fm = torch.randn_like(x1) * rms_b
                 else:
-                    sigma = cfg["noise_sigma"] * h_r.detach().float().pow(2).mean().clamp_min(1e-4).sqrt()
+                    hr_rms = h_r.detach().float().pow(2).mean(dim=(1, 2)).clamp_min(1e-4).sqrt()[:, None, None]
+                    sigma = cfg["noise_sigma"] * hr_rms
                     x0_fm = h_r.detach().float() + sigma * torch.randn_like(x1)
-                t = torch.rand((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
+                if ctx.get("teacher_t") is not None:
+                    t = ctx["teacher_t"].to(device=hidden.device, dtype=torch.float32)
+                else:
+                    t = torch.rand((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
                 t_view = t[:, None, None]
                 x_t = (1.0 - t_view) * x0_fm + t_view * x1
                 u_target = x1 - x0_fm
@@ -1141,7 +1153,11 @@ class FlowRegWrapper(nn.Module):
                     x_t, t, h_vis, vis_roles=vis_roles, vis_mask=vis_mask,
                     q_summary=q_summary, h_vis_l0=h_vis_l0,
                 )
-                ctx["align_loss"] = F.mse_loss(v_pred, u_target) / scale
+                mse_b = (v_pred - u_target).pow(2).mean(dim=(1, 2)) / scale_b
+                ctx["align_loss"] = mse_b.mean()
+                if ctx.get("teacher_weights") is not None:
+                    w_b = ctx["teacher_weights"].to(device=mse_b.device, dtype=mse_b.dtype)
+                    ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
 
             # 2. ODE integration from t=0 to t=1 to obtain transported registers
             if cfg["flow_source"] == "noise":
@@ -1220,6 +1236,8 @@ class FlowRegWrapper(nn.Module):
         self,
         inputs,
         teacher_target=None,
+        teacher_weights=None,
+        teacher_t=None,
         oracle_target=None,
         mode=None,
         ode_steps=None,
@@ -1245,6 +1263,8 @@ class FlowRegWrapper(nn.Module):
             attention_mask=new_inputs["attention_mask"],
             mode=effective_mode,
             teacher_target=teacher_target,
+            teacher_weights=teacher_weights,
+            teacher_t=teacher_t,
             oracle_target=oracle_target,
             use_trainable_embeds=use_trainable_embeds,
             skip_velocity=skip_velocity,

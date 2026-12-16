@@ -19,10 +19,13 @@ from flowreg_model import (
 )
 from flowreg_oracle_check import TASKS, summarize_scores
 from flowreg_train import (
+    _iter_preprocessed_records,
+    backward_micro_batch,
     build_thinking_rationale,
     compute_decoupled_thinking_loss,
     format_step_line,
     format_val_block,
+    split_qa_subbatches,
 )
 from flowreg_v3_distill import (
     build_distillation_prompt,
@@ -226,6 +229,128 @@ class FlowRegV3Tests(unittest.TestCase):
             self.assertEqual(len({r["category"] for r in picked}), 5)
             self.assertEqual([m["task"] for m in build_exact_ad_dl_mcqs(rows[0], seed=17)], ["Anomaly Detection", "Defect Localization"])
             self.assertIn("da_mcq", build_distillation_prompt(rows[0], seed=17))
+
+    def test_b300_batched_mixed_direct_thinking_matches_single_qa_grads_and_caches_teacher(self):
+        import random
+        from types import SimpleNamespace
+
+        torch.manual_seed(41)
+        base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        for p in base.parameters():
+            p.requires_grad_(False)
+        # Unfreeze upper decoder layer 5 to mimic Upper-Decoder LoRA co-adaptation
+        for p in base.model.language_model.layers[5].parameters():
+            p.requires_grad_(True)
+
+        mod = FlowRegModule(
+            hidden_size=32, num_registers=6, layer_idx=2, mode="flow",
+            flow_dim=32, num_blocks=2, num_heads=4, ode_steps=2,
+            noise_sigma=0.0, use_l0_comparison=True, placeholder_token_id=5,
+        )
+        with torch.no_grad():
+            for p in mod.parameters():
+                p.normal_(mean=0.0, std=0.04)
+
+        wrapper = FlowRegWrapper(base, mod)
+        trainable = [p for p in list(mod.parameters()) + list(base.parameters()) if p.requires_grad]
+        letter_ids = {"A": 21, "B": 22, "C": 23, "D": 24}
+        space_letter_ids = {"A": 31, "B": 32, "C": 33, "D": 34}
+
+        def _make_qa(seq_list, task, ans, is_def, is_think=False, target_list=None, ans_idx=-1):
+            t_ids = torch.tensor([seq_list], dtype=torch.long)
+            return {
+                "mcq_idx": 0,
+                "record": {"id": "r_def" if is_def else "r_norm", "defective": is_def, "defect_type": "scratch"},
+                "mcq": {"task": task, "options": {"A": "o1", "B": "o2", "C": "o3", "D": "o4"}, "answer": ans},
+                "task": task,
+                "is_obj_task": task in ("Object Analysis", "Object Classification"),
+                "is_defective": is_def,
+                "is_logical": False,
+                "is_think": is_think,
+                "gold_id": letter_ids[ans] if not is_think else -1,
+                "target_1d": torch.tensor(target_list, dtype=torch.long) if target_list is not None else None,
+                "ans_idx": ans_idx,
+                "inputs": {"input_ids": t_ids, "attention_mask": torch.ones_like(t_ids)},
+            }
+
+        # Record 0 (paired defective): Direct AD + Thinking DC + Thinking OA
+        rec0_qas = [
+            _make_qa([1, 11, 10, 10, 12, 3, 11, 10, 10, 10, 12, 40, 41], "Anomaly Detection", "B", True, False),
+            _make_qa(
+                [1, 11, 10, 10, 12, 3, 11, 10, 10, 10, 12, 42, 43, 50, 51, 33, 2],
+                "Defect Classification", "C", True, True, target_list=[50, 51, 33, 2], ans_idx=2,
+            ),
+            _make_qa(
+                [1, 11, 10, 10, 12, 3, 11, 10, 10, 10, 12, 44, 52, 53, 54, 31, 2],
+                "Object Analysis", "A", True, True, target_list=[52, 53, 54, 31, 2], ans_idx=3,
+            ),
+        ]
+        # Record 1 (single-image VISION normal): Direct AD + Direct OC
+        rec1_qas = [
+            _make_qa([1, 11, 10, 10, 10, 12, 45, 46], "Anomaly Detection", "A", False, False),
+            _make_qa([1, 11, 10, 10, 10, 12, 47, 48, 49], "Object Classification", "D", False, False),
+        ]
+
+        t_inp0 = {"input_ids": torch.tensor([[1, 11, 10, 12, 20, 21, 22, 23, 24, 25]]),
+                  "attention_mask": torch.ones((1, 10), dtype=torch.long), "_evidence_span_len": 6}
+        t_inp1 = {"input_ids": torch.tensor([[1, 11, 10, 12, 26, 27, 28, 29]]),
+                  "attention_mask": torch.ones((1, 8), dtype=torch.long), "_evidence_span_len": 4}
+
+        prepared = [
+            {"record": {"id": "r_def", "image": "a.png", "defective": True}, "qa_items": rec0_qas,
+             "need_teacher": True, "teacher_inputs": t_inp0, "preserve_prompt": None},
+            {"record": {"id": "r_norm", "image": "b.png", "defective": False}, "qa_items": rec1_qas,
+             "need_teacher": True, "teacher_inputs": t_inp1, "preserve_prompt": None},
+        ]
+
+        def _make_args(max_tok):
+            return SimpleNamespace(
+                mode="flow", grad_accum=2, max_micro_tokens=max_tok,
+                stratified_fm=True, lambda_ev=0.35, lambda_kl=0.35, lambda_align=1.0,
+                lambda_gate=0.0, lambda_ortho=0.0, lambda_disp=0.0, lambda_null=0.0,
+                null_normal_flow=False,
+            )
+
+        # Pass A: All 5 mixed QAs in ONE left-padded GPU batch (plus populate teacher_cache)
+        for p in trainable:
+            p.grad = None
+        cache = {}
+        st_batched = backward_micro_batch(
+            wrapper=wrapper, processor=None, prepared_records=prepared,
+            trainable_params=trainable, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
+            pad_token_id=0, args=_make_args(36864), dispersion_bank=None,
+            rng=random.Random(123), device=torch.device("cpu"),
+            ad_norm_weight=1.35, teacher_cache=cache,
+        )
+        self.assertEqual(len(cache), 2)
+        grads_batched = [p.grad.detach().clone() for p in trainable]
+
+        # Pass B: Force max_micro_tokens=1 -> 5 individual single-QA forward/backward passes + 100% cache hit
+        for p in trainable:
+            p.grad = None
+        prepared_no_t_inp = [dict(x, teacher_inputs=None) for x in prepared]  # proves 0 teacher forward calls!
+        st_split = backward_micro_batch(
+            wrapper=wrapper, processor=None, prepared_records=prepared_no_t_inp,
+            trainable_params=trainable, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
+            pad_token_id=0, args=_make_args(1), dispersion_bank=None,
+            rng=random.Random(123), device=torch.device("cpu"),
+            ad_norm_weight=1.35, teacher_cache=cache,
+        )
+        grads_split = [p.grad.detach().clone() for p in trainable]
+
+        self.assertAlmostEqual(st_batched["qa_loss_sum"], st_split["qa_loss_sum"], places=4)
+        self.assertAlmostEqual(st_batched["align_loss_sum"], st_split["align_loss_sum"], places=4)
+        self.assertAlmostEqual(st_batched["kl_loss_sum"], st_split["kl_loss_sum"], places=4)
+        for gb, gs in zip(grads_batched, grads_split):
+            self.assertLess(float((gb - gs).abs().max().item()), 1e-4)
+
+        # Multi-threaded prefetch preserves exact deterministic sequence order
+        streamed = list(_iter_preprocessed_records(
+            list(range(25)), master_processor={"dummy": 1}, workers=3, prefetch=5,
+            worker_fn=lambda _p, x: x * 10,
+        ))
+        self.assertEqual(streamed, [x * 10 for x in range(25)])
+        self.assertEqual(len(split_qa_subbatches(rec0_qas + rec1_qas, max_tokens=40)), 3)
 
 
 if __name__ == "__main__":
