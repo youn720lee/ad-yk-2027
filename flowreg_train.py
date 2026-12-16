@@ -58,10 +58,10 @@ from flowreg_oracle_check import (
 TASK_LOSS_WEIGHTS = {
     "Anomaly Detection": 1.0,
     "Defect Localization": 1.0,
-    "Defect Classification": 1.35,
+    "Defect Classification": 1.90,
     "Defect Description": 1.35,
     "Defect Analysis": 1.25,
-    "Object Analysis": 0.90,
+    "Object Analysis": 0.85,
     "Object Classification": 0.70,
 }
 
@@ -200,7 +200,7 @@ def options():
     parser.add_argument("--out", type=Path, default=None,
                         help="Output dir (default: <data-dir>/../<mode>-L<layer>-K<K>[-L0C][-LoRA<r>])")
     parser.add_argument("--layer-idx", type=int, default=4)
-    parser.add_argument("--num-registers", type=int, default=32)
+    parser.add_argument("--num-registers", type=int, default=64)
     parser.add_argument("--num-slots", type=int, default=1, help="1 = contiguous rich_evidence (v3 default); 4 = v2 slots")
     parser.add_argument("--flow-dim", type=int, default=1024)
     parser.add_argument("--num-blocks", type=int, default=4)
@@ -785,7 +785,7 @@ def run(args):
     )
     print(
         f"  Losses : align={args.lambda_align} | kl_oa={args.lambda_kl} | ad_norm_w={ad_norm_weight:.2f} (exact 1:1 AD) | "
-        f"DC/DD/DA_w=1.35/1.35/1.25",
+        f"DC/DD/DA_w=1.90/1.35/1.25",
         flush=True,
     )
     print(
