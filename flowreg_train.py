@@ -729,8 +729,8 @@ def evaluate_validation(
     num_obj_probes=32,
     workers=4,
     allow_prefix_cache=True,
-    val_batch_images=4,
-    max_batch_tokens=49152,
+    val_batch_images=8,
+    max_batch_tokens=98304,
 ):
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
@@ -893,12 +893,12 @@ def evaluate_thinking_validation(
     processor,
     val_subset,
     device,
-    max_new_tokens=144,
+    max_new_tokens=128,
     desc="Val-Think",
     workers=4,
     allow_prefix_cache=True,
-    think_batch_images=3,
-    max_batch_tokens=49152,
+    think_batch_images=8,
+    max_batch_tokens=98304,
 ):
     """Batched autoregressive <think>...</think>\\nAnswer: X evaluation on stratified 7-task Val subset."""
     wrapper.flowreg.eval()
@@ -1437,14 +1437,23 @@ def run(args):
         versions=[str(torch.__version__), transformers.__version__],
         code={name: file_hash(code_dir / name) for name in ("flowreg_model.py", "flowreg_train.py", "flowreg_data.py")},
     )
+    final_dir = args.out / "final"
+    checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
     run_file = args.out / "run.json"
     if run_file.is_file():
         if json.loads(run_file.read_text(encoding="utf-8")) != settings:
-            raise ValueError(f"Settings or data changed; choose a fresh --out directory: {args.out}")
+            if not checkpoints and not (final_dir / "flowreg_weights.pt").is_file():
+                print(f"[Auto-Reset] Cleaning aborted Step-0 directory (no checkpoints found): {args.out}", flush=True)
+                for sub_name in ("metrics", "best", "best_direct", "best_think"):
+                    sub_p = args.out / sub_name
+                    if sub_p.is_dir():
+                        shutil.rmtree(sub_p)
+                write_json(run_file, settings)
+            else:
+                raise ValueError(f"Settings or data changed; choose a fresh --out directory: {args.out}")
     else:
         write_json(run_file, settings)
 
-    final_dir = args.out / "final"
     if (final_dir / "flowreg_weights.pt").is_file():
         print(f"Already complete: {final_dir}", flush=True)
         return
@@ -1453,7 +1462,6 @@ def run(args):
     processor = AutoProcessor.from_pretrained(args.base, local_files_only=True)
     if args.max_pixels > 0:
         processor.image_processor.size = dict(processor.image_processor.size, longest_edge=args.max_pixels)
-    checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
     last_ckpt = checkpoints[-1] if checkpoints else None
 
     base_model = Qwen3VLForConditionalGeneration.from_pretrained(
