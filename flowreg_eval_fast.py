@@ -22,9 +22,13 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import gc
 import hashlib
 import json
+import os
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from queue import Queue
 import re
 import sqlite3
@@ -350,6 +354,8 @@ def generate_batch_with_oom_fallback(
     device = model.device
     batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
     prompt_len = batch_gpu["input_ids"].shape[1]
+    ids = None
+    oom_hit = False
     try:
         ids = model.generate(
             **batch_gpu,
@@ -359,10 +365,15 @@ def generate_batch_with_oom_fallback(
             pad_token_id=pad_token_id,
         )
     except torch.cuda.OutOfMemoryError:
-        del batch_gpu
-        torch.cuda.empty_cache()
         if len(items) == 1:
             raise
+        oom_hit = True
+
+    if oom_hit:
+        ids = batch_gpu = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         # Permanently lower token_cap so subsequent high-res batches don't repeat OOM retries!
         failed_tokens = len(items) * prompt_len
         new_cap = max(prompt_len, int(failed_tokens * 0.5))

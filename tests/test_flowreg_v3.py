@@ -347,6 +347,35 @@ class FlowRegV3Tests(unittest.TestCase):
         for gb, gs in zip(grads_batched, grads_split):
             self.assertLess(float((gb - gs).abs().max().item()), 1e-4)
 
+        # Pass C: Simulate OutOfMemoryError when batch > 2 and verify sys.exc_info() is cleared & grads match!
+        for p in trainable:
+            p.grad = None
+        orig_fwd = wrapper.forward_with_registers
+
+        def _oom_above_2(inputs, *a, **kw):
+            # Verify retry is NOT running inside an active `except` handler pinning traceback memory!
+            self.assertIsNone(sys.exc_info()[2])
+            if inputs["input_ids"].shape[0] > 2:
+                raise torch.cuda.OutOfMemoryError("simulated OOM above B=2")
+            return orig_fwd(inputs, *a, **kw)
+
+        wrapper.forward_with_registers = _oom_above_2
+        try:
+            adaptive = {"token_cap": 36864}
+            st_oom = backward_micro_batch(
+                wrapper=wrapper, processor=None, prepared_records=prepared_no_t_inp,
+                trainable_params=trainable, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
+                pad_token_id=0, args=_make_args(36864), dispersion_bank=None,
+                rng=random.Random(123), device=torch.device("cpu"),
+                ad_norm_weight=1.35, teacher_cache=cache, adaptive_state=adaptive,
+            )
+        finally:
+            wrapper.forward_with_registers = orig_fwd
+        self.assertLess(adaptive["token_cap"], 36864)
+        self.assertAlmostEqual(st_oom["qa_loss_sum"], st_batched["qa_loss_sum"], places=4)
+        for go, gb in zip([p.grad.detach().clone() for p in trainable], grads_batched):
+            self.assertLess(float((go - gb).abs().max().item()), 1e-4)
+
         # Multi-threaded prefetch preserves exact deterministic sequence order
         streamed = list(_iter_preprocessed_records(
             list(range(25)), master_processor={"dummy": 1}, workers=3, prefetch=5,

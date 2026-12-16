@@ -24,9 +24,13 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import copy
+import gc
 import json
 import math
+import os
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from queue import Queue
 import random
 import re
@@ -565,10 +569,10 @@ def options():
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--max-steps", type=int, default=0, help="0 = full epochs")
     parser.add_argument("--grad-accum", type=int, default=12, help="Images per optimizer step")
-    parser.add_argument("--micro-batch-images", type=int, default=3,
-                        help="Images batched together per GPU forward/backward on B300 (~12-14 QAs/call)")
-    parser.add_argument("--max-micro-tokens", type=int, default=36864,
-                        help="Dynamic padded token budget B*L per GPU sub-batch (auto-splits & OOM-adapts)")
+    parser.add_argument("--micro-batch-images", type=int, default=2,
+                        help="Images batched together per GPU forward/backward on B300 (~8-10 QAs/call)")
+    parser.add_argument("--max-micro-tokens", type=int, default=20480,
+                        help="Dynamic padded token budget B*L per GPU sub-batch (~170/268 GiB on B300, zero recompute)")
     parser.add_argument("--workers", type=int, default=6,
                         help="Lock-free background CPU image/tokenizer prefetch threads")
     parser.add_argument("--prefetch", type=int, default=12,
@@ -808,13 +812,20 @@ def evaluate_validation(
             return
         batch_cpu = collate_left_padded(sub_items, pad_id)
         batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch_cpu.items()}
+        out = ctx = None
+        oom_hit = False
         try:
             out, ctx, _ = wrapper.forward_with_registers(batch_gpu, use_cache=False, logits_to_keep=1)
         except torch.cuda.OutOfMemoryError:
-            del batch_gpu
-            torch.cuda.empty_cache()
             if len(sub_items) == 1:
                 raise
+            oom_hit = True
+
+        if oom_hit:
+            out = ctx = batch_gpu = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             mid = len(sub_items) // 2
             _eval_val_subbatch(sub_items[:mid])
             _eval_val_subbatch(sub_items[mid:])
@@ -968,6 +979,8 @@ def evaluate_thinking_validation(
         b_cpu = collate_left_padded(sub_items, pad_id)
         b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
         prompt_len = b_gpu["input_ids"].shape[1]
+        ids = None
+        oom_hit = False
         try:
             ids = wrapper.generate(
                 **b_gpu,
@@ -977,10 +990,15 @@ def evaluate_thinking_validation(
                 pad_token_id=pad_id,
             )
         except torch.cuda.OutOfMemoryError:
-            del b_gpu
-            torch.cuda.empty_cache()
             if len(sub_items) == 1:
                 raise
+            oom_hit = True
+
+        if oom_hit:
+            ids = b_gpu = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             mid = len(sub_items) // 2
             _gen_think_subbatch(sub_items[:mid])
             _gen_think_subbatch(sub_items[mid:])
@@ -1145,6 +1163,8 @@ def backward_micro_batch(
         if len(sub_items) > 1:
             grad_backup = [p.grad.detach().clone() if p.grad is not None else None for p in trainable_params]
 
+        out = ctx = oa_gpu = base_oa_logits = sub_loss = delta_all = gate_all = None
+        oom_hit = False
         try:
             out, ctx, _ = wrapper.forward_with_registers(
                 batch_gpu,
@@ -1268,13 +1288,21 @@ def backward_micro_batch(
             sub_loss.backward()
 
         except torch.cuda.OutOfMemoryError:
+            if len(sub_items) == 1:
+                raise
+            oom_hit = True
             if grad_backup is not None:
                 for p, g_prev in zip(trainable_params, grad_backup):
                     p.grad = g_prev
-            del batch_gpu
-            torch.cuda.empty_cache()
-            if len(sub_items) == 1:
-                raise
+
+        # IMPORTANT: recurse OUTSIDE `except` so Python clears exc.__traceback__ frames holding
+        # multi-GB intermediate layer activations before allocating the split sub-batches!
+        if oom_hit:
+            out = ctx = batch_gpu = oa_gpu = base_oa_logits = sub_loss = delta_all = gate_all = None
+            t_target_b = t_weights_b = t_time_b = grad_backup = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             failed_toks = len(sub_items) * prompt_seq_len
             new_cap = max(prompt_seq_len, int(failed_toks * 0.5))
             if new_cap < adaptive_state["token_cap"]:
@@ -1473,7 +1501,7 @@ def run(args):
     provenance_args = {
         k: (str(v) if isinstance(v, Path) else v)
         for k, v in vars(args).items()
-        if k not in ("log_every", "workers", "prefetch")
+        if k not in ("log_every", "workers", "prefetch", "micro_batch_images", "max_micro_tokens")
     }
     settings = dict(
         args=provenance_args,
