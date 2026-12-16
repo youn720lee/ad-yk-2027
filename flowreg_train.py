@@ -42,6 +42,7 @@ from flowreg_model import (
     build_teacher_inputs,
     compute_effective_rank,
     compute_slot_orthogonality_loss,
+    concise_summary,
     default_placeholder_token_id,
     get_text_hidden_size,
 )
@@ -84,6 +85,79 @@ def encode_object_probe(processor, record, prompt_text, device):
     return processor.apply_chat_template(
         chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
     ).to(device)
+
+
+from flowreg_v3_probe import parse_cot_prediction
+
+
+def build_thinking_rationale(record, task):
+    """Select concise grounded <think> evidence matched to defect vs intact-object task."""
+    if task in ("Object Analysis", "Object Classification"):
+        if (not record.get("defective")) and record.get("rich_evidence"):
+            return str(record["rich_evidence"]).strip()
+        prod = str(record.get("category") or "product").replace("_", " ")
+        return f"Focusing on the intact overall attributes and structure of the {prod} rather than any localized anomaly."
+    ev = str(record.get("rich_evidence") or "").strip()
+    return ev if ev else concise_summary(record)
+
+
+def encode_student_thinking(processor, record, mcq, device):
+    """Build teacher-forced <think>evidence</think>\\nAnswer: X + EOS inputs with exact answer index."""
+    chat = build_student_chat(
+        record["image"], record.get("ref"), mcq["question"], mcq["options"], thinking=True
+    )
+    raw_prompt = processor.apply_chat_template(
+        chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+    )
+    prompt_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in raw_prompt.items()}
+
+    rationale = build_thinking_rationale(record, mcq["task"])
+    ans_letter = str(mcq["answer"]).strip().upper()
+    full_target_str = f"<think>{rationale}</think>\nAnswer: {ans_letter}"
+    full_ids = processor.tokenizer.encode(full_target_str, add_special_tokens=False)
+    if len(full_ids) < 2:
+        raise ValueError(f"Unexpected short thinking target tokenization: {full_ids}")
+    ans_pos_in_target = len(full_ids) - 1  # exact BPE token for ' <letter>'
+
+    eos_id = processor.tokenizer.eos_token_id
+    target_list = list(full_ids) + ([int(eos_id)] if eos_id is not None else [])
+    target_t = torch.tensor([target_list], dtype=prompt_inputs["input_ids"].dtype, device=device)
+
+    full_inputs = dict(prompt_inputs)
+    full_inputs["input_ids"] = torch.cat([prompt_inputs["input_ids"], target_t], dim=1)
+    full_inputs["attention_mask"] = torch.cat(
+        [prompt_inputs["attention_mask"], torch.ones_like(target_t)], dim=1
+    )
+    for key in ("mm_token_type_ids", "token_type_ids"):
+        if key in full_inputs:
+            full_inputs[key] = torch.cat([full_inputs[key], full_inputs[key].new_zeros(target_t.shape)], dim=1)
+    full_inputs.pop("position_ids", None)
+    return full_inputs, target_t[0], ans_pos_in_target
+
+
+def compute_decoupled_thinking_loss(tail_logits_2d, target_1d, ans_idx, lambda_ev=0.35):
+    """Compute decoupled Option-Answer CE (full weight) + Rationale/EOS CE (lambda_ev).
+
+    Args:
+        tail_logits_2d: [T + 1, V] logits from ``logits_to_keep = len(target_1d) + 1``.
+        target_1d: [T] target token IDs ``[ev_0, ..., ev_{E-1}, ans_tok, eos_tok]``.
+        ans_idx: index ``E`` of ``ans_tok`` inside ``target_1d``.
+    """
+    t_len = int(target_1d.shape[0])
+    if tail_logits_2d.shape[0] != t_len + 1:
+        raise ValueError(f"Expected tail_logits length {t_len + 1}, got {tail_logits_2d.shape[0]}")
+    pred_logits = tail_logits_2d[:-1].float()  # [T, V]: pred_logits[i] predicts target_1d[i]
+    ans_logit = pred_logits[ans_idx : ans_idx + 1]
+    ans_target = target_1d[ans_idx : ans_idx + 1]
+    ans_loss = F.cross_entropy(ans_logit, ans_target)
+
+    ev_mask = torch.ones((t_len,), dtype=torch.bool, device=target_1d.device)
+    ev_mask[ans_idx] = False
+    if ev_mask.any() and lambda_ev > 0.0:
+        ev_loss = F.cross_entropy(pred_logits[ev_mask], target_1d[ev_mask])
+    else:
+        ev_loss = ans_loss.new_zeros(())
+    return ans_loss, ev_loss, pred_logits[ans_idx].detach()
 
 
 def format_duration(seconds):
@@ -129,7 +203,7 @@ def format_step_line(step, total_steps, epoch, total_epochs, log_row, task_acc, 
     )
 
 
-def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, eval_seconds):
+def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, eval_seconds, label="VALIDATION"):
     def _delta(key):
         if base_sc is None or key not in base_sc or math.isnan(base_sc[key]) or math.isnan(val_sc.get(key, float("nan"))):
             return ""
@@ -145,7 +219,7 @@ def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, 
     )
     lines = [
         "=" * 112,
-        f"  VALIDATION @ Step {step}/{total_steps} ({eval_seconds:.1f}s){star}",
+        f"  {label} @ Step {step}/{total_steps} ({eval_seconds:.1f}s){star}",
         "-" * 112,
     ]
     if has_7:
@@ -200,8 +274,9 @@ def options():
     parser.add_argument("--out", type=Path, default=None,
                         help="Output dir (default: <data-dir>/../<mode>-L<layer>-K<K>[-L0C][-LoRA<r>])")
     parser.add_argument("--layer-idx", type=int, default=4)
-    parser.add_argument("--num-registers", type=int, default=64)
-    parser.add_argument("--num-slots", type=int, default=1, help="1 = contiguous rich_evidence (v3 default); 4 = v2 slots")
+    parser.add_argument("--num-registers", type=int, default=24,
+                        help="K=24 adaptively resampled full-evidence registers (zero pad/truncation loss)")
+    parser.add_argument("--num-slots", type=int, default=1, help="1 = full rich_evidence adaptive resampling (v3 default)")
     parser.add_argument("--flow-dim", type=int, default=1024)
     parser.add_argument("--num-blocks", type=int, default=4)
     parser.add_argument("--num-heads", type=int, default=8)
@@ -223,12 +298,20 @@ def options():
     parser.add_argument("--v1-compat", action="store_true", help="Reproduce v1 exactly")
     parser.add_argument("--v2-compat", action="store_true", help="Reproduce v2 settings exactly")
 
-    # Optional upper-layer LoRA escalation (default 0 = 100% frozen Qwen3-VL backbone!)
-    parser.add_argument("--lora-r", type=int, default=0,
-                        help="Optional LoRA rank on upper decoder layers >= lora-start-layer (0 = 100%% frozen)")
+    # Co-Adapted Upper-Decoder LoRA (default r=16 on layers >= 5; ViT & Layers 0..4 stay 100% frozen!)
+    parser.add_argument("--lora-r", type=int, default=16,
+                        help="Upper-decoder LoRA rank on layers >= lora-start-layer (0 = 100%% frozen ablation)")
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-start-layer", type=int, default=5)
-    parser.add_argument("--lora-lr", type=float, default=2e-5)
+    parser.add_argument("--lora-lr", type=float, default=3e-5)
+
+    # Dual-Mode Latent-to-Explicit Evidence Flow (<think> + Direct in one unified checkpoint)
+    parser.add_argument("--think-prob", type=float, default=0.60,
+                        help="Probability of training each MCQ in <think>rich_evidence</think> mode (0.0 = Direct only)")
+    parser.add_argument("--lambda-ev", type=float, default=0.35,
+                        help="Weight on <think> rationale CE relative to full 1.0 option-letter CE")
+    parser.add_argument("--val-think-images", type=int, default=72,
+                        help="Stratified val images for live autoregressive Thinking evaluation")
 
     # Loss weights (v3: 1:1 AD balance + DC/DD/DA focus + format-matched MCQ OA/OC Self-KL)
     parser.add_argument("--lambda-align", type=float, default=1.0)
@@ -262,6 +345,8 @@ def options():
         args.use_gate = False
         args.num_slots = 1
         args.null_normal_flow = False
+        args.lora_r = 0
+        args.think_prob = 0.0
         args.lambda_kl = 0.0
         args.lambda_gate = 0.0
         args.lambda_null = 0.0
@@ -274,6 +359,8 @@ def options():
         args.use_gate = True
         args.num_slots = 4
         args.null_normal_flow = True
+        args.lora_r = 0
+        args.think_prob = 0.0
         args.lambda_kl = 0.5
         args.lambda_gate = 0.15
         args.lambda_null = 0.15
@@ -441,11 +528,50 @@ def evaluate_validation(wrapper, processor, val_subset, letter_ids, device, desc
     return sc
 
 
+@torch.inference_mode()
+def evaluate_thinking_validation(wrapper, processor, val_subset, device, max_new_tokens=144, desc="Val-Think"):
+    """Autoregressive <think>...</think>\\nAnswer: X evaluation on stratified 7-task Val subset."""
+    wrapper.flowreg.eval()
+    wrapper.base_model.eval()
+    pad_id = processor.tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = processor.tokenizer.eos_token_id
+
+    records = []
+    pbar = _make_pbar(len(val_subset), desc=desc, unit="img", leave=False)
+    for record in val_subset:
+        for mcq in record["mcqs"]:
+            chat = build_student_chat(
+                record["image"], record.get("ref"), mcq["question"], mcq["options"], thinking=True
+            )
+            raw_inp = processor.apply_chat_template(
+                chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+            )
+            inp = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in raw_inp.items()}
+            ids = wrapper.generate(
+                **inp,
+                do_sample=False,
+                num_beams=1,
+                max_new_tokens=int(max_new_tokens),
+                pad_token_id=pad_id,
+            )
+            raw_txt = processor.decode(ids[0, inp["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+            pred, _ = parse_cot_prediction(raw_txt, mcq["options"])
+            ok = (pred == mcq["answer"])
+            records.append((mcq["task"], bool(record["defective"]), ok))
+        if pbar is not None:
+            pbar.update(1)
+    if pbar is not None:
+        pbar.close()
+    return summarize_scores(records)
+
+
 def backward_image_losses(
     wrapper,
     processor,
     record,
     letter_ids,
+    space_letter_ids,
     placeholder_id,
     args,
     dispersion_bank,
@@ -453,11 +579,11 @@ def backward_image_losses(
     device,
     ad_norm_weight=1.0,
 ):
-    """Run one image (Teacher + Exact Task-Balanced 7-Task MCQs + MCQ Format-Matched OA/OC Self-KL)."""
+    """Run one image (Adaptive Full-Evidence Teacher + Dual-Mode 7-Task MCQs + MCQ OA/OC Self-KL)."""
     num_slots = int(wrapper.flowreg.config.get("num_slots", 1))
     is_defective = bool(record["defective"])
 
-    # 1. Privileged Teacher extraction (using original frozen base_model even if LoRA is enabled!)
+    # 1. Privileged Teacher extraction (ViT + Layers 0..4 are 100% frozen -> stationary target manifold!)
     teacher_target = None
     need_teacher = (
         args.mode in ("mse", "flow")
@@ -493,38 +619,65 @@ def backward_image_losses(
     total_counts = Counter()
     has_obj_mcq = False
 
-    # Fixed normalization scale (4.0) so AD on a normal image (2-3 MCQs) NEVER gets 4x the weight
-    # of AD on a defective image (5-6 MCQs) — permanently eliminating v2's Normal-bias explosion!
     qa_scale = 4.0 * float(args.grad_accum)
 
-    # 2. Student MCQ passes with exact 1:1 AD(normal/defective) + DC/DD/DA focus + OA/OC MCQ Self-KL
+    # 2. Dual-Mode Student MCQ passes (Direct 1-token + Decoupled <think> Evidence-to-Answer)
     for idx, mcq in enumerate(mcqs):
         task = mcq["task"]
-        s_inputs = encode_student(processor, record, mcq, device)
-        gold_id = torch.tensor([letter_ids[mcq["answer"]]], dtype=torch.long, device=device)
         pass_teacher = teacher_target if (idx == 0 and teacher_target is not None) else None
-        out, ctx, _ = wrapper.forward_with_registers(
-            s_inputs, teacher_target=pass_teacher, use_cache=False, logits_to_keep=1
-        )
-        logits_last = out.logits[0, -1].float()
-        qa_loss = F.cross_entropy(logits_last.unsqueeze(0), gold_id)
+        is_obj_task = task in ("Object Analysis", "Object Classification")
+        use_think_here = (args.think_prob > 0.0) and (rng.random() < args.think_prob)
 
         w_task = float(TASK_LOSS_WEIGHTS.get(task, 1.0))
         if task == "Anomaly Detection" and not is_defective:
             w_task = w_task * float(ad_norm_weight)
-        term = (w_task / qa_scale) * qa_loss
-        qa_loss_sum += float(qa_loss.detach().item()) * w_task
-        qa_weight_sum += w_task
 
-        # Format-matched A/B/C/D Self-Distillation KL directly on OA/OC MCQs (NO gate shortcut!)
-        if task in ("Object Analysis", "Object Classification"):
+        if use_think_here:
+            t_full_inp, target_1d, ans_idx = encode_student_thinking(processor, record, mcq, device)
+            t_keep = int(target_1d.shape[0]) + 1
+            out, ctx, _ = wrapper.forward_with_registers(
+                t_full_inp, teacher_target=pass_teacher, use_cache=False, logits_to_keep=t_keep
+            )
+            ans_loss, ev_loss, ans_logits_det = compute_decoupled_thinking_loss(
+                out.logits[0], target_1d, ans_idx, lambda_ev=args.lambda_ev
+            )
+            qa_loss = ans_loss + args.lambda_ev * ev_loss
+            term = (w_task / qa_scale) * qa_loss
+            qa_loss_sum += float(ans_loss.detach().item()) * w_task
+            qa_weight_sum += w_task
+            pred = predict_option_letter(ans_logits_det, mcq["options"], space_letter_ids)
+        else:
+            s_inputs = encode_student(processor, record, mcq, device)
+            gold_id = torch.tensor([letter_ids[mcq["answer"]]], dtype=torch.long, device=device)
+            out, ctx, _ = wrapper.forward_with_registers(
+                s_inputs, teacher_target=pass_teacher, use_cache=False, logits_to_keep=1
+            )
+            logits_last = out.logits[0, -1].float()
+            qa_loss = F.cross_entropy(logits_last.unsqueeze(0), gold_id)
+            term = (w_task / qa_scale) * qa_loss
+            qa_loss_sum += float(qa_loss.detach().item()) * w_task
+            qa_weight_sum += w_task
+            pred = predict_option_letter(logits_last.detach(), mcq["options"], letter_ids)
+
+        # Format-matched A/B/C/D Self-Distillation KL on OA/OC MCQs (anchors intact object manifold!)
+        if is_obj_task:
             has_obj_mcq = True
             gate_obj_val = float(ctx.get("gate_mean", 1.0))
             if args.lambda_kl > 0.0:
-                with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
-                    base_logits = wrapper.base_model(**s_inputs, use_cache=False, logits_to_keep=1).logits[0, -1].float()
-                    base_probs = F.softmax(base_logits.unsqueeze(0), dim=-1)
-                kl = F.kl_div(F.log_softmax(logits_last.unsqueeze(0), dim=-1), base_probs, reduction="batchmean")
+                if use_think_here:
+                    # Run clean Direct 1-token Self-KL anchor on this exact OA/OC MCQ
+                    d_inp = encode_student(processor, record, mcq, device)
+                    with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
+                        base_logits = wrapper.base_model(**d_inp, use_cache=False, logits_to_keep=1).logits[0, -1].float()
+                        base_probs = F.softmax(base_logits.unsqueeze(0), dim=-1)
+                    d_out, _, _ = wrapper.forward_with_registers(d_inp, use_cache=False, logits_to_keep=1)
+                    d_logits = d_out.logits[0, -1].float()
+                    kl = F.kl_div(F.log_softmax(d_logits.unsqueeze(0), dim=-1), base_probs, reduction="batchmean")
+                else:
+                    with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
+                        base_logits = wrapper.base_model(**s_inputs, use_cache=False, logits_to_keep=1).logits[0, -1].float()
+                        base_probs = F.softmax(base_logits.unsqueeze(0), dim=-1)
+                    kl = F.kl_div(F.log_softmax(logits_last.unsqueeze(0), dim=-1), base_probs, reduction="batchmean")
                 term = term + (args.lambda_kl / qa_scale) * kl
                 kl_loss_sum += float(kl.detach().item())
                 kl_count += 1
@@ -632,6 +785,7 @@ def run(args):
     train_rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     val_subset = select_eval_subset(val_rows, args.val_max_images)
+    think_val_subset = select_eval_subset(val_rows, args.val_think_images) if args.think_prob > 0.0 else []
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise ValueError("Requires one CUDA GPU with bfloat16 support")
@@ -700,6 +854,10 @@ def run(args):
     hidden_size = get_text_hidden_size(base_model)
     placeholder_id = default_placeholder_token_id(processor.tokenizer)
     letter_ids = option_token_ids(processor.tokenizer)
+    space_letter_ids = {
+        ch: processor.tokenizer.encode(f"Answer: {ch}", add_special_tokens=False)[-1]
+        for ch in ("A", "B", "C", "D")
+    }
 
     with torch.no_grad():
         tok_t = torch.tensor([placeholder_id], dtype=torch.long, device=device)
@@ -778,8 +936,8 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg v3 Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (slots={args.num_slots}) | "
-        f"L0_cmp={args.use_l0_comparison} | gate={args.use_gate} | q_cond={args.condition_on_question} | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (adaptive full-evidence) | "
+        f"L0_CrossAttn={args.use_l0_comparison} | think_prob={args.think_prob:.2f} (ev_w={args.lambda_ev}) | "
         f"ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
@@ -811,18 +969,46 @@ def run(args):
     metrics_dir = args.out / "metrics"
     metrics_dir.mkdir(exist_ok=True)
     val0_path = metrics_dir / "val-0000000.json"
+    val0_think_path = metrics_dir / "val-think-0000000.json"
     base_val_sc = json.loads(val0_path.read_text(encoding="utf-8")) if val0_path.is_file() else None
+    base_think_sc = json.loads(val0_think_path.read_text(encoding="utf-8")) if val0_think_path.is_file() else None
+    best_direct_val = max(
+        [json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0) for p in metrics_dir.glob("val-[0-9]*.json")] or [-1.0]
+    )
+    best_think_val = max(
+        [json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0) for p in metrics_dir.glob("val-think-*.json")] or [-1.0]
+    )
+
+    def _atomic_save_named(subdir_name):
+        target_d = args.out / subdir_name
+        tmp_d = Path(tempfile.mkdtemp(prefix=f".{subdir_name}-", dir=args.out))
+        flowreg.save_pretrained(tmp_d)
+        if hasattr(base_model, "peft_config"):
+            base_model.save_pretrained(tmp_d / "lora_adapter")
+        if target_d.exists():
+            shutil.rmtree(target_d)
+        tmp_d.rename(target_d)
 
     if step == 0:
         t_v0 = time.monotonic()
-        val0 = evaluate_validation(wrapper, processor, val_subset, letter_ids, device, desc="Val @ step 0")
+        val0 = evaluate_validation(wrapper, processor, val_subset, letter_ids, device, desc="Val-Direct @ 0")
         write_json(val0_path, dict(step=0, **val0))
         base_val_sc = val0
-        best_val = val0["Macro Avg"]
-        print(format_val_block(0, total_steps, val0, None, best_val, True, time.monotonic() - t_v0), flush=True)
-        best_dir = args.out / "best"
-        if not best_dir.exists():
-            save_checkpoint(best_dir, flowreg, base_model=base_model)
+        best_direct_val = val0["Macro Avg"]
+        print(format_val_block(0, total_steps, val0, None, best_direct_val, True, time.monotonic() - t_v0, label="DIRECT VAL"), flush=True)
+        if think_val_subset:
+            t_vt0 = time.monotonic()
+            tval0 = evaluate_thinking_validation(wrapper, processor, think_val_subset, device, desc="Val-Think @ 0")
+            write_json(val0_think_path, dict(step=0, **tval0))
+            base_think_sc = tval0
+            best_think_val = tval0["Macro Avg"]
+            print(format_val_block(0, total_steps, tval0, None, best_think_val, True, time.monotonic() - t_vt0, label="THINKING VAL"), flush=True)
+            best_val = best_think_val
+        else:
+            best_val = best_direct_val
+        for dname in ("best", "best_direct", *(["best_think"] if think_val_subset else [])):
+            if not (args.out / dname).exists():
+                _atomic_save_named(dname)
 
     accum_count = 0
     accum_stats = defaultdict(float)
@@ -849,7 +1035,7 @@ def run(args):
                     base_model.train()
                 record = train_rows[order[cursor]]
                 st = backward_image_losses(
-                    wrapper, processor, record, letter_ids, placeholder_id,
+                    wrapper, processor, record, letter_ids, space_letter_ids, placeholder_id,
                     args, dispersion_bank, probe_rng, device,
                     ad_norm_weight=ad_norm_weight,
                 )
@@ -943,25 +1129,42 @@ def run(args):
                     if step % args.eval_every == 0 or step == total_steps:
                         t_val = time.monotonic()
                         val_sc = evaluate_validation(
-                            wrapper, processor, val_subset, letter_ids, device, desc=f"Val @ step {step}"
+                            wrapper, processor, val_subset, letter_ids, device, desc=f"Val-Direct @ {step}"
                         )
                         val_sec = time.monotonic() - t_val
                         write_json(metrics_dir / f"val-{step:07d}.json", dict(step=step, **val_sc))
-                        is_new_best = val_sc["Macro Avg"] > best_val
-                        if is_new_best:
-                            best_val = val_sc["Macro Avg"]
-                            best_dir = args.out / "best"
-                            tmp_best = Path(tempfile.mkdtemp(prefix=".best-", dir=args.out))
-                            flowreg.save_pretrained(tmp_best)
-                            if hasattr(base_model, "peft_config"):
-                                base_model.save_pretrained(tmp_best / "lora_adapter")
-                            if best_dir.exists():
-                                shutil.rmtree(best_dir)
-                            tmp_best.rename(best_dir)
+                        is_new_direct = val_sc["Macro Avg"] > best_direct_val
+                        if is_new_direct:
+                            best_direct_val = val_sc["Macro Avg"]
+                            _atomic_save_named("best_direct")
                         _print(
-                            format_val_block(step, total_steps, val_sc, base_val_sc, best_val, is_new_best, val_sec),
+                            format_val_block(step, total_steps, val_sc, base_val_sc, best_direct_val, is_new_direct, val_sec, label="DIRECT VAL"),
                             pbar=pbar,
                         )
+
+                        if think_val_subset:
+                            t_tval = time.monotonic()
+                            tval_sc = evaluate_thinking_validation(
+                                wrapper, processor, think_val_subset, device, desc=f"Val-Think @ {step}"
+                            )
+                            tval_sec = time.monotonic() - t_tval
+                            write_json(metrics_dir / f"val-think-{step:07d}.json", dict(step=step, **tval_sc))
+                            is_new_think = tval_sc["Macro Avg"] > best_think_val
+                            if is_new_think:
+                                best_think_val = tval_sc["Macro Avg"]
+                                _atomic_save_named("best_think")
+                            _print(
+                                format_val_block(step, total_steps, tval_sc, base_think_sc, best_think_val, is_new_think, tval_sec, label="THINKING VAL"),
+                                pbar=pbar,
+                            )
+                            primary_now = tval_sc["Macro Avg"]
+                        else:
+                            primary_now = val_sc["Macro Avg"]
+
+                        if primary_now > best_val:
+                            best_val = primary_now
+                            _atomic_save_named("best")
+
                         next_epoch = epoch + 1 if is_last_in_epoch else epoch
                         next_cursor = 0 if is_last_in_epoch else (cursor + 1)
                         ckpt_path = args.out / f"checkpoint-{step:07d}"

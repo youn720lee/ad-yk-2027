@@ -21,6 +21,7 @@ Why it is ~8-15x faster than `evaluate_full_qwen.py` without compromising fairne
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -36,7 +37,7 @@ import torch
 from tqdm import tqdm
 
 from evaluate_adapter import file_hash
-from flowreg_model import FlowRegModule, FlowRegWrapper
+from flowreg_model import FlowRegModule, FlowRegWrapper, THINKING_INSTRUCTION_SUFFIX
 
 
 OFFICIAL_MMAD_SHA256 = "c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143"
@@ -50,21 +51,41 @@ def parse_prediction(raw, options):
     return pred, raw_s
 
 
-def build_official_content(ref_path, query_path, q):
+def parse_thinking_prediction(raw, options):
+    """Parse final choice from '<think>...</think>\\nAnswer: X' output (with clean fallback)."""
+    text = (raw or "").strip()
+    valid = set(options.keys())
+    # Strip <think>...</think> block if closed so option letters mentioned inside rationale never false-match
+    after_think = text.split("</think>")[-1].strip() if "</think>" in text else text
+    matches = re.findall(r"(?i)answer\s*[:\-]\s*\(?([A-E])\)?(?:\b|$|[.)])", after_think)
+    if matches and matches[-1].upper() in valid:
+        return matches[-1].upper(), text
+    pred, _ = parse_prediction(after_think, options)
+    if pred:
+        return pred, text
+    last_line = after_think.splitlines()[-1].strip() if after_think else ""
+    m_end = re.search(r"\b([A-E])\.?$", last_line)
+    if m_end and m_end.group(1) in valid:
+        return m_end.group(1), text
+    return "", text
+
+
+def build_official_content(ref_path, query_path, q, thinking=False):
     opts = "\n".join(f"{k}. {v}" for k, v in q["Options"].items())
+    tail = THINKING_INSTRUCTION_SUFFIX if thinking else "Reply with the option letter only."
     return [
         {"type": "text", "text": "Inspect the product using this normal reference image."},
         {"type": "image", "image": str(ref_path)},
         {"type": "text", "text": "Here is the product image to inspect."},
         {"type": "image", "image": str(query_path)},
-        {"type": "text", "text": f"{q['Question']}\n{opts}\nReply with the option letter only."},
+        {"type": "text", "text": f"{q['Question']}\n{opts}\n{tail}"},
     ]
 
 
-def build_official_prompts(processor, ref_path, query_path, conversation):
+def build_official_prompts(processor, ref_path, query_path, conversation, thinking=False):
     prompts = []
     for q in conversation:
-        content = build_official_content(ref_path, query_path, q)
+        content = build_official_content(ref_path, query_path, q, thinking=thinking)
         prompts.append(
             processor.apply_chat_template(
                 [{"role": "user", "content": content}],
@@ -83,7 +104,7 @@ def _split_after_last_vision_end(prompt_str, vision_end_token="<|vision_end|>"):
     return prompt_str[:cut], prompt_str[cut:]
 
 
-def preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True, tok_lock=None):
+def preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True, tok_lock=None, thinking=False):
     """Build exact per-question input dicts for one image, decoding/resizing images only ONCE."""
     ref_rel = row["random_templates"][0]
     ref_path = images_root / ref_rel
@@ -101,7 +122,7 @@ def preprocess_image_questions(processor, images_root, image_rel, row, allow_pre
                 return fn()
         return fn()
 
-    prompts = _run_tok(lambda: build_official_prompts(processor, ref_path, query_path, conv))
+    prompts = _run_tok(lambda: build_official_prompts(processor, ref_path, query_path, conv, thinking=thinking))
     # Run official processor ONCE on Q0 to get exact pixel_values, image_grid_thw, and expanded vision prefix
     enc0 = _run_tok(lambda: processor(text=[prompts[0]], images=[ref_pil, query_pil], return_tensors="pt"))
     items = []
@@ -182,15 +203,15 @@ def preprocess_image_questions(processor, images_root, image_rel, row, allow_pre
     return items
 
 
-def verify_prefix_cache_bit_exact(processor, images_root, image_rel, row):
+def verify_prefix_cache_bit_exact(processor, images_root, image_rel, row, thinking=False):
     """Startup self-check: confirm fast prefix reuse is 100% bit-identical to official apply_chat_template."""
     conv = row["conversation"]
     if len(conv) < 2:
         return True
-    fast_items = preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True)
+    fast_items = preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True, thinking=thinking)
     ref_path = images_root / row["random_templates"][0]
     query_path = images_root / image_rel
-    content1 = build_official_content(ref_path, query_path, conv[1])
+    content1 = build_official_content(ref_path, query_path, conv[1], thinking=thinking)
     slow1 = processor.apply_chat_template(
         [{"role": "user", "content": content1}],
         tokenize=True, add_generation_prompt=True,
@@ -287,7 +308,7 @@ def _strided_pick(seq, k):
 @torch.inference_mode()
 def generate_batch_with_oom_fallback(
     model, processor, items, pad_token_id, max_new_tokens,
-    max_batch_tokens=65536, adaptive_state=None,
+    max_batch_tokens=98304, adaptive_state=None, thinking=False,
 ):
     """Run greedy generate() respecting a dynamic token budget; remembers OOM reductions."""
     if adaptive_state is None:
@@ -309,6 +330,7 @@ def generate_batch_with_oom_fallback(
                         generate_batch_with_oom_fallback(
                             model, processor, cur, pad_token_id, max_new_tokens,
                             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+                            thinking=thinking,
                         )
                     )
                     cur, cur_max = [], 0
@@ -319,6 +341,7 @@ def generate_batch_with_oom_fallback(
                     generate_batch_with_oom_fallback(
                         model, processor, cur, pad_token_id, max_new_tokens,
                         max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+                        thinking=thinking,
                     )
                 )
             return sub_rows
@@ -353,19 +376,20 @@ def generate_batch_with_oom_fallback(
         mid = len(items) // 2
         left = generate_batch_with_oom_fallback(
             model, processor, items[:mid], pad_token_id, max_new_tokens,
-            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
         )
         right = generate_batch_with_oom_fallback(
             model, processor, items[mid:], pad_token_id, max_new_tokens,
-            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
         )
         return left + right
 
     gen_ids = ids[:, prompt_len:]
     decoded = processor.batch_decode(gen_ids, skip_special_tokens=True)
     rows = []
+    parser_fn = parse_thinking_prediction if thinking else parse_prediction
     for it, raw_txt in zip(items, decoded):
-        pred, raw_clean = parse_prediction(raw_txt, it["options"])
+        pred, raw_clean = parser_fn(raw_txt, it["options"])
         rows.append((it["image"], it["idx"], it["ref"], it["task"], it["gold"], pred, raw_clean))
     return rows
 
@@ -494,10 +518,15 @@ def run_eval(args):
             "ode_steps": args.ode_steps if args.ode_steps is not None else cfg["ode_steps"],
             "solver": args.solver if args.solver is not None else cfg["solver"],
         })
+    if args.thinking and args.max_new_tokens < 128:
+        args.max_new_tokens = 144
+
     def _semantic_settings(cfg_dict):
         # Ignore purely runtime/code-hash keys so resuming after speed tuning stays seamless.
         ignore = {"evaluator_sha256", "max_batch_qas", "max_batch_tokens"}
-        return {k: v for k, v in cfg_dict.items() if k not in ignore}
+        d = {k: v for k, v in cfg_dict.items() if k not in ignore}
+        d.setdefault("thinking", False)
+        return d
 
     settings_dict = {
         "evaluator": "flowreg_eval_fast.py",
@@ -505,6 +534,7 @@ def run_eval(args):
         "annotation_sha256": digest,
         "images": str(images_root),
         "per_source": int(args.per_source),
+        "thinking": bool(args.thinking),
         "max_batch_qas": int(args.max_batch_qas),
         "max_batch_tokens": int(args.max_batch_tokens),
         "max_new_tokens": int(args.max_new_tokens),
@@ -527,8 +557,9 @@ def run_eval(args):
     pending_images = [im for im in target_images if im not in done_counts]
     already_qas = sum(len(data[im]["conversation"]) for im in target_images if im in done_counts)
 
+    proto_tag = "THINKING (<think> + Answer)" if args.thinking else "DIRECT (1-token official)"
     print("=" * 94, flush=True)
-    print(f"  FlowReg Fast B300 MMAD Evaluator | mode={model_info['mode'].upper()}", flush=True)
+    print(f"  FlowReg Fast B300 MMAD Evaluator | mode={model_info['mode'].upper()} | proto={proto_tag}", flush=True)
     if args.flowreg is not None:
         c = model_info["flowreg_config"]
         has_lora = (args.flowreg.resolve() / "lora_adapter").is_dir()
@@ -560,7 +591,9 @@ def run_eval(args):
             pad_id = processor.tokenizer.eos_token_id
 
         # Startup bit-exactness verification of single-pass per-image prefix caching
-        allow_prefix_cache = verify_prefix_cache_bit_exact(processor, images_root, pending_images[0], data[pending_images[0]])
+        allow_prefix_cache = verify_prefix_cache_bit_exact(
+            processor, images_root, pending_images[0], data[pending_images[0]], thinking=args.thinking
+        )
         print(
             f"  Prefix Cache Self-Check: {'PASSED (100% bit-identical to evaluate_full_qwen.py)' if allow_prefix_cache else 'FALLBACK (using full processor per QA)'}",
             flush=True,
@@ -590,12 +623,15 @@ def run_eval(args):
 
         print(f"  GPU    : {torch.cuda.get_device_name(0)}", flush=True)
 
-        # Group pending images into whole-image batches so DB commits remain strictly image-atomic!
+        # Group pending images into whole-image batches; keep ultra-high-res GoodsAD groups compact
+        # so GPU never stalls waiting for 7 x 3000x3000 images to finish CPU resizing!
         image_groups = []
         cur_group, cur_qas = [], 0
         for im in pending_images:
             nq = len(data[im]["conversation"])
-            if cur_group and cur_qas + nq > args.max_batch_qas:
+            is_highres = im.startswith("GoodsAD/")
+            group_qa_cap = min(args.max_batch_qas, 10) if is_highres else args.max_batch_qas
+            if cur_group and (cur_qas + nq > group_qa_cap or (is_highres and len(cur_group) >= 2)):
                 image_groups.append(cur_group)
                 cur_group, cur_qas = [], 0
             cur_group.append(im)
@@ -603,42 +639,38 @@ def run_eval(args):
         if cur_group:
             image_groups.append(cur_group)
 
-        # Background CPU prefetch pipeline (decodes + tokenizes future batches while B300 computes!)
+        # Lock-free multi-core CPU prefetch: each worker thread owns a private deepcopy(processor)
+        # so 3000x3000 GoodsAD resizing & Rust BPE tokenization run 6x parallel with ZERO lock contention!
         prefetch_q = Queue(maxsize=max(2, args.prefetch))
         stop_event = threading.Event()
         err_holder = []
-        tok_lock = threading.Lock()
+        tls = threading.local()
 
-        def _prep_group(im_list):
-            if len(im_list) == 1 or args.workers <= 1:
-                out_items = []
-                for im in im_list:
-                    out_items.extend(
-                        preprocess_image_questions(
-                            processor, images_root, im, data[im],
-                            allow_prefix_cache=allow_prefix_cache, tok_lock=tok_lock,
-                        )
-                    )
-                return im_list, out_items
-            with ThreadPoolExecutor(max_workers=min(args.workers, len(im_list))) as pool:
-                futs = [
-                    pool.submit(
-                        preprocess_image_questions, processor, images_root, im, data[im],
-                        allow_prefix_cache, tok_lock,
-                    )
-                    for im in im_list
-                ]
-                out_items = []
-                for f in futs:
-                    out_items.extend(f.result())
-            return im_list, out_items
+        def _worker_prep(im):
+            proc_local = getattr(tls, "proc", None)
+            if proc_local is None:
+                proc_local = copy.deepcopy(processor)
+                tls.proc = proc_local
+            return preprocess_image_questions(
+                proc_local, images_root, im, data[im],
+                allow_prefix_cache=allow_prefix_cache, tok_lock=None, thinking=args.thinking,
+            )
 
         def _producer():
             try:
-                for grp in image_groups:
-                    if stop_event.is_set():
-                        break
-                    prefetch_q.put(_prep_group(grp))
+                with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                    for grp in image_groups:
+                        if stop_event.is_set():
+                            break
+                        if len(grp) == 1 or args.workers <= 1:
+                            out_items = []
+                            for im in grp:
+                                out_items.extend(_worker_prep(im))
+                        else:
+                            out_items = []
+                            for res in pool.map(_worker_prep, grp):
+                                out_items.extend(res)
+                        prefetch_q.put((grp, out_items))
             except BaseException as exc:
                 err_holder.append(exc)
             finally:
@@ -665,6 +697,7 @@ def run_eval(args):
                         max_new_tokens=args.max_new_tokens,
                         max_batch_tokens=args.max_batch_tokens,
                         adaptive_state=adaptive_state,
+                        thinking=args.thinking,
                     )
                     with db:
                         db.executemany("INSERT INTO answers VALUES (?,?,?,?,?,?,?)", rows)
@@ -718,8 +751,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ode-steps", type=int, default=None)
     parser.add_argument("--solver", choices=("euler", "heun"), default=None)
+    parser.add_argument("--thinking", action="store_true",
+                        help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EGVLR)")
     parser.add_argument("--max-batch-qas", type=int, default=24, help="Max QAs per B300 forward batch (default 24)")
-    parser.add_argument("--max-batch-tokens", type=int, default=65536, help="Dynamic token cap per forward batch to prevent high-res OOM thrashing")
+    parser.add_argument("--max-batch-tokens", type=int, default=98304, help="Dynamic token cap per forward batch on 275GB B300")
     parser.add_argument("--max-new-tokens", type=int, default=16, help="Greedy generation cap (official regex reads leading letter)")
     parser.add_argument("--workers", type=int, default=6, help="CPU image decode/preprocess threads per batch")
     parser.add_argument("--prefetch", type=int, default=4, help="Prefetched GPU batches queued in RAM")

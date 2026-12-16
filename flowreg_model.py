@@ -173,63 +173,67 @@ def _pool_role_visual_summary(vis_encoded, vis_roles=None, vis_mask=None):
     return q_mean, vis_diff
 
 
-def _compute_l0_discrepancy(h_vis_l0, vis_roles=None, vis_mask=None, tau=0.07, chunk_size=2048):
-    """Compute per-sample translation-invariant L0 post-ViT cross-image patch discrepancy.
+class CrossImageComparisonBlock(nn.Module):
+    """Trainable L0 post-ViT Cross-Image Comparison Attention (O(N) Flash/SDPA memory).
 
-    For each query patch i, matches against all normal-reference patches j via cosine
-    soft-attention (exact PatchCore / Comparison-Encoder style residual in pure Layer-0 ViT
-    feature space, where Step-1 probe confirmed L0 beats L4/L8 across every spatial & logical
-    metric). Falls back cleanly to local-vs-global discrepancy when no reference image exists.
-
-    Returns:
-        delta_l0: [B, max_V, D] float32 discrepancy vectors (nonzero on query patches)
-        sal_l0:   [B, max_V] float32 scalar anomaly saliency in [0, 2]
+    Learns subspace-aligned cross-image residuals:
+        Delta_c(i) = W_V H_q^(0)(i) - SDPA(W_Q H_q^(0)(i), W_K H_r^(0), W_V H_r^(0))
+    which naturally vanish when query patch i matches normal reference patch j while suppressing
+    lighting/pose jitter that degrades unlearned cosine subtraction. Cleanly outputs 0 when no
+    reference image is present (e.g., single-image VISION samples) so paired weights stay pure.
     """
-    bsz, max_v, dim = h_vis_l0.shape
-    device = h_vis_l0.device
-    delta_out = torch.zeros((bsz, max_v, dim), device=device, dtype=torch.float32)
-    sal_out = torch.zeros((bsz, max_v), device=device, dtype=torch.float32)
-    if max_v == 0:
-        return delta_out, sal_out
 
-    valid = vis_mask if vis_mask is not None else torch.ones((bsz, max_v), device=device, dtype=torch.bool)
-    for b in range(bsz):
-        if vis_roles is not None:
+    def __init__(self, hidden_size, out_dim, cmp_dim=512, num_heads=8):
+        super().__init__()
+        if cmp_dim % num_heads != 0:
+            raise ValueError(f"cmp_dim ({cmp_dim}) must be divisible by num_heads ({num_heads})")
+        self.cmp_dim = int(cmp_dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.cmp_dim // self.num_heads
+
+        self.norm = RMSNorm(hidden_size)
+        self.q_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+        self.fuse = nn.Sequential(
+            nn.Linear(2 * self.cmp_dim, self.cmp_dim),
+            nn.SiLU(),
+        )
+        self.out_proj = nn.Linear(self.cmp_dim, out_dim, bias=False)
+        # Exact zero initialization so Step 0 remains an exact identity matching Baseline
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, h_vis_l0, vis_roles=None, vis_mask=None):
+        bsz, max_v, _ = h_vis_l0.shape
+        device = h_vis_l0.device
+        out = torch.zeros((bsz, max_v, self.out_proj.out_features), device=device, dtype=torch.float32)
+        if max_v == 0 or vis_roles is None:
+            return out
+
+        valid = vis_mask if vis_mask is not None else torch.ones((bsz, max_v), device=device, dtype=torch.bool)
+        h0 = self.norm(h_vis_l0.float())
+
+        for b in range(bsz):
             q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
             r_idx = ((vis_roles[b] == 1) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
-        else:
-            q_idx = valid[b].nonzero(as_tuple=False).squeeze(-1)
-            r_idx = torch.empty((0,), device=device, dtype=torch.long)
+            # Only activate paired comparison when BOTH reference and query spans exist!
+            if q_idx.numel() == 0 or r_idx.numel() == 0:
+                continue
+            hq = h0[b, q_idx]  # [N_q, D]
+            hr = h0[b, r_idx]  # [N_r, D]
+            nq, nr = hq.shape[0], hr.shape[0]
 
-        if q_idx.numel() == 0:
-            continue
-        hq = h_vis_l0[b, q_idx].float()
-        fq = F.normalize(hq, dim=-1)
+            q = self.q_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.k_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+            v_r = self.v_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+            matched = F.scaled_dot_product_attention(q, k, v_r)
+            matched = matched.transpose(1, 2).contiguous().view(nq, self.cmp_dim)
 
-        if r_idx.numel() > 0:
-            hr = h_vis_l0[b, r_idx].float()
-            fr = F.normalize(hr, dim=-1)
-            nq = hq.shape[0]
-            delta_q = torch.empty_like(hq)
-            sal_q = torch.empty((nq,), device=device, dtype=torch.float32)
-            for start in range(0, nq, chunk_size):
-                end = min(nq, start + chunk_size)
-                sim = torch.matmul(fq[start:end], fr.transpose(0, 1))
-                max_sim = sim.max(dim=-1).values
-                sal_q[start:end] = (1.0 - max_sim).clamp(0.0, 2.0)
-                weights = F.softmax(sim / float(tau), dim=-1)
-                matched_r = torch.matmul(weights, hr)
-                delta_q[start:end] = hq[start:end] - matched_r
-            delta_out[b, q_idx] = delta_q
-            sal_out[b, q_idx] = sal_q
-        else:
-            # Single-image fallback (e.g., VISION without normal ref): local vs global self-discrepancy
-            mean_q = hq.mean(dim=0, keepdim=True)
-            f_mean = F.normalize(mean_q, dim=-1)
-            delta_out[b, q_idx] = hq - mean_q
-            sal_out[b, q_idx] = (1.0 - (fq * f_mean).sum(dim=-1)).clamp(0.0, 2.0)
-
-    return delta_out, sal_out
+            v_q = self.v_proj(hq)
+            diff = v_q - matched
+            feat = self.fuse(torch.cat([diff, diff.abs()], dim=-1))
+            out[b, q_idx] = self.out_proj(feat)
+        return out
 
 
 class RegisterVelocityNet(nn.Module):
@@ -265,13 +269,13 @@ class RegisterVelocityNet(nn.Module):
         self.x_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         self.vis_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         if self.use_l0_comparison:
-            self.cmp_proj = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
-            self.sal_proj = nn.Linear(1, flow_dim, bias=False)
-            nn.init.zeros_(self.cmp_proj[1].weight)
-            nn.init.zeros_(self.sal_proj.weight)
+            cmp_dim = min(512, max(64, flow_dim // 2))
+            cmp_heads = num_heads if (cmp_dim % num_heads == 0) else 4
+            self.l0_compare = CrossImageComparisonBlock(
+                hidden_size=hidden_size, out_dim=flow_dim, cmp_dim=cmp_dim, num_heads=cmp_heads
+            )
         else:
-            self.cmp_proj = None
-            self.sal_proj = None
+            self.l0_compare = None
         self.reg_pos = nn.Parameter(torch.randn(1, num_registers, flow_dim) * 0.02)
         if self.num_slots > 1:
             self.slot_emb = nn.Embedding(self.num_slots, flow_dim)
@@ -323,10 +327,8 @@ class RegisterVelocityNet(nn.Module):
         v = self.vis_in(h_vis.float())
         if vis_roles is not None:
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
-        if self.use_l0_comparison and self.cmp_proj is not None and h_vis_l0 is not None:
-            with torch.no_grad():
-                delta_l0, sal_l0 = _compute_l0_discrepancy(h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask)
-            v = v + self.cmp_proj(delta_l0) + self.sal_proj(sal_l0.unsqueeze(-1))
+        if self.use_l0_comparison and self.l0_compare is not None and h_vis_l0 is not None:
+            v = v + self.l0_compare(h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask)
         return v
 
     def compute_gate(self, vis_encoded, vis_roles=None, vis_mask=None, q_summary=None):
@@ -826,8 +828,22 @@ class FlowRegModule(nn.Module):
         return module
 
 
+def resample_sequence_states(seq_3d, target_len):
+    """Adaptively resample [B, L, D] full-evidence states onto [B, K, D] without pad/truncation loss."""
+    bsz, cur_len, dim = seq_3d.shape
+    target_len = int(target_len)
+    if cur_len == target_len:
+        return seq_3d
+    if cur_len == 1:
+        return seq_3d.expand(bsz, target_len, dim).contiguous()
+    # Linear interpolation along sequence length preserves full narrative ordering (appearance -> impact)
+    trans = seq_3d.float().transpose(1, 2)  # [B, D, L]
+    pooled = F.interpolate(trans, size=target_len, mode="linear", align_corners=False)
+    return pooled.transpose(1, 2).contiguous()
+
+
 def make_fixed_length_tokens(tokenizer, text, num_tokens, pad_token_id):
-    """Tokenize grounded summary text to exact length K for Privileged Self-Teacher extraction."""
+    """Tokenize grounded summary text to exact length K for legacy fixed-length teacher extraction."""
     ids = tokenizer.encode(text, add_special_tokens=False)
     if len(ids) >= num_tokens:
         return ids[:num_tokens]
@@ -926,16 +942,22 @@ def build_teacher_inputs(
         content.append({"type": "text", "text": "Inspection product image:"})
         content.append({"type": "image"})
 
+    evidence_span_len = num_registers
     if teacher_mode == "visual_semantic":
         content.append({"type": "text", "text": "Grounded inspection evidence:"})
         rich_ev = str(record.get("rich_evidence") or "").strip()
         slot_facts = record.get("slot_facts")
         if rich_ev and int(num_slots) == 1:
-            tail_ids = make_fixed_length_tokens(processor.tokenizer, " " + rich_ev, num_registers, pad_token_id)
+            # Tokenize FULL untruncated rich_evidence (zero " . . ." padding, zero DA truncation!)
+            full_ids = processor.tokenizer.encode(" " + rich_ev, add_special_tokens=False)[:160]
+            if not full_ids:
+                full_ids = [int(pad_token_id)]
+            tail_ids = full_ids
+            evidence_span_len = len(full_ids)
         elif int(num_slots) == len(SLOT_KEYS) and slot_facts and (num_registers % len(SLOT_KEYS) == 0):
             tail_ids = make_factorized_teacher_tokens(processor.tokenizer, slot_facts, num_registers, pad_token_id)
         else:
-            tail_text = " " + (rich_ev or concise_summary(record))
+            tail_text = " " + concise_summary(record)
             tail_ids = make_fixed_length_tokens(processor.tokenizer, tail_text, num_registers, pad_token_id)
     else:
         content.append({"type": "text", "text": "Inspect the region carefully for any defect."})
@@ -946,21 +968,28 @@ def build_teacher_inputs(
         tokenize=False,
         add_generation_prompt=True,
     )
-    inputs = processor(text=[prompt], images=images, return_tensors="pt").to(device)
+    raw_inp = processor(text=[prompt], images=images, return_tensors="pt")
+    inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in raw_inp.items()}
     tail_tensor = torch.tensor([tail_ids], dtype=inputs["input_ids"].dtype, device=device)
 
-    inputs = dict(inputs)
     inputs["input_ids"] = torch.cat([inputs["input_ids"], tail_tensor], dim=1)
     inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(tail_tensor)], dim=1)
     for key in ("mm_token_type_ids", "token_type_ids"):
         if key in inputs:
             inputs[key] = torch.cat([inputs[key], inputs[key].new_zeros(tail_tensor.shape)], dim=1)
     inputs.pop("position_ids", None)
+    inputs["_evidence_span_len"] = int(evidence_span_len)
     return inputs
 
 
-def build_student_chat(query_path, ref_path, question, options=None):
-    """Build the EXACT evaluate_full_qwen.py chat format (handles optional ref & open prompts)."""
+THINKING_INSTRUCTION_SUFFIX = (
+    "First write concise visual inspection evidence inside <think>...</think>, "
+    "then output the final choice on a new line as 'Answer: <letter>'."
+)
+
+
+def build_student_chat(query_path, ref_path, question, options=None, thinking=False):
+    """Build the EXACT evaluate_full_qwen.py chat format (plus optional Thinking mode)."""
     content = []
     if ref_path is not None:
         content.extend([
@@ -969,7 +998,8 @@ def build_student_chat(query_path, ref_path, question, options=None):
         ])
     if options is not None:
         opts = "\n".join(f"{k}. {v}" for k, v in options.items())
-        prompt_text = f"{question}\n{opts}\nReply with the option letter only."
+        tail = THINKING_INSTRUCTION_SUFFIX if thinking else "Reply with the option letter only."
+        prompt_text = f"{question}\n{opts}\n{tail}"
     else:
         prompt_text = str(question)
     content.extend([
@@ -1166,15 +1196,17 @@ class FlowRegWrapper(nn.Module):
 
     @torch.no_grad()
     def extract_teacher_target(self, teacher_inputs):
-        """Run frozen base model up to layer_idx and capture the final K summary hidden states."""
+        """Run frozen base model up to layer_idx and adaptively resample full evidence onto K registers."""
         k = self.flowreg.config["num_registers"]
-        ctx = dict(capture_last_k=k, use_trainable_embeds=False)
+        t_inp = dict(teacher_inputs)
+        span_len = int(t_inp.pop("_evidence_span_len", k))
+        ctx = dict(capture_last_k=max(1, span_len), use_trainable_embeds=False)
         was_training = self.base_model.training
         self.base_model.eval()
         try:
             with self._hooks(ctx):
                 try:
-                    self.base_model(**teacher_inputs, use_cache=False)
+                    self.base_model(**t_inp, use_cache=False)
                 except _StopAfterLayer:
                     pass
         finally:
@@ -1182,7 +1214,7 @@ class FlowRegWrapper(nn.Module):
                 self.base_model.train()
         if "captured" not in ctx:
             raise RuntimeError("Teacher layer hook did not fire; verify layer_idx and model forward path")
-        return ctx["captured"]
+        return resample_sequence_states(ctx["captured"], k)
 
     def forward_with_registers(
         self,
