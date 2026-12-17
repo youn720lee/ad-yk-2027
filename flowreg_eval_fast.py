@@ -288,7 +288,7 @@ def select_stratified_mmad_images(data, per_source):
         src = "MVTec-AD" if src == "DS-MVTec" else src
         by_src_cls[(src, "good" in img)].append(img)
     selected = []
-    for src in ("GoodsAD", "MVTec-AD", "MVTec-LOCO", "VisA"):
+    for src in ("MVTec-AD", "MVTec-LOCO", "VisA", "GoodsAD"):
         norm_imgs = by_src_cls[(src, True)]
         def_imgs = by_src_cls[(src, False)]
         # Spread evenly across categories via strided pick
@@ -500,6 +500,8 @@ def run_eval(args):
     if (len(data), total_all) != (8366, 39670):
         raise SystemExit(f"Unexpected MMAD counts: {len(data)}, {total_all}")
 
+    if args.per_source > 0 and args.report_every > args.per_source:
+        args.report_every = max(1, int(args.per_source))
     if args.verify_against is not None:
         target_images = list(data.keys())[: max(1, args.verify_images)]
     else:
@@ -576,8 +578,8 @@ def run_eval(args):
         has_lora = (args.flowreg.resolve() / "lora_adapter").is_dir()
         print(
             f"  Ckpt   : {args.flowreg} (L={c['layer_idx']}, K={c['num_registers']}, "
-            f"L0_cmp={c.get('use_l0_comparison', False)}[bidir={c.get('bidirectional_l0', False)}, "
-            f"spatial2d={c.get('spatial_l0', False)}], q_readout={c.get('query_readout', False)}, "
+            f"L0_cmp={c.get('use_l0_comparison', False)}[snr={c.get('robust_snr_l0', False)}, "
+            f"bidir={c.get('bidirectional_l0', False)}], trust_r={c.get('max_transport_ratio', 0.0)}, "
             f"lora={has_lora}, S={model_info['ode_steps']}/{model_info['solver']})",
             flush=True,
         )

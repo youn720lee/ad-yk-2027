@@ -442,7 +442,8 @@ def main():
     parser.add_argument("--sft", type=Path, default=Path("runs/multidomain-sft-cap1000-seed17-v1/answers.sqlite"))
     parser.add_argument("--mmad-json", type=Path, default=Path("data/mmad/official-20261022/mmad.json"))
     parser.add_argument("--boot", type=int, default=3000)
-    parser.add_argument("--partial", action="store_true", help="Inspect an in-progress evaluation DB safely (auto-enabled if incomplete)")
+    parser.add_argument("--partial", "--allow-partial", dest="partial", action="store_true",
+                        help="Inspect an in-progress or subset evaluation DB safely (auto-enabled if incomplete)")
     args = parser.parse_args()
 
     rec_base = load_answers(args.baseline)

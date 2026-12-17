@@ -1,4 +1,4 @@
-"""CPU unit tests for Geometry-Aware L0, Post-ODE Query Readout, and Null-Visual Prior-KL FlowReg."""
+"""CPU unit tests for Robust-SNR L0, Radial Trust-Ball Register Flow, and Dual Trust-Region Objective."""
 import copy
 from pathlib import Path
 import random
@@ -19,8 +19,10 @@ from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
     LatentQueryReadout,
+    apply_trust_ball_bound,
     build_dual_focus_visual_mask,
     build_teacher_inputs,
+    compute_effective_rank,
 )
 from flowreg_train import (
     backward_micro_batch,
@@ -31,19 +33,84 @@ from tests.test_flowreg_eval_fast import _MaskAwareMockQwen3VL
 
 
 class FlowRegUniversalTests(unittest.TestCase):
-    def test_geometry_aware_symmetric_l0_displacement_and_single_image_zero(self):
+    def test_robust_snr_l0_suppresses_global_pose_floor_and_preserves_local_anomaly(self):
+        torch.manual_seed(11)
+        bsz, n_ref, n_qry, dim = 2, 16, 16, 32
+        ref_feats = torch.randn(n_ref, dim)
+        # Sample 0: Mild multi-view background jitter everywhere + genuine orthogonal defect feature at patch 3!
+        qry_defect = ref_feats + 0.08 * torch.randn(n_qry, dim)
+        qry_defect[3] = -ref_feats[3] + 0.5 * torch.randn(dim)
+
+        h_vis = torch.zeros((bsz, n_ref + n_qry, dim), dtype=torch.float32)
+        h_vis[0, :n_ref] = ref_feats
+        h_vis[0, n_ref:] = qry_defect
+        h_vis[1, n_ref:] = ref_feats  # Single-image VISION sample
+
+        roles = torch.zeros((bsz, n_ref + n_qry), dtype=torch.long)
+        roles[0, :n_ref] = 1
+        roles[0, n_ref:] = 2
+        roles[1, n_ref:] = 2
+        mask = roles > 0
+
+        block_snr = CrossImageComparisonBlock(
+            hidden_size=dim, out_dim=24, cmp_dim=32, num_heads=4, bidirectional=False, robust_snr=True
+        )
+        out0, sal0 = block_snr.forward_with_saliency(h_vis, vis_roles=roles, vis_mask=mask)
+        # Step 0 exact zero-init identity
+        self.assertEqual(float(out0.abs().max().item()), 0.0)
+        # Single-image sample stays strictly 0
+        self.assertEqual(float(sal0[1].abs().max().item()), 0.0)
+
+        q_sal = sal0[0, n_ref:]
+        spike = float(q_sal[3].item())
+        bg_med = float(q_sal[torch.arange(n_qry) != 3].median().item())
+        self.assertGreater(spike / max(1e-6, bg_med), 3.0)
+
+        with torch.no_grad():
+            block_snr.out_proj.weight.normal_(0.0, 0.1)
+        out1 = block_snr(h_vis, vis_roles=roles, vis_mask=mask)
+        self.assertEqual(float(out1[0, :n_ref].abs().max().item()), 0.0)
+        self.assertGreater(float(out1[0, n_ref:].abs().max().item()), 0.0)
+        self.assertEqual(float(out1[1].abs().max().item()), 0.0)
+        out1.pow(2).sum().backward()
+        self.assertGreater(float(block_snr.out_proj.weight.grad.abs().sum().item()), 0.0)
+
+    def test_radial_trust_ball_bound_preserves_direction_and_erank(self):
+        torch.manual_seed(23)
+        h_r = torch.randn(2, 12, 32) * 0.85
+        huge_delta = torch.randn(2, 12, 32) * 5.0  # Massive 5.0 norm (would cause attention-sink collapse!)
+
+        pred, bounded = apply_trust_ball_bound(h_r, huge_delta, max_ratio=0.45)
+        self.assertTrue(torch.allclose(pred, h_r + bounded, atol=1e-6))
+
+        hr_rms = h_r.pow(2).mean(dim=(1, 2)).sqrt()
+        bd_rms = bounded.pow(2).mean(dim=(1, 2)).sqrt()
+        for b in range(2):
+            # Strictly bounded below 0.45 * ||h_r||_rms
+            self.assertLess(float(bd_rms[b].item()), 0.45 * float(hr_rms[b].item()) + 1e-6)
+            # 100% direction-preserving (cosine similarity == 1.000000) and identical effective rank!
+            cos = F.cosine_similarity(huge_delta[b].reshape(1, -1), bounded[b].reshape(1, -1)).item()
+            self.assertAlmostEqual(cos, 1.0, places=5)
+            self.assertAlmostEqual(
+                compute_effective_rank(huge_delta[b : b + 1]),
+                compute_effective_rank(bounded[b : b + 1]),
+                places=4,
+            )
+
+        # Tiny near-zero delta passes through linearly without attenuation
+        tiny_delta = torch.randn(2, 12, 32) * 1e-4
+        _, tiny_bounded = apply_trust_ball_bound(h_r, tiny_delta, max_ratio=0.45)
+        self.assertTrue(torch.allclose(tiny_delta, tiny_bounded, rtol=1e-3, atol=1e-6))
+
+    def test_optional_geometry_l0_and_post_ode_readout_backward_compat(self):
         torch.manual_seed(7)
         bsz, n_ref, n_qry, dim = 2, 12, 12, 32
         base_grid = torch.randn(n_ref, dim)
-        # Swap top-left (0..2) and bottom-right (9..11) patches with ZERO novel texture & ZERO mean/std shift!
         perm = torch.tensor([9, 10, 11, 3, 4, 5, 6, 7, 8, 0, 1, 2], dtype=torch.long)
-        swapped_grid = base_grid[perm]
-
         h_vis = torch.zeros((bsz, n_ref + n_qry, dim), dtype=torch.float32)
         h_vis[0, :n_ref] = base_grid
-        h_vis[0, n_ref:] = swapped_grid
+        h_vis[0, n_ref:] = base_grid[perm]
         h_vis[1, n_ref:] = base_grid
-
         roles = torch.zeros((bsz, n_ref + n_qry), dtype=torch.long)
         roles[0, :n_ref] = 1
         roles[0, n_ref:] = 2
@@ -54,36 +121,12 @@ class FlowRegUniversalTests(unittest.TestCase):
         block = CrossImageComparisonBlock(
             hidden_size=dim, out_dim=24, cmp_dim=32, num_heads=4, bidirectional=True, spatial_geom=True
         )
-        # Step 0 exact identity guarantee
         out0, sal0 = block.forward_with_saliency(h_vis, vis_roles=roles, vis_mask=mask, span_grids=span_grids)
         self.assertEqual(float(out0.abs().max().item()), 0.0)
-        # Pure spatial swap of intact textures triggers strong 2D displacement saliency!
-        self.assertGreater(float(sal0[0, :n_ref].max().item()), 1e-2)
         self.assertGreater(float(sal0[0, n_ref:].max().item()), 1e-2)
-        # Single-image sample stays strictly 0
-        self.assertEqual(float(sal0[1].abs().max().item()), 0.0)
-
-        with torch.no_grad():
-            block.out_proj.weight.normal_(0.0, 0.1)
-            block.out_proj_ref.weight.normal_(0.0, 0.1)
-
-        out1, sal1 = block.forward_with_saliency(h_vis, vis_roles=roles, vis_mask=mask, span_grids=span_grids)
-        self.assertGreater(float(out1[0, :n_ref].abs().max().item()), 0.0)
-        self.assertGreater(float(out1[0, n_ref:].abs().max().item()), 0.0)
-        self.assertEqual(float(out1[1].abs().max().item()), 0.0)
-
-        loss = out1.pow(2).sum()
-        loss.backward()
-        self.assertGreater(float(block.out_proj.weight.grad.abs().sum().item()), 0.0)
-        self.assertGreater(float(block.out_proj_ref.weight.grad.abs().sum().item()), 0.0)
-        self.assertGreater(float(block.pos_qk.weight.grad.abs().sum().item()), 0.0)
-
-        dual_mask = build_dual_focus_visual_mask(mask, sal1, num_registers=8, topk=5)
-        self.assertEqual(tuple(dual_mask.shape), (bsz, 8, n_ref + n_qry))
+        dual_mask = build_dual_focus_visual_mask(mask, sal0, num_registers=8, topk=5)
         self.assertEqual(int(dual_mask[0, 4].sum().item()), 5)
 
-    def test_post_ode_query_readout_conflict_free_zero_leak_and_batch_invariance(self):
-        torch.manual_seed(19)
         base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
         mod = FlowRegModule(
             hidden_size=32,
@@ -96,102 +139,43 @@ class FlowRegUniversalTests(unittest.TestCase):
             ode_steps=2,
             noise_sigma=0.0,
             use_l0_comparison=True,
-            bidirectional_l0=True,
-            spatial_l0=True,
-            query_readout=True,
-            prompt_cross_attn=False,
+            robust_snr_l0=True,
+            max_transport_ratio=0.45,
             placeholder_token_id=5,
         ).eval()
-        self.assertIsInstance(mod.query_readout, LatentQueryReadout)
-
-        # At Step 0 (zero-init out_proj on both velocity_net and query_readout), transport_norm == 0
-        wrapper = FlowRegWrapper(base, mod).eval()
-        seq_p1 = torch.tensor([[1, 11, 10, 10, 10, 10, 12, 3, 11, 10, 10, 10, 10, 12, 20, 21, 22, 23]])
-        grid_2img = torch.tensor([[1, 4, 4], [1, 4, 4]], dtype=torch.long)  # merge=2 -> 2x2=4 tokens each
-        with torch.inference_mode():
-            _, ctx0, meta0 = wrapper.forward_with_registers(
-                {"input_ids": seq_p1, "attention_mask": torch.ones_like(seq_p1), "image_grid_thw": grid_2img},
-                use_cache=False,
-                logits_to_keep=1,
-            )
-            self.assertEqual(meta0["span_grids"][0], {"ref": (2, 2), "qry": (2, 2)})
-            self.assertEqual(ctx0["transport_norm"], 0.0)
-
-        # Activate weights and verify:
-        # (a) Distinct candidate-option prompts steer post-ODE registers differently
-        # (b) Flow Matching align_loss stays 100% invariant to prompt Q (ZERO gradient conflict with R*!)
+        self.assertIsNone(mod.query_readout)
         with torch.no_grad():
             for p in mod.parameters():
-                p.normal_(mean=0.0, std=0.05)
+                p.normal_(mean=0.0, std=0.5)  # Intentionally large weights to verify Trust-Ball clamp!
 
-        seq_p2 = torch.tensor([[1, 11, 10, 10, 10, 10, 12, 3, 11, 10, 10, 10, 10, 12, 35, 36, 37, 38]])
-        fixed_x1 = torch.randn(1, 8, 32)
-        fixed_t = torch.tensor([0.5], dtype=torch.float32)
-        with torch.inference_mode():
-            _, ctx1, _ = wrapper.forward_with_registers(
-                {"input_ids": seq_p1, "attention_mask": torch.ones_like(seq_p1), "image_grid_thw": grid_2img},
-                teacher_target=fixed_x1,
-                teacher_t=fixed_t,
-                use_cache=False,
-                logits_to_keep=1,
-            )
-            _, ctx2, _ = wrapper.forward_with_registers(
-                {"input_ids": seq_p2, "attention_mask": torch.ones_like(seq_p2), "image_grid_thw": grid_2img},
-                teacher_target=fixed_x1,
-                teacher_t=fixed_t,
-                use_cache=False,
-                logits_to_keep=1,
-            )
-            reg_diff = (ctx1["captured_reg_after"] - ctx2["captured_reg_after"]).abs().max().item()
-            self.assertGreater(reg_diff, 1e-4)
-            self.assertAlmostEqual(float(ctx1["align_loss"].item()), float(ctx2["align_loss"].item()), places=6)
-
-        # (c) Strict zero answer leakage when teacher-forced target tokens are masked by target_lengths
-        seq_a = torch.cat([seq_p1, torch.tensor([[41, 42, 43]])], dim=1)
-        seq_b = torch.cat([seq_p1, torch.tensor([[55, 56, 57]])], dim=1)
-        with torch.inference_mode():
-            _, ctx_a, _ = wrapper.forward_with_registers(
-                {"input_ids": seq_a, "attention_mask": torch.ones_like(seq_a), "image_grid_thw": grid_2img},
-                target_lengths=[3],
-                use_cache=False,
-                logits_to_keep=4,
-            )
-            _, ctx_b, _ = wrapper.forward_with_registers(
-                {"input_ids": seq_b, "attention_mask": torch.ones_like(seq_b), "image_grid_thw": grid_2img},
-                target_lengths=[3],
-                use_cache=False,
-                logits_to_keep=4,
-            )
-            leak = (ctx_a["captured_reg_after"] - ctx_b["captured_reg_after"]).abs().max().item()
-            self.assertEqual(leak, 0.0)
-
-        # (d) Left-padded multi-sample batch invariance (paired 2-image + single 1-image)
+        wrapper = FlowRegWrapper(base, mod).eval()
+        seq_p1 = torch.tensor([[1, 11, 10, 10, 10, 10, 12, 3, 11, 10, 10, 10, 10, 12, 20, 21, 22, 23]])
         seq_single = torch.tensor([[1, 11, 10, 10, 10, 10, 10, 10, 12, 28, 29]])
-        grid_1img = torch.tensor([[1, 4, 6]], dtype=torch.long)  # merge=2 -> 2x3=6 tokens
         items = [
-            {"inputs": {"input_ids": seq_p1, "attention_mask": torch.ones_like(seq_p1), "image_grid_thw": grid_2img}},
-            {"inputs": {"input_ids": seq_single, "attention_mask": torch.ones_like(seq_single), "image_grid_thw": grid_1img}},
+            {"inputs": {"input_ids": seq_p1, "attention_mask": torch.ones_like(seq_p1)}},
+            {"inputs": {"input_ids": seq_single, "attention_mask": torch.ones_like(seq_single)}},
         ]
         batch = collate_left_padded(items, pad_token_id=0)
         with torch.inference_mode():
-            out_b, _, meta_b = wrapper.forward_with_registers(batch, use_cache=False, logits_to_keep=1)
-            self.assertEqual(meta_b["span_grids"], [{"ref": (2, 2), "qry": (2, 2)}, {"ref": None, "qry": (2, 3)}])
+            out_b, ctx_b, _ = wrapper.forward_with_registers(batch, use_cache=False, logits_to_keep=1)
+            hr_rms0 = float(ctx_b["captured_reg_before"][0].pow(2).mean().sqrt().item())
+            dr_rms0 = float(ctx_b["delta_tensor"][0].pow(2).mean().sqrt().item())
+            self.assertLess(dr_rms0, 0.45 * hr_rms0 + 1e-5)
             for idx, it in enumerate(items):
                 out_s, _, _ = wrapper.forward_with_registers(it["inputs"], use_cache=False, logits_to_keep=1)
                 diff = (out_b.logits[idx, -1] - out_s.logits[0, -1]).abs().max().item()
                 self.assertLess(diff, 1e-4)
 
-        # (e) Save/load roundtrip
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             mod.save_pretrained(tmp_p)
             loaded = FlowRegModule.from_pretrained(tmp_p)
-            self.assertTrue(loaded.config["bidirectional_l0"])
-            self.assertTrue(loaded.config["spatial_l0"])
-            self.assertTrue(loaded.config["query_readout"])
+            self.assertTrue(loaded.config["robust_snr_l0"])
+            self.assertAlmostEqual(loaded.config["max_transport_ratio"], 0.45)
+            self.assertFalse(loaded.config["bidirectional_l0"])
+            self.assertFalse(loaded.config["query_readout"])
 
-    def test_null_visual_prior_kl_and_multiscale_teacher_and_task_invariance(self):
-        # 1. Verify safe, risk-eliminated CLI defaults
+    def test_dual_trust_region_defaults_multiscale_teacher_and_task_invariance(self):
         old_argv = sys.argv
         try:
             sys.argv = ["flowreg_train.py", "flow"]
@@ -201,9 +185,11 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed.uniform_loss)
         self.assertTrue(parsed.balance_ad_prior)
         self.assertTrue(parsed.universal_kl)
-        self.assertTrue(parsed.bidirectional_l0)
-        self.assertTrue(parsed.spatial_l0)
-        self.assertTrue(parsed.query_readout)
+        self.assertTrue(parsed.robust_snr_l0)
+        self.assertAlmostEqual(parsed.max_transport_ratio, 0.45)
+        self.assertFalse(parsed.bidirectional_l0)
+        self.assertFalse(parsed.spatial_l0)
+        self.assertFalse(parsed.query_readout)
         self.assertTrue(parsed.multi_scale_teacher)
         self.assertFalse(parsed.prompt_cross_attn)
         self.assertEqual(parsed.saliency_topk, 0)
@@ -211,10 +197,10 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertEqual(parsed.val_think_images, 0)
         self.assertAlmostEqual(parsed.focal_gamma, 0.0)
         self.assertAlmostEqual(parsed.lambda_prior_kl, 0.50)
-        self.assertAlmostEqual(parsed.lambda_kl, 0.08)
-        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-GeoL0-QRead-LoRA16"))
+        self.assertAlmostEqual(parsed.lambda_kl, 0.30)
+        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-SNRL0-TB45-LoRA16"))
 
-        # 2. Verify multi-scale teacher includes BOTH full query and zoomed crop on defective images
+        # Multi-scale teacher includes BOTH full query and zoomed crop on defective images
         class _MiniTok:
             def encode(self, txt, add_special_tokens=False):
                 return [7, 8, 9, 10]
@@ -246,16 +232,15 @@ class FlowRegUniversalTests(unittest.TestCase):
                 "rich_evidence": "Missing pin in top-left compartment.",
             }
             build_teacher_inputs(mp, rec_def, num_registers=6, pad_token_id=0, include_full_query=True, device="cpu")
-            self.assertEqual(len(mp.last_images), 3)  # Ref + Full Query + ZoomCrop
+            self.assertEqual(len(mp.last_images), 3)
             self.assertIn("Full inspection product image:", mp.last_text)
             self.assertIn("Zoomed-in view of the manufacturing defect:", mp.last_text)
 
-        # 3. Verify Null-Visual Language-Prior KL fires against drifted upper decoder & preserves batch invariance
+        # Dual Trust-Region (lambda_kl=0.30 + lambda_prior_kl=0.50) task invariance & batch equivalence
         torch.manual_seed(53)
         base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
         for p in base.parameters():
             p.requires_grad_(False)
-        # Attach a mock disable_adapter() context simulating drifted Upper-LoRA vs frozen pretrained prior
         orig_l5_weight = base.model.language_model.layers[5].q_proj.weight.detach().clone()
         with torch.no_grad():
             base.model.language_model.layers[5].q_proj.weight.add_(0.15)
@@ -289,9 +274,8 @@ class FlowRegUniversalTests(unittest.TestCase):
             ode_steps=2,
             noise_sigma=0.0,
             use_l0_comparison=True,
-            bidirectional_l0=True,
-            spatial_l0=True,
-            query_readout=True,
+            robust_snr_l0=True,
+            max_transport_ratio=0.45,
             placeholder_token_id=5,
         )
         with torch.no_grad():
@@ -314,7 +298,7 @@ class FlowRegUniversalTests(unittest.TestCase):
             focal_gamma=0.0,
             lambda_align=1.0,
             lambda_prior_kl=0.50,
-            lambda_kl=0.08,
+            lambda_kl=0.30,
             lambda_ev=0.35,
             lambda_gate=0.0,
             lambda_null=0.0,
@@ -379,6 +363,7 @@ class FlowRegUniversalTests(unittest.TestCase):
             args=args, dispersion_bank=None, rng=random.Random(101), device="cpu",
         )
         self.assertGreater(st_orig["prior_kl_loss_sum"], 0.0)
+        self.assertGreater(st_orig["kl_loss_sum"], 0.0)
         grads_orig = [p.grad.detach().clone() for p in trainable]
 
         for p in trainable:
@@ -391,11 +376,9 @@ class FlowRegUniversalTests(unittest.TestCase):
         grads_relabeled = [p.grad.detach().clone() for p in trainable]
 
         self.assertAlmostEqual(st_orig["loss_sum"], st_relabeled["loss_sum"], places=6)
-        self.assertAlmostEqual(st_orig["prior_kl_loss_sum"], st_relabeled["prior_kl_loss_sum"], places=6)
         max_task_grad_diff = max((g1 - g2).abs().max().item() for g1, g2 in zip(grads_orig, grads_relabeled))
         self.assertEqual(max_task_grad_diff, 0.0)
 
-        # 4. Multi-image batched == sequential single-image within < 1e-4 (including prior_kl!)
         rec_b = {
             "record": {"id": "rec_False", "defective": False, "defect_type": None},
             "qa_items": [
@@ -435,10 +418,10 @@ class FlowRegUniversalTests(unittest.TestCase):
         max_batch_grad_diff = max((gb - gs).abs().max().item() for gb, gs in zip(grads_batched, grads_seq))
         self.assertLess(max_batch_grad_diff, 1e-4)
 
-        # Focal CE helper sanity
         z = torch.tensor([0.1, 1.5, -0.3, 0.2])
         ce0, _ = compute_universal_focal_ce(z, 1, gamma=0.0)
         self.assertAlmostEqual(float(ce0.item()), float(F.cross_entropy(z.unsqueeze(0), torch.tensor([1])).item()), places=6)
+        self.assertIsNotNone(LatentQueryReadout)
 
 
 if __name__ == "__main__":

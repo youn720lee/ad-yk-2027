@@ -264,7 +264,16 @@ class CrossImageComparisonBlock(nn.Module):
     Cleanly outputs 0 when no reference image is present (single-image VISION samples).
     """
 
-    def __init__(self, hidden_size, out_dim, cmp_dim=512, num_heads=8, bidirectional=False, spatial_geom=False):
+    def __init__(
+        self,
+        hidden_size,
+        out_dim,
+        cmp_dim=512,
+        num_heads=8,
+        bidirectional=False,
+        spatial_geom=False,
+        robust_snr=False,
+    ):
         super().__init__()
         if cmp_dim % num_heads != 0:
             raise ValueError(f"cmp_dim ({cmp_dim}) must be divisible by num_heads ({num_heads})")
@@ -273,12 +282,18 @@ class CrossImageComparisonBlock(nn.Module):
         self.head_dim = self.cmp_dim // self.num_heads
         self.bidirectional = bool(bidirectional)
         self.spatial_geom = bool(spatial_geom)
+        self.robust_snr = bool(robust_snr)
         if self.spatial_geom and self.head_dim < 4:
             raise ValueError(f"spatial_geom requires head_dim >= 4, got {self.head_dim}")
 
         self.norm = RMSNorm(hidden_size)
         self.q_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
         self.k_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+        if self.robust_snr:
+            # Johnson-Lindenstrauss isometric init (W_K = W_Q orthogonal) preserves ViT correspondence from Step 0
+            with torch.no_grad():
+                nn.init.orthogonal_(self.q_proj.weight, gain=2.0)
+                self.k_proj.weight.copy_(self.q_proj.weight)
 
         if self.spatial_geom:
             self.app_head_dim = self.head_dim - 2
@@ -347,7 +362,19 @@ class CrossImageComparisonBlock(nn.Module):
                 matched_r = matched_r.transpose(1, 2).contiguous().view(nq, self.cmp_dim)
 
                 vq_2d = self.v_proj(hq)
-                diff_q = vq_2d - matched_r
+                raw_diff_q = vq_2d - matched_r
+                if self.robust_snr:
+                    diff_q = raw_diff_q - raw_diff_q.mean(dim=0, keepdim=True)
+                    if nq >= 4:
+                        mags = diff_q.detach().norm(dim=-1)
+                        med = mags.median()
+                        mad = (mags - med).abs().median()
+                        z = (mags - med) / (1.4826 * mad + 1e-5)
+                        sp = F.softplus(z)
+                        snr_gate = (sp / (1.0 + sp)).unsqueeze(-1)
+                        diff_q = diff_q * snr_gate
+                else:
+                    diff_q = raw_diff_q
                 sal[b, q_idx] = diff_q.detach().norm(dim=-1)
                 feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
                 out[b, q_idx] = self.out_proj(feat_q)
@@ -480,6 +507,7 @@ class RegisterVelocityNet(nn.Module):
         use_l0_comparison=False,
         bidirectional_l0=False,
         spatial_l0=False,
+        robust_snr_l0=False,
         prompt_cross_attn=False,
         saliency_topk=0,
     ):
@@ -496,6 +524,7 @@ class RegisterVelocityNet(nn.Module):
         self.use_l0_comparison = bool(use_l0_comparison)
         self.bidirectional_l0 = bool(bidirectional_l0)
         self.spatial_l0 = bool(spatial_l0)
+        self.robust_snr_l0 = bool(robust_snr_l0)
         self.saliency_topk = max(0, int(saliency_topk))
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
@@ -514,6 +543,7 @@ class RegisterVelocityNet(nn.Module):
                 num_heads=cmp_heads,
                 bidirectional=self.bidirectional_l0,
                 spatial_geom=self.spatial_l0,
+                robust_snr=self.robust_snr_l0,
             )
         else:
             self.l0_compare = None
@@ -1209,6 +1239,25 @@ def _extract_question_summary(hidden_states, reg_slices, attention_mask=None, ta
     return summaries
 
 
+def apply_trust_ball_bound(h_r, delta_r, max_ratio):
+    """Direction-preserving radial Trust-Ball saturation: ||delta_bounded||_rms < max_ratio * ||h_r||_rms.
+
+    Preserves 100% of register cosine geometry and effective rank (`erank`) while guaranteeing
+    registers never grow into high-norm attention sinks that starve raw visual tokens in Layers 5..35.
+    """
+    max_ratio = float(max_ratio)
+    hr_f = h_r.float()
+    dr_f = delta_r.float()
+    if max_ratio <= 0.0:
+        return hr_f + dr_f, dr_f
+    hr_rms = hr_f.detach().pow(2).mean(dim=(1, 2), keepdim=True).clamp_min(1e-6).sqrt()
+    cap = max_ratio * hr_rms
+    dr_rms = dr_f.pow(2).mean(dim=(1, 2), keepdim=True).add(1e-12).sqrt()
+    scale = (cap * torch.tanh(dr_rms / cap.clamp_min(1e-6))) / dr_rms
+    bounded_delta = dr_f * scale
+    return hr_f + bounded_delta, bounded_delta
+
+
 class FlowRegModule(nn.Module):
     """Trainable parameter container (register embeddings + RegisterVelocityNet) for saving/loading."""
 
@@ -1231,6 +1280,8 @@ class FlowRegModule(nn.Module):
         use_l0_comparison=False,
         bidirectional_l0=False,
         spatial_l0=False,
+        robust_snr_l0=False,
+        max_transport_ratio=0.0,
         query_readout=False,
         prompt_cross_attn=False,
         saliency_topk=0,
@@ -1263,6 +1314,8 @@ class FlowRegModule(nn.Module):
             use_l0_comparison=bool(use_l0_comparison),
             bidirectional_l0=bool(bidirectional_l0),
             spatial_l0=bool(spatial_l0),
+            robust_snr_l0=bool(robust_snr_l0),
+            max_transport_ratio=max(0.0, float(max_transport_ratio)),
             query_readout=bool(query_readout),
             prompt_cross_attn=bool(prompt_cross_attn),
             saliency_topk=max(0, int(saliency_topk)),
@@ -1290,6 +1343,7 @@ class FlowRegModule(nn.Module):
                 use_l0_comparison=use_l0_comparison,
                 bidirectional_l0=bidirectional_l0,
                 spatial_l0=spatial_l0,
+                robust_snr_l0=robust_snr_l0,
                 prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
             )
@@ -1318,6 +1372,8 @@ class FlowRegModule(nn.Module):
         cfg.setdefault("use_l0_comparison", False)
         cfg.setdefault("bidirectional_l0", False)
         cfg.setdefault("spatial_l0", False)
+        cfg.setdefault("robust_snr_l0", False)
+        cfg.setdefault("max_transport_ratio", 0.0)
         cfg.setdefault("query_readout", False)
         if "option_cross_attn" in cfg and "prompt_cross_attn" not in cfg:
             cfg["prompt_cross_attn"] = bool(cfg.pop("option_cross_attn"))
@@ -1633,7 +1689,9 @@ class FlowRegWrapper(nn.Module):
                 pred = h_r.float() + delta_tensor
                 if q_readout is not None and q_tokens is not None:
                     pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
-                    delta_tensor = pred - h_r.float()
+                pred, delta_tensor = apply_trust_ball_bound(
+                    h_r, pred - h_r.float(), self.flowreg.config.get("max_transport_ratio", 0.0)
+                )
                 injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "mse":
@@ -1660,7 +1718,9 @@ class FlowRegWrapper(nn.Module):
                     ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
             if q_readout is not None and q_tokens is not None:
                 pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
-                delta_tensor = pred - h_r.float()
+            pred, delta_tensor = apply_trust_ball_bound(
+                h_r, pred - h_r.float(), self.flowreg.config.get("max_transport_ratio", 0.0)
+            )
             injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
@@ -1724,10 +1784,12 @@ class FlowRegWrapper(nn.Module):
                 solver=solver,
                 return_gate=True,
             )
-            # 3. Post-ODE conflict-free Latent Query-Evidence Readout (2-hop candidate-option verification)
+            # 3. Optional Post-ODE readout + Radial Trust-Ball displacement bound
             if q_readout is not None and q_tokens is not None:
                 pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
-            delta_tensor = pred - h_r.float()
+            pred, delta_tensor = apply_trust_ball_bound(
+                h_r, pred - h_r.float(), cfg.get("max_transport_ratio", 0.0)
+            )
             injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         else:

@@ -575,20 +575,25 @@ def options():
     # Universal task-agnostic & class-agnostic FlowReg architecture switches
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
-    parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=True,
-                        help="Symmetric Query<->Ref Layer-0 cross-attention residuals")
+    parser.add_argument("--robust-snr-l0", dest="robust_snr_l0", action="store_true", default=True,
+                        help="Viewpoint-tolerant median-MAD spatial concentration SNR gating on Query->Ref L0 residual")
+    parser.add_argument("--no-robust-snr-l0", dest="robust_snr_l0", action="store_false")
+    parser.add_argument("--max-transport-ratio", type=float, default=0.45,
+                        help="Radial Trust-Ball bound ||Delta R||_rms < ratio * ||R_0||_rms preventing attention-sink collapse (0=off)")
+    parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=False,
+                        help="Optional reverse Ref->Query L0 path (default False to preserve 3D multi-view occlusion invariance)")
     parser.add_argument("--no-bidirectional-l0", dest="bidirectional_l0", action="store_false")
-    parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=True,
-                        help="2D geometry-aware FlashAttention displacement + compositional moment residuals at L0")
+    parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=False,
+                        help="Optional 2D coordinate L0 term (default False to preserve 3D viewpoint rotation invariance)")
     parser.add_argument("--no-spatial-l0", dest="spatial_l0", action="store_false")
-    parser.add_argument("--query-readout", dest="query_readout", action="store_true", default=True,
-                        help="Post-ODE conflict-free latent query-option verification readout at Layer l")
+    parser.add_argument("--query-readout", dest="query_readout", action="store_true", default=False,
+                        help="Optional Layer-l post-ODE prompt readout (default False to avoid option-text shortcut)")
     parser.add_argument("--no-query-readout", dest="query_readout", action="store_false")
     parser.add_argument("--multi-scale-teacher", dest="multi_scale_teacher", action="store_true", default=True,
                         help="Provide both full query image and zoomed crop to frozen Teacher R* to preserve defect scale")
     parser.add_argument("--no-multi-scale-teacher", dest="multi_scale_teacher", action="store_false")
     parser.add_argument("--prompt-cross-attn", dest="prompt_cross_attn", action="store_true", default=False,
-                        help="Optional in-ODE prompt cross-attn (default False; post-ODE --query-readout avoids R* conflict)")
+                        help="Optional in-ODE prompt cross-attn (default False)")
     parser.add_argument("--no-prompt-cross-attn", dest="prompt_cross_attn", action="store_false")
     parser.add_argument("--saliency-topk", type=int, default=0,
                         help="Optional hard Top-K patch mask (default 0=off to avoid truncating large anomalies)")
@@ -617,7 +622,7 @@ def options():
     parser.add_argument("--val-think-images", type=int, default=0,
                         help="Stratified val images for Thinking evaluation (0 = skip slow Thinking val)")
 
-    # Universal Language-Prior Invariant Objective (zero per-task weights, zero per-class rules)
+    # Dual Multimodal + Language-Prior Trust-Region Objective (zero per-task weights, zero per-class rules)
     parser.add_argument("--uniform-loss", dest="uniform_loss", action="store_true", default=True,
                         help="Identical unit task weight (1.0) across all 7 tasks")
     parser.add_argument("--no-uniform-loss", dest="uniform_loss", action="store_false")
@@ -625,15 +630,15 @@ def options():
                         help="Normalize empirical normal:defective dataset count to 50:50 expected binary weight (mean=1.0)")
     parser.add_argument("--no-balance-ad-prior", dest="balance_ad_prior", action="store_false")
     parser.add_argument("--universal-kl", dest="universal_kl", action="store_true", default=True,
-                        help="Apply gentle visual-context KL(p_base || p_theta) uniformly across all samples")
+                        help="Apply multimodal trust-region KL(p_base || p_theta) uniformly across ALL 7 tasks")
     parser.add_argument("--no-universal-kl", dest="universal_kl", action="store_false")
     parser.add_argument("--focal-gamma", type=float, default=0.0,
                         help="Optional Focal CE exponent (0.0 = full-gradient Cross-Entropy)")
     parser.add_argument("--lambda-align", type=float, default=1.0)
     parser.add_argument("--lambda-prior-kl", type=float, default=0.50,
                         help="Null-Visual Language-Prior KL(p_base(.|empty,Q) || p_theta(.|empty,Q)) across all MCQs")
-    parser.add_argument("--lambda-kl", type=float, default=0.08,
-                        help="Gentle visual-context trust-region KL weight against frozen pretrained backbone")
+    parser.add_argument("--lambda-kl", type=float, default=0.30,
+                        help="Unified multimodal trust-region KL weight across all 7 tasks (prevents OOD taxonomy regressions)")
     parser.add_argument("--lambda-gate", type=float, default=0.0)
     parser.add_argument("--lambda-null", type=float, default=0.0)
     parser.add_argument("--lambda-ortho", type=float, default=0.0)
@@ -672,6 +677,8 @@ def options():
 
     if args.v1_compat:
         args.use_l0_comparison = False
+        args.robust_snr_l0 = False
+        args.max_transport_ratio = 0.0
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -697,6 +704,8 @@ def options():
         args.preserve_prob = 0.0
     elif args.v2_compat:
         args.use_l0_comparison = False
+        args.robust_snr_l0 = False
+        args.max_transport_ratio = 0.0
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -722,6 +731,8 @@ def options():
         args.preserve_prob = 0.5
     elif args.v3_compat:
         args.use_l0_comparison = True
+        args.robust_snr_l0 = False
+        args.max_transport_ratio = 0.0
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -751,8 +762,12 @@ def options():
                 tag += "-GeoL0"
             elif args.bidirectional_l0:
                 tag += "-BiL0"
+            elif args.robust_snr_l0:
+                tag += "-SNRL0"
             else:
                 tag += "-L0C"
+        if args.max_transport_ratio > 0.0:
+            tag += f"-TB{int(round(100 * args.max_transport_ratio))}"
         if args.query_readout:
             tag += "-QRead"
         if args.prompt_cross_attn:
@@ -1828,6 +1843,8 @@ def run(args):
             use_l0_comparison=args.use_l0_comparison,
             bidirectional_l0=args.bidirectional_l0,
             spatial_l0=args.spatial_l0,
+            robust_snr_l0=args.robust_snr_l0,
+            max_transport_ratio=args.max_transport_ratio,
             query_readout=args.query_readout,
             prompt_cross_attn=args.prompt_cross_attn,
             saliency_topk=args.saliency_topk,
@@ -1893,8 +1910,8 @@ def run(args):
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
         f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | "
-        f"L0_CrossAttn={args.use_l0_comparison} (bidir={args.bidirectional_l0}, spatial2d={args.spatial_l0}) | "
-        f"QueryReadout={args.query_readout} | MultiScaleR*={args.multi_scale_teacher} | "
+        f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, spatial2d={args.spatial_l0}) | "
+        f"TrustBall={args.max_transport_ratio:.2f} | MultiScaleR*={args.multi_scale_teacher} | "
         f"think_prob={args.think_prob:.2f} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
