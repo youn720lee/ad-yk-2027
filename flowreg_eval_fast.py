@@ -19,7 +19,7 @@ Why it is ~8-15x faster than `evaluate_full_qwen.py` without compromising fairne
   5. Live periodic rolling task-score progress printed right in the terminal.
 """
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import gc
@@ -634,14 +634,13 @@ def run_eval(args):
 
         print(f"  GPU    : {torch.cuda.get_device_name(0)}", flush=True)
 
-        # Group pending images into whole-image batches; keep ultra-high-res GoodsAD groups compact
-        # so GPU never stalls waiting for 7 x 3000x3000 images to finish CPU resizing!
+        # Group pending images into whole-image batches; allow 2 GoodsAD images (up to 12 QAs) per batch
         image_groups = []
         cur_group, cur_qas = [], 0
         for im in pending_images:
             nq = len(data[im]["conversation"])
             is_highres = im.startswith("GoodsAD/")
-            group_qa_cap = min(args.max_batch_qas, 10) if is_highres else args.max_batch_qas
+            group_qa_cap = min(args.max_batch_qas, 12) if is_highres else args.max_batch_qas
             if cur_group and (cur_qas + nq > group_qa_cap or (is_highres and len(cur_group) >= 2)):
                 image_groups.append(cur_group)
                 cur_group, cur_qas = [], 0
@@ -650,9 +649,10 @@ def run_eval(args):
         if cur_group:
             image_groups.append(cur_group)
 
-        # Lock-free multi-core CPU prefetch: each worker thread owns a private deepcopy(processor)
-        # so 3000x3000 GoodsAD resizing & Rust BPE tokenization run 6x parallel with ZERO lock contention!
-        prefetch_q = Queue(maxsize=max(2, args.prefetch))
+        # Lock-free multi-core CPU prefetch: pipeline individual image futures across image_groups
+        # so even 1-image GoodsAD (3000x3000) groups keep ALL worker threads 100% saturated over NFS!
+        n_workers = max(1, int(args.workers))
+        prefetch_q = Queue(maxsize=max(2, int(args.prefetch)))
         stop_event = threading.Event()
         err_holder = []
         tls = threading.local()
@@ -669,19 +669,43 @@ def run_eval(args):
 
         def _producer():
             try:
-                with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                if n_workers <= 1:
                     for grp in image_groups:
                         if stop_event.is_set():
                             break
-                        if len(grp) == 1 or args.workers <= 1:
-                            out_items = []
-                            for im in grp:
-                                out_items.extend(_worker_prep(im))
-                        else:
-                            out_items = []
-                            for res in pool.map(_worker_prep, grp):
-                                out_items.extend(res)
+                        out_items = []
+                        for im in grp:
+                            out_items.extend(_worker_prep(im))
                         prefetch_q.put((grp, out_items))
+                else:
+                    max_in_flight_imgs = max(4, n_workers * 3)
+                    in_flight_groups = deque()
+                    in_flight_imgs = 0
+                    grp_iter = iter(image_groups)
+                    exhausted = False
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        while not stop_event.is_set():
+                            while (
+                                not exhausted
+                                and not stop_event.is_set()
+                                and (not in_flight_groups or in_flight_imgs < max_in_flight_imgs)
+                            ):
+                                try:
+                                    nxt_grp = next(grp_iter)
+                                except StopIteration:
+                                    exhausted = True
+                                    break
+                                futs = [pool.submit(_worker_prep, im) for im in nxt_grp]
+                                in_flight_groups.append((nxt_grp, futs))
+                                in_flight_imgs += len(nxt_grp)
+                            if not in_flight_groups:
+                                break
+                            done_grp, done_futs = in_flight_groups.popleft()
+                            in_flight_imgs -= len(done_grp)
+                            out_items = []
+                            for f in done_futs:
+                                out_items.extend(f.result())
+                            prefetch_q.put((done_grp, out_items))
             except BaseException as exc:
                 err_holder.append(exc)
             finally:
@@ -767,8 +791,8 @@ def main():
     parser.add_argument("--max-batch-qas", type=int, default=24, help="Max QAs per B300 forward batch (default 24)")
     parser.add_argument("--max-batch-tokens", type=int, default=98304, help="Dynamic token cap per forward batch on 275GB B300")
     parser.add_argument("--max-new-tokens", type=int, default=16, help="Greedy generation cap (official regex reads leading letter)")
-    parser.add_argument("--workers", type=int, default=6, help="CPU image decode/preprocess threads per batch")
-    parser.add_argument("--prefetch", type=int, default=4, help="Prefetched GPU batches queued in RAM")
+    parser.add_argument("--workers", type=int, default=12, help="Parallel CPU image decode/preprocess threads across batches")
+    parser.add_argument("--prefetch", type=int, default=8, help="Prefetched GPU batches queued in RAM")
     parser.add_argument("--attn-impl", type=str, default="sdpa")
     parser.add_argument("--per-source", type=int, default=0, help="0 = full 8,366 images / 39,670 QAs; >0 = stratified mini-eval")
     parser.add_argument("--report-every", type=int, default=250, help="Print live rolling task scores every N images")
