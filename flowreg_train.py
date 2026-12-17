@@ -190,6 +190,35 @@ def compute_decoupled_thinking_loss(tail_logits_2d, target_1d, ans_idx, lambda_e
     return ans_loss, ev_loss, ans_vec
 
 
+def encode_text_only_mcq(processor, mcq):
+    """Tokenize image-free text-only MCQ prompt Q for Null-Visual Language-Prior KL."""
+    opts = "\n".join(f"{k}. {v}" for k, v in mcq["options"].items())
+    prompt_text = f"{mcq['question']}\n{opts}\nReply with the option letter only."
+    chat = [{"role": "user", "content": [{"type": "text", "text": prompt_text}]}]
+    rendered = processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+    ids = processor.tokenizer.encode(rendered, add_special_tokens=False)
+    if not ids:
+        ids = [0]
+    t_ids = torch.tensor([ids], dtype=torch.long)
+    return {"input_ids": t_ids, "attention_mask": torch.ones_like(t_ids)}
+
+
+def _resolve_prior_inputs(item, wrapper):
+    """Return pre-tokenized text-only prompt inputs (with post-vision fallback for synthetic tests)."""
+    prior_inp = item.get("prior_inputs")
+    if prior_inp is not None:
+        return prior_inp
+    ids_1d = item["inputs"]["input_ids"][0]
+    t_len = int(item["target_1d"].shape[0]) if (item.get("is_think") and item.get("target_1d") is not None) else 0
+    end_pos = max(1, int(ids_1d.shape[0]) - t_len)
+    ve_matches = (ids_1d[:end_pos] == int(wrapper.vision_end_id)).nonzero(as_tuple=False)
+    start_pos = int(ve_matches[-1].item()) + 1 if ve_matches.numel() > 0 else 0
+    if start_pos >= end_pos:
+        start_pos = max(0, end_pos - 1)
+    sliced = ids_1d[start_pos:end_pos].unsqueeze(0)
+    return {"input_ids": sliced, "attention_mask": torch.ones_like(sliced)}
+
+
 def preprocess_record_mcqs(
     processor,
     record,
@@ -306,6 +335,7 @@ def preprocess_record_mcqs(
                     inp[key] = torch.cat([inp[key], inp[key].new_zeros(target_t.shape)], dim=1)
             target_1d = target_t[0]
 
+        prior_inp = encode_text_only_mcq(processor, mcq) if not for_generation else None
         items.append({
             "mcq_idx": idx,
             "record": record,
@@ -319,6 +349,7 @@ def preprocess_record_mcqs(
             "target_1d": target_1d,
             "ans_idx": int(ans_idx),
             "inputs": inp,
+            "prior_inputs": prior_inp,
         })
     return items
 
@@ -376,6 +407,7 @@ def prepare_training_job(
     placeholder_id,
     teacher_mode="visual_semantic",
     num_slots=1,
+    include_full_query=False,
     letter_ids=None,
     allow_prefix_cache=True,
 ):
@@ -389,6 +421,7 @@ def prepare_training_job(
             placeholder_id,
             teacher_mode=teacher_mode,
             num_slots=int(num_slots),
+            include_full_query=bool(include_full_query),
             device="cpu",
         )
         if build_t_inp
@@ -444,6 +477,7 @@ def format_step_line(step, total_steps, epoch, total_epochs, log_row, task_acc, 
     acc_str = " ".join(parts)
     anti_str = (
         f"kl={log_row.get('kl_loss', 0.0):.3f}"
+        + (f", pkl={log_row['prior_kl_loss']:.3f}" if log_row.get("prior_kl_loss", 0.0) > 0 else "")
         + (f", anti={log_row['anti_loss']:.3f}" if log_row.get("anti_loss", 0.0) > 0 else "")
         + f" | erank={log_row.get('erank', 0.0):.1f}"
     )
@@ -544,12 +578,21 @@ def options():
     parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=True,
                         help="Symmetric Query<->Ref Layer-0 cross-attention residuals")
     parser.add_argument("--no-bidirectional-l0", dest="bidirectional_l0", action="store_false")
-    parser.add_argument("--prompt-cross-attn", dest="prompt_cross_attn", action="store_true", default=True,
-                        help="Cross-attend Layer-4 registers to user prompt tokens (zero task/class assumptions)")
+    parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=True,
+                        help="2D geometry-aware FlashAttention displacement + compositional moment residuals at L0")
+    parser.add_argument("--no-spatial-l0", dest="spatial_l0", action="store_false")
+    parser.add_argument("--query-readout", dest="query_readout", action="store_true", default=True,
+                        help="Post-ODE conflict-free latent query-option verification readout at Layer l")
+    parser.add_argument("--no-query-readout", dest="query_readout", action="store_false")
+    parser.add_argument("--multi-scale-teacher", dest="multi_scale_teacher", action="store_true", default=True,
+                        help="Provide both full query image and zoomed crop to frozen Teacher R* to preserve defect scale")
+    parser.add_argument("--no-multi-scale-teacher", dest="multi_scale_teacher", action="store_false")
+    parser.add_argument("--prompt-cross-attn", dest="prompt_cross_attn", action="store_true", default=False,
+                        help="Optional in-ODE prompt cross-attn (default False; post-ODE --query-readout avoids R* conflict)")
     parser.add_argument("--no-prompt-cross-attn", dest="prompt_cross_attn", action="store_false")
-    parser.add_argument("--saliency-topk", type=int, default=128,
-                        help="Multi-scale registers: K/2 global + K/2 top-K high-residual local patches (0=off)")
-    parser.add_argument("--condition-on-question", dest="condition_on_question", action="store_true", default=True)
+    parser.add_argument("--saliency-topk", type=int, default=0,
+                        help="Optional hard Top-K patch mask (default 0=off to avoid truncating large anomalies)")
+    parser.add_argument("--condition-on-question", dest="condition_on_question", action="store_true", default=False)
     parser.add_argument("--no-condition-on-question", dest="condition_on_question", action="store_false")
     parser.add_argument("--use-gate", dest="use_gate", action="store_true", default=False)
     parser.add_argument("--no-gate", dest="use_gate", action="store_false")
@@ -566,26 +609,31 @@ def options():
     parser.add_argument("--lora-start-layer", type=int, default=5)
     parser.add_argument("--lora-lr", type=float, default=3e-5)
 
-    # Pure continuous latent reasoning default (0.0 = 100% latent reasoning in Layer-4 registers)
-    parser.add_argument("--think-prob", type=float, default=0.0,
-                        help="Probability of <think> text supervision (0.0 = pure latent register reasoning)")
+    # Auxiliary training-time evidence grounding (0.35 keeps dense semantic gradients; 100% Direct eval!)
+    parser.add_argument("--think-prob", type=float, default=0.35,
+                        help="Training-only auxiliary <think> evidence supervision prob (eval stays 1-token Direct)")
     parser.add_argument("--lambda-ev", type=float, default=0.35,
                         help="Weight on <think> rationale CE when think-prob > 0")
     parser.add_argument("--val-think-images", type=int, default=0,
-                        help="Stratified val images for Thinking evaluation (0 when Direct-only)")
+                        help="Stratified val images for Thinking evaluation (0 = skip slow Thinking val)")
 
-    # Universal objective (zero per-task weights, zero per-class rules, universal KL trust-region + Focal CE)
+    # Universal Language-Prior Invariant Objective (zero per-task weights, zero per-class rules)
     parser.add_argument("--uniform-loss", dest="uniform_loss", action="store_true", default=True,
-                        help="Identical unit loss weight (1.0) across all tasks and classes")
+                        help="Identical unit task weight (1.0) across all 7 tasks")
     parser.add_argument("--no-uniform-loss", dest="uniform_loss", action="store_false")
+    parser.add_argument("--balance-ad-prior", dest="balance_ad_prior", action="store_true", default=True,
+                        help="Normalize empirical normal:defective dataset count to 50:50 expected binary weight (mean=1.0)")
+    parser.add_argument("--no-balance-ad-prior", dest="balance_ad_prior", action="store_false")
     parser.add_argument("--universal-kl", dest="universal_kl", action="store_true", default=True,
-                        help="Apply pretrained trust-region KL(p_base || p_theta) uniformly across ALL samples")
+                        help="Apply gentle visual-context KL(p_base || p_theta) uniformly across all samples")
     parser.add_argument("--no-universal-kl", dest="universal_kl", action="store_false")
-    parser.add_argument("--focal-gamma", type=float, default=0.75,
-                        help="Universal self-paced Focal CE exponent (1 - p_t)^gamma across all samples (0=CE)")
+    parser.add_argument("--focal-gamma", type=float, default=0.0,
+                        help="Optional Focal CE exponent (0.0 = full-gradient Cross-Entropy)")
     parser.add_argument("--lambda-align", type=float, default=1.0)
-    parser.add_argument("--lambda-kl", type=float, default=0.20,
-                        help="Universal trust-region KL weight against frozen pretrained backbone")
+    parser.add_argument("--lambda-prior-kl", type=float, default=0.50,
+                        help="Null-Visual Language-Prior KL(p_base(.|empty,Q) || p_theta(.|empty,Q)) across all MCQs")
+    parser.add_argument("--lambda-kl", type=float, default=0.08,
+                        help="Gentle visual-context trust-region KL weight against frozen pretrained backbone")
     parser.add_argument("--lambda-gate", type=float, default=0.0)
     parser.add_argument("--lambda-null", type=float, default=0.0)
     parser.add_argument("--lambda-ortho", type=float, default=0.0)
@@ -625,6 +673,9 @@ def options():
     if args.v1_compat:
         args.use_l0_comparison = False
         args.bidirectional_l0 = False
+        args.spatial_l0 = False
+        args.query_readout = False
+        args.multi_scale_teacher = False
         args.prompt_cross_attn = False
         args.saliency_topk = 0
         args.condition_on_question = False
@@ -634,8 +685,10 @@ def options():
         args.lora_r = 0
         args.think_prob = 0.0
         args.uniform_loss = True
+        args.balance_ad_prior = False
         args.universal_kl = False
         args.focal_gamma = 0.0
+        args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.0
         args.lambda_gate = 0.0
         args.lambda_null = 0.0
@@ -645,6 +698,9 @@ def options():
     elif args.v2_compat:
         args.use_l0_comparison = False
         args.bidirectional_l0 = False
+        args.spatial_l0 = False
+        args.query_readout = False
+        args.multi_scale_teacher = False
         args.prompt_cross_attn = False
         args.saliency_topk = 0
         args.condition_on_question = True
@@ -654,8 +710,10 @@ def options():
         args.lora_r = 0
         args.think_prob = 0.0
         args.uniform_loss = True
+        args.balance_ad_prior = False
         args.universal_kl = False
         args.focal_gamma = 0.0
+        args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.5
         args.lambda_gate = 0.15
         args.lambda_null = 0.15
@@ -665,6 +723,9 @@ def options():
     elif args.v3_compat:
         args.use_l0_comparison = True
         args.bidirectional_l0 = False
+        args.spatial_l0 = False
+        args.query_readout = False
+        args.multi_scale_teacher = False
         args.prompt_cross_attn = False
         args.saliency_topk = 0
         args.condition_on_question = False
@@ -674,8 +735,10 @@ def options():
         args.think_prob = 0.60
         args.val_think_images = 72
         args.uniform_loss = False
+        args.balance_ad_prior = True
         args.universal_kl = False
         args.focal_gamma = 0.0
+        args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
 
     if args.prompt_cross_attn:
@@ -684,7 +747,14 @@ def options():
     if args.out is None:
         tag = f"{args.mode}-L{args.layer_idx}-K{args.num_registers}"
         if args.use_l0_comparison:
-            tag += "-BiL0" if args.bidirectional_l0 else "-L0C"
+            if args.spatial_l0 and args.bidirectional_l0:
+                tag += "-GeoL0"
+            elif args.bidirectional_l0:
+                tag += "-BiL0"
+            else:
+                tag += "-L0C"
+        if args.query_readout:
+            tag += "-QRead"
         if args.prompt_cross_attn:
             tag += f"-PK{args.saliency_topk}" if args.saliency_topk > 0 else "-PAttn"
         elif args.saliency_topk > 0:
@@ -1180,14 +1250,17 @@ def backward_micro_batch(
     anti_loss_img_sum = 0.0
     kl_loss_sum = 0.0
     kl_count = 0
+    prior_kl_loss_sum = 0.0
+    prior_kl_count = 0
     t_norm_img_sum = 0.0
     eranks, slot_coss, gate_defs, gate_objs = [], [], [], []
     correct_counts = Counter()
     total_counts = Counter()
+    has_trainable_base = any(p.requires_grad for p in wrapper.base_model.parameters())
 
     def _exec_subbatch(sub_items):
         nonlocal qa_loss_w_sum, qa_weight_sum, align_loss_img_sum, anti_loss_img_sum
-        nonlocal kl_loss_sum, kl_count, t_norm_img_sum
+        nonlocal kl_loss_sum, kl_count, prior_kl_loss_sum, prior_kl_count, t_norm_img_sum
 
         if not sub_items:
             return
@@ -1222,15 +1295,19 @@ def backward_micro_batch(
             t_target_b = t_weights_b = t_time_b = None
 
         lam_kl = float(getattr(args, "lambda_kl", 0.0))
+        lam_prior_kl = float(getattr(args, "lambda_prior_kl", 0.0))
         universal_kl = bool(getattr(args, "universal_kl", False))
         uniform_loss = bool(getattr(args, "uniform_loss", False))
+        balance_ad_prior = bool(getattr(args, "balance_ad_prior", False))
         focal_gamma = float(getattr(args, "focal_gamma", 0.0))
+        ad_def_weight = float(getattr(args, "_ad_def_weight", 1.0))
 
         kl_indices = (
             list(range(len(sub_items)))
             if (universal_kl and lam_kl > 0.0)
             else ([b for b, it in enumerate(sub_items) if it["is_obj_task"]] if lam_kl > 0.0 else [])
         )
+        run_prior_kl = (lam_prior_kl > 0.0) and has_trainable_base
         target_lengths_b = [
             int(it["target_1d"].shape[0]) if (it["is_think"] and it["target_1d"] is not None) else 0
             for it in sub_items
@@ -1239,19 +1316,10 @@ def backward_micro_batch(
         if len(sub_items) > 1:
             grad_backup = [p.grad.detach().clone() if p.grad is not None else None for p in trainable_params]
 
-        out = ctx = oa_gpu = base_oa_logits = sub_loss = delta_all = gate_all = None
+        out = ctx = oa_gpu = base_oa_logits = prior_gpu = base_prior_logits = curr_prior_logits = None
+        sub_loss = delta_all = gate_all = None
         oom_hit = False
         try:
-            out, ctx, _ = wrapper.forward_with_registers(
-                batch_gpu,
-                teacher_target=t_target_b,
-                teacher_weights=t_weights_b,
-                teacher_t=t_time_b,
-                target_lengths=target_lengths_b,
-                use_cache=False,
-                logits_to_keep=max_keep,
-            )
-
             base_oa_logits = None
             if kl_indices:
                 if len(kl_indices) == len(sub_items):
@@ -1265,6 +1333,26 @@ def backward_micro_batch(
                     with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
                         base_oa_logits = wrapper.base_model(**oa_gpu, use_cache=False, logits_to_keep=oa_keep).logits
 
+            if run_prior_kl:
+                prior_wrapped = [{"inputs": _resolve_prior_inputs(it, wrapper)} for it in sub_items]
+                prior_cpu = collate_left_padded(prior_wrapped, pad_token_id)
+                prior_gpu = {k: v.to(device, non_blocking=True) for k, v in prior_cpu.items()}
+                with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
+                    base_prior_logits = wrapper.base_model(**prior_gpu, use_cache=False, logits_to_keep=1).logits[:, -1, :].float()
+
+            out, ctx, _ = wrapper.forward_with_registers(
+                batch_gpu,
+                teacher_target=t_target_b,
+                teacher_weights=t_weights_b,
+                teacher_t=t_time_b,
+                target_lengths=target_lengths_b,
+                use_cache=False,
+                logits_to_keep=max_keep,
+            )
+
+            if run_prior_kl:
+                curr_prior_logits = wrapper.base_model(**prior_gpu, use_cache=False, logits_to_keep=1).logits[:, -1, :].float()
+
             oa_pos_map = {b: j for j, b in enumerate(kl_indices)}
             sub_loss = out.logits.new_zeros((), dtype=torch.float32)
 
@@ -1274,6 +1362,8 @@ def backward_micro_batch(
             local_anti = 0.0
             local_kl_sum = 0.0
             local_kl_cnt = 0
+            local_prior_kl_sum = 0.0
+            local_prior_kl_cnt = 0
             local_tnorm_sum = 0.0
             local_eranks, local_scoss, local_gdefs, local_gobjs = [], [], [], []
             local_correct = Counter()
@@ -1288,6 +1378,8 @@ def backward_micro_batch(
                 is_def = it["is_defective"]
                 if uniform_loss:
                     w_task = 1.0
+                    if balance_ad_prior and task == "Anomaly Detection":
+                        w_task = float(ad_def_weight) if is_def else float(ad_norm_weight)
                 else:
                     w_task = float(LEGACY_V3_TASK_WEIGHTS.get(task, 1.0))
                     if task == "Anomaly Detection" and not is_def:
@@ -1341,6 +1433,16 @@ def backward_micro_batch(
                     local_kl_sum += float(kl_b.detach().item())
                     local_kl_cnt += 1
 
+                if run_prior_kl and base_prior_logits is not None and curr_prior_logits is not None:
+                    pkl_b = F.kl_div(
+                        F.log_softmax(curr_prior_logits[b : b + 1], dim=-1),
+                        F.softmax(base_prior_logits[b : b + 1], dim=-1),
+                        reduction="batchmean",
+                    )
+                    sub_loss = sub_loss + (lam_prior_kl / qa_scale) * pkl_b
+                    local_prior_kl_sum += float(pkl_b.detach().item())
+                    local_prior_kl_cnt += 1
+
                 if it["is_first_of_rec"]:
                     delta_b = delta_all[b : b + 1] if delta_all is not None else None
                     if delta_b is not None:
@@ -1385,6 +1487,7 @@ def backward_micro_batch(
         # multi-GB intermediate layer activations before allocating the split sub-batches!
         if oom_hit:
             out = ctx = batch_gpu = oa_gpu = base_oa_logits = sub_loss = delta_all = gate_all = None
+            prior_gpu = base_prior_logits = curr_prior_logits = None
             t_target_b = t_weights_b = t_time_b = grad_backup = None
             gc.collect()
             if torch.cuda.is_available():
@@ -1409,6 +1512,8 @@ def backward_micro_batch(
         anti_loss_img_sum += local_anti
         kl_loss_sum += local_kl_sum
         kl_count += local_kl_cnt
+        prior_kl_loss_sum += local_prior_kl_sum
+        prior_kl_count += local_prior_kl_cnt
         t_norm_img_sum += local_tnorm_sum
         eranks.extend(local_eranks)
         slot_coss.extend(local_scoss)
@@ -1443,14 +1548,23 @@ def backward_micro_batch(
     mean_qa = qa_loss_w_sum / max(1e-6, qa_weight_sum)
     mean_align = align_loss_img_sum / max(1, n_teacher_imgs) if n_teacher_imgs > 0 else 0.0
     mean_kl = kl_loss_sum / max(1, kl_count)
+    mean_prior_kl = prior_kl_loss_sum / max(1, prior_kl_count)
+    lam_prior_val = float(getattr(args, "lambda_prior_kl", 0.0))
     mean_anti = anti_loss_img_sum / max(1, n_images)
-    total_per_img = mean_qa + args.lambda_align * mean_align + args.lambda_kl * mean_kl + mean_anti
+    total_per_img = (
+        mean_qa
+        + args.lambda_align * mean_align
+        + args.lambda_kl * mean_kl
+        + lam_prior_val * mean_prior_kl
+        + mean_anti
+    )
     return dict(
         n_images=n_images,
         loss_sum=total_per_img * n_images,
         qa_loss_sum=mean_qa * n_images,
         align_loss_sum=mean_align * n_images,
         kl_loss_sum=mean_kl * n_images,
+        prior_kl_loss_sum=mean_prior_kl * n_images,
         anti_loss_sum=anti_loss_img_sum,
         transport_norm_sum=t_norm_img_sum,
         eranks=eranks,
@@ -1577,7 +1691,11 @@ def run(args):
     train_rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     val_subset = select_eval_subset(val_rows, args.val_max_images)
-    think_val_subset = select_eval_subset(val_rows, args.val_think_images) if args.think_prob > 0.0 else []
+    think_val_subset = (
+        select_eval_subset(val_rows, args.val_think_images)
+        if (args.think_prob > 0.0 and args.val_think_images > 0)
+        else []
+    )
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise ValueError("Requires one CUDA GPU with bfloat16 support")
@@ -1709,6 +1827,8 @@ def run(args):
             num_slots=args.num_slots,
             use_l0_comparison=args.use_l0_comparison,
             bidirectional_l0=args.bidirectional_l0,
+            spatial_l0=args.spatial_l0,
+            query_readout=args.query_readout,
             prompt_cross_attn=args.prompt_cross_attn,
             saliency_topk=args.saliency_topk,
             placeholder_token_id=placeholder_id,
@@ -1753,7 +1873,17 @@ def run(args):
     n_def_total = sum(bool(r["defective"]) for r in train_rows)
     n_phys = sum(r["defective"] and r.get("anomaly_regime", "physical") != "logical" for r in train_rows)
     n_logi = sum(r.get("anomaly_regime") == "logical" for r in train_rows)
-    ad_norm_weight = 1.0 if args.uniform_loss else ((float(n_def_total) / float(max(1, n_norm))) if n_norm > 0 else 1.0)
+    if args.uniform_loss:
+        if args.balance_ad_prior and n_norm > 0 and n_def_total > 0:
+            n_tot_ad = float(n_norm + n_def_total)
+            ad_norm_weight = 0.5 * n_tot_ad / float(n_norm)
+            args._ad_def_weight = 0.5 * n_tot_ad / float(n_def_total)
+        else:
+            ad_norm_weight = 1.0
+            args._ad_def_weight = 1.0
+    else:
+        ad_norm_weight = (float(n_def_total) / float(max(1, n_norm))) if n_norm > 0 else 1.0
+        args._ad_def_weight = 1.0
     backbone_desc = (
         f"backbone 100% frozen"
         if n_lora == 0
@@ -1763,15 +1893,15 @@ def run(args):
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
         f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | "
-        f"L0_CrossAttn={args.use_l0_comparison} (bidir={args.bidirectional_l0}) | "
-        f"PromptAttn={args.prompt_cross_attn} | MultiScaleTopK={args.saliency_topk} | "
+        f"L0_CrossAttn={args.use_l0_comparison} (bidir={args.bidirectional_l0}, spatial2d={args.spatial_l0}) | "
+        f"QueryReadout={args.query_readout} | MultiScaleR*={args.multi_scale_teacher} | "
         f"think_prob={args.think_prob:.2f} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
     print(
-        f"  Losses : uniform_weight={args.uniform_loss} (w=1.0 all tasks/classes) | "
-        f"focal_gamma={args.focal_gamma} | align={args.lambda_align} | "
-        f"universal_kl={args.universal_kl} (beta={args.lambda_kl})",
+        f"  Losses : uniform_tasks={args.uniform_loss} (AD_50:50={args.balance_ad_prior}) | "
+        f"prior_kl={args.lambda_prior_kl} | vis_kl={args.lambda_kl} (univ={args.universal_kl}) | "
+        f"align={args.lambda_align} | focal_gamma={args.focal_gamma}",
         flush=True,
     )
     print(
@@ -1880,6 +2010,7 @@ def run(args):
             placeholder_id=placeholder_id,
             teacher_mode=args.teacher_mode,
             num_slots=int(args.num_slots),
+            include_full_query=bool(args.multi_scale_teacher),
             letter_ids=letter_ids,
             allow_prefix_cache=allow_prefix_cache,
         )
@@ -1959,6 +2090,7 @@ def run(args):
                 accum_stats["qa_loss"] += st["qa_loss_sum"]
                 accum_stats["align_loss"] += st["align_loss_sum"]
                 accum_stats["kl_loss"] += st["kl_loss_sum"]
+                accum_stats["prior_kl_loss"] += st.get("prior_kl_loss_sum", 0.0)
                 accum_stats["anti_loss"] += st["anti_loss_sum"]
                 accum_stats["transport_norm"] += st["transport_norm_sum"]
                 for v_er in st["eranks"]:
@@ -2004,6 +2136,7 @@ def run(args):
                         qa_loss=accum_stats["qa_loss"] / accum_count,
                         align_loss=accum_stats["align_loss"] / accum_count,
                         kl_loss=accum_stats["kl_loss"] / accum_count,
+                        prior_kl_loss=accum_stats["prior_kl_loss"] / accum_count,
                         anti_loss=accum_stats["anti_loss"] / accum_count,
                         transport_norm=accum_stats["transport_norm"] / accum_count,
                         erank=accum_stats["erank"] / max(1, accum_counts["erank"]),

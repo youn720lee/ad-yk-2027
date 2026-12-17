@@ -210,17 +210,61 @@ def _pool_role_visual_summary(vis_encoded, vis_roles=None, vis_mask=None):
     return q_mean, vis_diff
 
 
+def _normalized_2d_coords(n_tok, grid_hw=None, device=None):
+    """Build normalized 2D patch coordinates (u, v) in [-1, 1]^2 for a visual span of length n_tok."""
+    n_tok = int(n_tok)
+    if n_tok <= 0:
+        return torch.zeros((0, 2), device=device, dtype=torch.float32)
+    if (
+        grid_hw is not None
+        and len(grid_hw) == 2
+        and int(grid_hw[0]) > 0
+        and int(grid_hw[1]) > 0
+        and int(grid_hw[0]) * int(grid_hw[1]) == n_tok
+    ):
+        gh, gw = int(grid_hw[0]), int(grid_hw[1])
+    else:
+        gh = max(1, int(round(math.sqrt(n_tok))))
+        gw = max(1, math.ceil(n_tok / gh))
+    ys = (2.0 * torch.arange(gh, device=device, dtype=torch.float32) + 1.0) / float(gh) - 1.0
+    xs = (2.0 * torch.arange(gw, device=device, dtype=torch.float32) + 1.0) / float(gw) - 1.0
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    return torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)[:n_tok]
+
+
+def _resolve_span_grid_hw(thw_row, n_tok):
+    """Infer exact merged LLM visual token (H, W) grid from Qwen3-VL image_grid_thw = [T, H_g, W_g]."""
+    if thw_row is None or int(n_tok) <= 0:
+        return None
+    t_g, h_g, w_g = int(thw_row[0]), int(thw_row[1]), int(thw_row[2])
+    if t_g != 1 or h_g <= 0 or w_g <= 0:
+        return None
+    raw_patches = h_g * w_g
+    ratio = raw_patches / float(n_tok)
+    merge = max(1, int(round(math.sqrt(max(1.0, ratio)))))
+    if (h_g % merge == 0) and (w_g % merge == 0):
+        gh, gw = h_g // merge, w_g // merge
+        if gh * gw == int(n_tok):
+            return (gh, gw)
+    return None
+
+
 class CrossImageComparisonBlock(nn.Module):
     """Trainable L0 post-ViT Cross-Image Comparison Attention (O(N) Flash/SDPA memory).
 
-    Supports both legacy unidirectional (`Query - Attn(Query, Ref)`) and symmetric
-    bidirectional (`Query <-> Ref`) cross-image residual alignment:
-      - `Query - Attn(Query, Ref)` captures added or altered local structure on Query.
-      - `Ref - Attn(Ref, Query)` captures missing or displaced structure relative to Reference.
+    Supports legacy unidirectional (`Query - Attn(Query, Ref)`), symmetric bidirectional
+    (`Query <-> Ref`), and 2D geometry-aware alignment (`spatial_geom=True`):
+      1. Mean-centered bidirectional appearance residuals (`D - mean(D)`): cancels global
+         pose/illumination floor on multi-view normal images while sharpening local defects.
+      2. Translation-invariant 2D spatial displacement residuals (`Delta_p - mean(Delta_p)`):
+         computed in O(N) inside the same FlashAttention value tensor (`head_dim = app + 2`),
+         capturing misaligned, opened, deformed, or misplaced components with intact textures.
+      3. Global compositional moment shift (`Delta_mu, Delta_sigma`): captures component count
+         and proportion mismatches (missing/extra parts).
     Cleanly outputs 0 when no reference image is present (single-image VISION samples).
     """
 
-    def __init__(self, hidden_size, out_dim, cmp_dim=512, num_heads=8, bidirectional=False):
+    def __init__(self, hidden_size, out_dim, cmp_dim=512, num_heads=8, bidirectional=False, spatial_geom=False):
         super().__init__()
         if cmp_dim % num_heads != 0:
             raise ValueError(f"cmp_dim ({cmp_dim}) must be divisible by num_heads ({num_heads})")
@@ -228,13 +272,34 @@ class CrossImageComparisonBlock(nn.Module):
         self.num_heads = int(num_heads)
         self.head_dim = self.cmp_dim // self.num_heads
         self.bidirectional = bool(bidirectional)
+        self.spatial_geom = bool(spatial_geom)
+        if self.spatial_geom and self.head_dim < 4:
+            raise ValueError(f"spatial_geom requires head_dim >= 4, got {self.head_dim}")
 
         self.norm = RMSNorm(hidden_size)
         self.q_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
         self.k_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+
+        if self.spatial_geom:
+            self.app_head_dim = self.head_dim - 2
+            self.app_dim = self.num_heads * self.app_head_dim
+            self.comp_dim = min(32, self.cmp_dim)
+            self.v_proj = nn.Linear(hidden_size, self.app_dim, bias=False)
+            self.pos_qk = nn.Linear(2, self.cmp_dim, bias=False)
+            nn.init.normal_(self.pos_qk.weight, mean=0.0, std=0.02)
+            self.comp_proj = nn.Linear(2 * self.app_dim, self.comp_dim, bias=False)
+            fuse_in_dim = 2 * self.cmp_dim + self.comp_dim
+        else:
+            self.app_head_dim = self.head_dim
+            self.app_dim = self.cmp_dim
+            self.comp_dim = 0
+            self.v_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+            self.pos_qk = None
+            self.comp_proj = None
+            fuse_in_dim = 2 * self.cmp_dim
+
         self.fuse = nn.Sequential(
-            nn.Linear(2 * self.cmp_dim, self.cmp_dim),
+            nn.Linear(fuse_in_dim, self.cmp_dim),
             nn.SiLU(),
         )
         self.out_proj = nn.Linear(self.cmp_dim, out_dim, bias=False)
@@ -243,7 +308,7 @@ class CrossImageComparisonBlock(nn.Module):
 
         if self.bidirectional:
             self.fuse_ref = nn.Sequential(
-                nn.Linear(2 * self.cmp_dim, self.cmp_dim),
+                nn.Linear(fuse_in_dim, self.cmp_dim),
                 nn.SiLU(),
             )
             self.out_proj_ref = nn.Linear(self.cmp_dim, out_dim, bias=False)
@@ -252,7 +317,7 @@ class CrossImageComparisonBlock(nn.Module):
             self.fuse_ref = None
             self.out_proj_ref = None
 
-    def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None):
+    def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None):
         bsz, max_v, _ = h_vis_l0.shape
         device = h_vis_l0.device
         out = torch.zeros((bsz, max_v, self.out_proj.out_features), device=device, dtype=torch.float32)
@@ -273,34 +338,98 @@ class CrossImageComparisonBlock(nn.Module):
             hr = h0[b, r_idx]  # [N_r, D]
             nq, nr = hq.shape[0], hr.shape[0]
 
-            qq = self.q_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-            kr = self.k_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
-            vr_2d = self.v_proj(hr)
-            vr = vr_2d.view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
-            matched_r = F.scaled_dot_product_attention(qq, kr, vr)
-            matched_r = matched_r.transpose(1, 2).contiguous().view(nq, self.cmp_dim)
+            if not self.spatial_geom:
+                qq = self.q_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                kr = self.k_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                vr_2d = self.v_proj(hr)
+                vr = vr_2d.view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                matched_r = F.scaled_dot_product_attention(qq, kr, vr)
+                matched_r = matched_r.transpose(1, 2).contiguous().view(nq, self.cmp_dim)
 
-            vq_2d = self.v_proj(hq)
-            diff_q = vq_2d - matched_r
-            sal[b, q_idx] = diff_q.detach().norm(dim=-1)
-            feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
+                vq_2d = self.v_proj(hq)
+                diff_q = vq_2d - matched_r
+                sal[b, q_idx] = diff_q.detach().norm(dim=-1)
+                feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
+                out[b, q_idx] = self.out_proj(feat_q)
+
+                if self.bidirectional and self.fuse_ref is not None and self.out_proj_ref is not None:
+                    qr = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                    kq = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                    vq = vq_2d.view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                    matched_q = F.scaled_dot_product_attention(qr, kq, vq)
+                    matched_q = matched_q.transpose(1, 2).contiguous().view(nr, self.cmp_dim)
+
+                    diff_r = vr_2d - matched_q
+                    sal[b, r_idx] = diff_r.detach().norm(dim=-1)
+                    feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs()], dim=-1))
+                    out[b, r_idx] = self.out_proj_ref(feat_r)
+                continue
+
+            g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
+            q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
+            r_hw = g_info.get("ref") if isinstance(g_info, dict) else None
+            pq = _normalized_2d_coords(nq, grid_hw=q_hw, device=device)  # [N_q, 2]
+            pr = _normalized_2d_coords(nr, grid_hw=r_hw, device=device)  # [N_r, 2]
+
+            pos_q = self.pos_qk(pq)
+            pos_r = self.pos_qk(pr)
+            qq = (self.q_proj(hq) + pos_q).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+            kr = (self.k_proj(hr) + pos_r).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+
+            vq_2d = self.v_proj(hq)  # [N_q, app_dim]
+            vr_2d = self.v_proj(hr)  # [N_r, app_dim]
+            pr_heads = pr.view(1, 1, nr, 2).expand(1, self.num_heads, nr, 2)
+            vr_aug = torch.cat(
+                [vr_2d.view(1, nr, self.num_heads, self.app_head_dim).transpose(1, 2), pr_heads],
+                dim=-1,
+            )  # [1, H, N_r, head_dim]
+            out_qr = F.scaled_dot_product_attention(qq, kr, vr_aug).transpose(1, 2).contiguous()  # [1, N_q, H, head_dim]
+            matched_r = out_qr[0, :, :, : self.app_head_dim].reshape(nq, self.app_dim)
+            matched_pr = out_qr[0, :, :, self.app_head_dim :]  # [N_q, H, 2]
+
+            raw_diff_q = vq_2d - matched_r
+            diff_q = raw_diff_q - raw_diff_q.mean(dim=0, keepdim=True)
+            raw_disp_q = (pq.unsqueeze(1) - matched_pr).reshape(nq, 2 * self.num_heads)
+            disp_q = raw_disp_q - raw_disp_q.mean(dim=0, keepdim=True)
+
+            # Global compositional moment shift (mean + std difference across the whole object)
+            mu_diff = vq_2d.mean(dim=0) - vr_2d.mean(dim=0)
+            std_q = (vq_2d - vq_2d.mean(dim=0, keepdim=True)).pow(2).mean(dim=0).add(1e-6).sqrt()
+            std_r = (vr_2d - vr_2d.mean(dim=0, keepdim=True)).pow(2).mean(dim=0).add(1e-6).sqrt()
+            comp_vec = self.comp_proj(torch.cat([mu_diff, std_q - std_r], dim=-1))  # [comp_dim]
+            comp_q = comp_vec.unsqueeze(0).expand(nq, -1)
+
+            sal[b, q_idx] = (diff_q.detach().pow(2).sum(dim=-1) + disp_q.detach().pow(2).sum(dim=-1)).sqrt()
+            feat_q = self.fuse(torch.cat([diff_q, diff_q.abs(), disp_q, disp_q.abs(), comp_q], dim=-1))
             out[b, q_idx] = self.out_proj(feat_q)
 
             if self.bidirectional and self.fuse_ref is not None and self.out_proj_ref is not None:
-                qr = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
-                kq = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-                vq = vq_2d.view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-                matched_q = F.scaled_dot_product_attention(qr, kq, vq)
-                matched_q = matched_q.transpose(1, 2).contiguous().view(nr, self.cmp_dim)
+                qr = (self.q_proj(hr) + pos_r).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                kq = (self.k_proj(hq) + pos_q).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                pq_heads = pq.view(1, 1, nq, 2).expand(1, self.num_heads, nq, 2)
+                vq_aug = torch.cat(
+                    [vq_2d.view(1, nq, self.num_heads, self.app_head_dim).transpose(1, 2), pq_heads],
+                    dim=-1,
+                )
+                out_rq = F.scaled_dot_product_attention(qr, kq, vq_aug).transpose(1, 2).contiguous()
+                matched_q = out_rq[0, :, :, : self.app_head_dim].reshape(nr, self.app_dim)
+                matched_pq = out_rq[0, :, :, self.app_head_dim :]
 
-                diff_r = vr_2d - matched_q
-                sal[b, r_idx] = diff_r.detach().norm(dim=-1)
-                feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs()], dim=-1))
+                raw_diff_r = vr_2d - matched_q
+                diff_r = raw_diff_r - raw_diff_r.mean(dim=0, keepdim=True)
+                raw_disp_r = (pr.unsqueeze(1) - matched_pq).reshape(nr, 2 * self.num_heads)
+                disp_r = raw_disp_r - raw_disp_r.mean(dim=0, keepdim=True)
+                comp_r = (-comp_vec).unsqueeze(0).expand(nr, -1)
+
+                sal[b, r_idx] = (diff_r.detach().pow(2).sum(dim=-1) + disp_r.detach().pow(2).sum(dim=-1)).sqrt()
+                feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs(), disp_r, disp_r.abs(), comp_r], dim=-1))
                 out[b, r_idx] = self.out_proj_ref(feat_r)
         return out, sal
 
-    def forward(self, h_vis_l0, vis_roles=None, vis_mask=None):
-        out, _ = self.forward_with_saliency(h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask)
+    def forward(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None):
+        out, _ = self.forward_with_saliency(
+            h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
+        )
         return out
 
 
@@ -350,6 +479,7 @@ class RegisterVelocityNet(nn.Module):
         num_slots=1,
         use_l0_comparison=False,
         bidirectional_l0=False,
+        spatial_l0=False,
         prompt_cross_attn=False,
         saliency_topk=0,
     ):
@@ -365,6 +495,7 @@ class RegisterVelocityNet(nn.Module):
         self.num_slots = int(num_slots)
         self.use_l0_comparison = bool(use_l0_comparison)
         self.bidirectional_l0 = bool(bidirectional_l0)
+        self.spatial_l0 = bool(spatial_l0)
         self.saliency_topk = max(0, int(saliency_topk))
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
@@ -382,6 +513,7 @@ class RegisterVelocityNet(nn.Module):
                 cmp_dim=cmp_dim,
                 num_heads=cmp_heads,
                 bidirectional=self.bidirectional_l0,
+                spatial_geom=self.spatial_l0,
             )
         else:
             self.l0_compare = None
@@ -438,7 +570,7 @@ class RegisterVelocityNet(nn.Module):
         nn.init.zeros_(self.out_ada[1].bias)
         nn.init.zeros_(self.out_proj.weight)
 
-    def encode_visual_with_saliency(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None):
+    def encode_visual_with_saliency(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None, span_grids=None):
         if h_vis is None or h_vis.shape[1] == 0:
             return None, None
         v = self.vis_in(h_vis.float())
@@ -446,12 +578,16 @@ class RegisterVelocityNet(nn.Module):
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
         sal = None
         if self.use_l0_comparison and self.l0_compare is not None and h_vis_l0 is not None:
-            delta_l0, sal = self.l0_compare.forward_with_saliency(h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask)
+            delta_l0, sal = self.l0_compare.forward_with_saliency(
+                h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
+            )
             v = v + delta_l0
         return v, sal
 
-    def encode_visual(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None):
-        v, _ = self.encode_visual_with_saliency(h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask)
+    def encode_visual(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None, span_grids=None):
+        v, _ = self.encode_visual_with_saliency(
+            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+        )
         return v
 
     def encode_question_tokens(self, q_tokens):
@@ -621,6 +757,97 @@ class RegisterVelocityNet(nn.Module):
         )
 
 
+class LatentQueryReadout(nn.Module):
+    """Post-ODE conflict-free latent readout: transported registers verify prompt options against visual cues.
+
+    Decoupled from v_theta so Flow Matching (L_flow against image-level R*) has zero gradient conflict
+    with user-question conditioning, while performing 2-hop evidence-to-option verification in continuous
+    latent space before Layers 5..35 decode the answer token.
+    """
+
+    def __init__(self, hidden_size, flow_dim=1024, num_heads=8, mlp_ratio=2.0):
+        super().__init__()
+        if flow_dim % num_heads != 0:
+            raise ValueError(f"flow_dim ({flow_dim}) must be divisible by num_heads ({num_heads})")
+        self.flow_dim = int(flow_dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.flow_dim // self.num_heads
+
+        self.r_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, self.flow_dim, bias=False))
+        self.q_kv = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, 2 * self.flow_dim, bias=False))
+
+        self.norm_rq = RMSNorm(self.flow_dim)
+        self.rq_q = nn.Linear(self.flow_dim, self.flow_dim, bias=False)
+        self.rq_out = nn.Linear(self.flow_dim, self.flow_dim, bias=False)
+
+        self.norm_rv = RMSNorm(self.flow_dim)
+        self.norm_vis_kv = RMSNorm(self.flow_dim)
+        self.rv_q = nn.Linear(self.flow_dim, self.flow_dim, bias=False)
+        self.rv_kv = nn.Linear(self.flow_dim, 2 * self.flow_dim, bias=False)
+        self.rv_out = nn.Linear(self.flow_dim, self.flow_dim, bias=False)
+
+        self.norm_ffn = RMSNorm(self.flow_dim)
+        hid = int(self.flow_dim * mlp_ratio)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.flow_dim, hid, bias=False),
+            nn.SiLU(),
+            nn.Linear(hid, self.flow_dim, bias=False),
+        )
+        self.out_norm = RMSNorm(self.flow_dim)
+        self.out_proj = nn.Linear(self.flow_dim, hidden_size, bias=False)
+        # Exact zero initialization: Step 0 remains an exact identity matching Baseline
+        nn.init.zeros_(self.out_proj.weight)
+
+    def _mha(self, q, k, v, key_mask=None):
+        bsz, nq, _ = q.shape
+        nk = k.shape[1]
+        q = q.view(bsz, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, nk, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, nk, self.num_heads, self.head_dim).transpose(1, 2)
+        attn_mask = None
+        if key_mask is not None:
+            attn_mask = key_mask[:, None, None, :] if key_mask.ndim == 2 else key_mask[:, None, :, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        return out.transpose(1, 2).contiguous().view(bsz, nq, self.flow_dim)
+
+    def forward(self, r_transported, q_tokens, q_mask=None, vis_encoded=None, vis_mask=None):
+        if q_tokens is None or q_tokens.shape[1] == 0:
+            return torch.zeros_like(r_transported, dtype=torch.float32)
+        has_q = (
+            q_mask.any(dim=1)
+            if q_mask is not None
+            else torch.ones((r_transported.shape[0],), device=r_transported.device, dtype=torch.bool)
+        )
+        if not has_q.any():
+            return torch.zeros_like(r_transported, dtype=torch.float32)
+
+        safe_q_mask = q_mask.clone() if q_mask is not None else None
+        if safe_q_mask is not None and (~has_q).any():
+            safe_q_mask[~has_q, 0] = True
+
+        r = self.r_in(r_transported.float())
+        kq, vq = self.q_kv(q_tokens.float()).chunk(2, dim=-1)
+        r = r + self.rq_out(self._mha(self.rq_q(self.norm_rq(r)), kq, vq, key_mask=safe_q_mask))
+
+        if vis_encoded is not None and vis_encoded.shape[1] > 0:
+            has_v = (
+                vis_mask.any(dim=1)
+                if vis_mask is not None
+                else torch.ones((r.shape[0],), device=r.device, dtype=torch.bool)
+            )
+            if has_v.any():
+                safe_v_mask = vis_mask.clone() if vis_mask is not None else None
+                if safe_v_mask is not None and (~has_v).any():
+                    safe_v_mask[~has_v, 0] = True
+                kv, vv = self.rv_kv(self.norm_vis_kv(vis_encoded.float())).chunk(2, dim=-1)
+                v_delta = self.rv_out(self._mha(self.rv_q(self.norm_rv(r)), kv, vv, key_mask=safe_v_mask))
+                r = r + has_v.float()[:, None, None] * v_delta
+
+        r = r + self.ffn(self.norm_ffn(r))
+        delta = self.out_proj(self.out_norm(r))
+        return delta * has_q.float()[:, None, None]
+
+
 def compute_slot_orthogonality_loss(delta_r, num_slots=4):
     """Penalize off-diagonal cosine similarity between the M register slot centroids.
 
@@ -736,7 +963,7 @@ def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id
     if k < 1:
         raise ValueError("num_registers must be >= 1")
 
-    new_ids_list, new_mask_list, role_list, reg_slices = [], [], [], []
+    new_ids_list, new_mask_list, role_list, reg_slices, span_grids = [], [], [], [], []
     extra_seq_keys = [key for key in ("mm_token_type_ids", "token_type_ids") if key in inputs]
     new_extras = {key: [] for key in extra_seq_keys}
 
@@ -744,8 +971,25 @@ def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id
     if attn_mask is None:
         attn_mask = torch.ones_like(input_ids)
 
+    grid_thw = inputs.get("image_grid_thw")
+    grid_cursor = 0
+    n_grid_rows = int(grid_thw.shape[0]) if (torch.is_tensor(grid_thw) and grid_thw.ndim == 2) else 0
+
     for b in range(bsz):
         ins, roles = locate_visual_spans(input_ids[b], vision_start_id, vision_end_id, image_token_id)
+        n_ref_tok = sum(1 for r in roles if r == 1)
+        n_qry_tok = sum(1 for r in roles if r == 2)
+        ref_hw = qry_hw = None
+        if n_ref_tok > 0:
+            if grid_cursor < n_grid_rows:
+                ref_hw = _resolve_span_grid_hw(grid_thw[grid_cursor], n_ref_tok)
+            grid_cursor += 1
+        if n_qry_tok > 0:
+            if grid_cursor < n_grid_rows:
+                qry_hw = _resolve_span_grid_hw(grid_thw[grid_cursor], n_qry_tok)
+            grid_cursor += 1
+        span_grids.append({"ref": ref_hw, "qry": qry_hw})
+
         row_ids = torch.cat([input_ids[b, :ins], reg_ids, input_ids[b, ins:]], dim=0)
         row_mask = torch.cat([
             attn_mask[b, :ins],
@@ -777,6 +1021,7 @@ def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id
         num_registers=k,
         reg_slices=reg_slices,
         visual_roles=torch.stack(role_list, dim=0),
+        span_grids=span_grids,
     )
     return new_inputs, meta
 
@@ -985,6 +1230,8 @@ class FlowRegModule(nn.Module):
         num_slots=1,
         use_l0_comparison=False,
         bidirectional_l0=False,
+        spatial_l0=False,
+        query_readout=False,
         prompt_cross_attn=False,
         saliency_topk=0,
         placeholder_token_id=0,
@@ -1015,6 +1262,8 @@ class FlowRegModule(nn.Module):
             num_slots=int(num_slots),
             use_l0_comparison=bool(use_l0_comparison),
             bidirectional_l0=bool(bidirectional_l0),
+            spatial_l0=bool(spatial_l0),
+            query_readout=bool(query_readout),
             prompt_cross_attn=bool(prompt_cross_attn),
             saliency_topk=max(0, int(saliency_topk)),
             placeholder_token_id=int(placeholder_token_id),
@@ -1040,9 +1289,15 @@ class FlowRegModule(nn.Module):
                 num_slots=num_slots,
                 use_l0_comparison=use_l0_comparison,
                 bidirectional_l0=bidirectional_l0,
+                spatial_l0=spatial_l0,
                 prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
             )
+        )
+        self.query_readout = (
+            LatentQueryReadout(hidden_size=hidden_size, flow_dim=flow_dim, num_heads=num_heads)
+            if (mode != "oracle" and bool(query_readout))
+            else None
         )
 
     def save_pretrained(self, directory):
@@ -1062,6 +1317,8 @@ class FlowRegModule(nn.Module):
         cfg.setdefault("num_slots", 1)
         cfg.setdefault("use_l0_comparison", False)
         cfg.setdefault("bidirectional_l0", False)
+        cfg.setdefault("spatial_l0", False)
+        cfg.setdefault("query_readout", False)
         if "option_cross_attn" in cfg and "prompt_cross_attn" not in cfg:
             cfg["prompt_cross_attn"] = bool(cfg.pop("option_cross_attn"))
         cfg.setdefault("prompt_cross_attn", False)
@@ -1160,6 +1417,7 @@ def build_teacher_inputs(
     pad_token_id,
     teacher_mode="visual_semantic",
     num_slots=1,
+    include_full_query=False,
     device="cuda:0",
 ):
     """Construct Privileged Self-Teacher inputs whose final K tokens define x_1^(l)."""
@@ -1177,6 +1435,10 @@ def build_teacher_inputs(
         content.append({"type": "image"})
 
     if record.get("defective"):
+        if include_full_query:
+            images.append(load_zoom_crop(record["image"], zoom_crop=None, min_edge=384, max_edge=768))
+            content.append({"type": "text", "text": "Full inspection product image:"})
+            content.append({"type": "image"})
         images.append(load_zoom_crop(record["image"], record.get("zoom_crop")))
         content.append({"type": "text", "text": "Zoomed-in view of the manufacturing defect:"})
         content.append({"type": "image"})
@@ -1331,9 +1593,15 @@ class FlowRegWrapper(nn.Module):
         h_r = torch.stack([hidden[b, s:e, :] for b, (s, e) in enumerate(reg_slices)], dim=0)
         h_vis, vis_roles, vis_mask = _extract_visual_context(hidden, ctx["visual_roles"])
         h_vis_l0 = ctx.get("h_vis_l0")
+        span_grids = ctx.get("span_grids")
         q_tokens = q_mask = q_summary = None
         vnet = self.flowreg.velocity_net
-        if vnet is not None and (vnet.condition_on_question or vnet.use_gate or vnet.prompt_cross_attn):
+        q_readout = self.flowreg.query_readout
+        need_q = (
+            (vnet is not None and (vnet.condition_on_question or vnet.use_gate or vnet.prompt_cross_attn))
+            or (q_readout is not None)
+        )
+        if need_q:
             q_tokens, q_mask, q_summary = _extract_question_context(
                 hidden,
                 reg_slices,
@@ -1354,7 +1622,7 @@ class FlowRegWrapper(nn.Module):
             else:
                 t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
                 vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                    h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
+                    h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
                 )
                 prompt_enc = vnet.encode_question_tokens(q_tokens)
                 gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
@@ -1362,12 +1630,16 @@ class FlowRegWrapper(nn.Module):
                     h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor,
                     prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
                 )
-                injected = (h_r.float() + delta_tensor).to(hidden.dtype)
+                pred = h_r.float() + delta_tensor
+                if q_readout is not None and q_tokens is not None:
+                    pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
+                    delta_tensor = pred - h_r.float()
+                injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "mse":
             t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
+                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
             )
             prompt_enc = vnet.encode_question_tokens(q_tokens)
             gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
@@ -1376,7 +1648,6 @@ class FlowRegWrapper(nn.Module):
                 prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
             )
             pred = h_r.float() + delta_tensor
-            injected = pred.to(hidden.dtype)
             if ctx.get("teacher_target") is not None:
                 target = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
                 if target.shape[0] == 1 and pred.shape[0] > 1:
@@ -1387,15 +1658,19 @@ class FlowRegWrapper(nn.Module):
                 if ctx.get("teacher_weights") is not None:
                     w_b = ctx["teacher_weights"].to(device=mse_b.device, dtype=mse_b.dtype)
                     ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
+            if q_readout is not None and q_tokens is not None:
+                pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
+                delta_tensor = pred - h_r.float()
+            injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
             cfg = self.flowreg.config
-            # Pre-project visual, L0 residual/saliency, and user-prompt features ONCE per batch
+            # Pre-project visual, 2D-geometric L0 residual/saliency, and user-prompt features ONCE per batch
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
+                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
             )
             prompt_enc = vnet.encode_question_tokens(q_tokens)
-            # 1. Flow Matching loss against self-teacher target (training only)
+            # 1. Flow Matching loss against self-teacher target (training only; conflict-free visual transport)
             if ctx.get("teacher_target") is not None:
                 x1 = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
                 if x1.shape[0] == 1 and hidden.shape[0] > 1:
@@ -1426,7 +1701,7 @@ class FlowRegWrapper(nn.Module):
                     w_b = ctx["teacher_weights"].to(device=mse_b.device, dtype=mse_b.dtype)
                     ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
 
-            # 2. ODE integration from t=0 to t=1 reusing pre-encoded visual & prompt features
+            # 2. ODE integration from t=0 to t=1 reusing pre-encoded visual features
             if cfg["flow_source"] == "noise":
                 if self.training and ctx.get("ode_noise", False):
                     x_init = torch.randn_like(h_r.float()) * h_r.detach().float().pow(2).mean().clamp_min(1e-4).sqrt()
@@ -1449,6 +1724,9 @@ class FlowRegWrapper(nn.Module):
                 solver=solver,
                 return_gate=True,
             )
+            # 3. Post-ODE conflict-free Latent Query-Evidence Readout (2-hop candidate-option verification)
+            if q_readout is not None and q_tokens is not None:
+                pred = pred + q_readout(pred, q_tokens, q_mask=q_mask, vis_encoded=vis_enc, vis_mask=vis_mask)
             delta_tensor = pred - h_r.float()
             injected = pred.to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
@@ -1537,6 +1815,7 @@ class FlowRegWrapper(nn.Module):
         ctx = dict(
             reg_slices=meta["reg_slices"],
             visual_roles=meta["visual_roles"],
+            span_grids=meta["span_grids"],
             attention_mask=new_inputs["attention_mask"],
             target_lengths=target_lengths,
             mode=effective_mode,
@@ -1572,6 +1851,7 @@ class FlowRegWrapper(nn.Module):
         ctx = dict(
             reg_slices=meta["reg_slices"],
             visual_roles=meta["visual_roles"],
+            span_grids=meta["span_grids"],
             attention_mask=new_inputs["attention_mask"],
             mode=self.flowreg.config["mode"],
             use_trainable_embeds=self.flowreg.config["mode"] != "oracle",
