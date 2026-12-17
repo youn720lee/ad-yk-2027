@@ -71,33 +71,33 @@ def _modulate(x, shift, scale):
 
 
 class AdaLNFlowBlock(nn.Module):
-    """Lightweight AdaLN-Zero block: register self-attn -> [optional option cross-attn] -> visual cross-attn -> FFN."""
+    """Lightweight AdaLN-Zero block: register self-attn -> [optional prompt cross-attn] -> visual cross-attn -> FFN."""
 
-    def __init__(self, dim, num_heads=8, mlp_ratio=2.5, use_option_attn=False):
+    def __init__(self, dim, num_heads=8, mlp_ratio=2.5, use_prompt_attn=False):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(f"flow_dim {dim} must be divisible by num_heads {num_heads}")
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
-        self.use_option_attn = bool(use_option_attn)
+        self.use_prompt_attn = bool(use_prompt_attn)
 
         self.norm1 = RMSNorm(dim)
         self.self_qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.self_out = nn.Linear(dim, dim, bias=False)
 
-        if self.use_option_attn:
-            self.norm_opt = RMSNorm(dim)
-            self.norm_opt_kv = RMSNorm(dim)
-            self.opt_q = nn.Linear(dim, dim, bias=False)
-            self.opt_kv = nn.Linear(dim, 2 * dim, bias=False)
-            self.opt_out = nn.Linear(dim, dim, bias=False)
+        if self.use_prompt_attn:
+            self.norm_prompt = RMSNorm(dim)
+            self.norm_prompt_kv = RMSNorm(dim)
+            self.prompt_q = nn.Linear(dim, dim, bias=False)
+            self.prompt_kv = nn.Linear(dim, 2 * dim, bias=False)
+            self.prompt_out = nn.Linear(dim, dim, bias=False)
         else:
-            self.norm_opt = None
-            self.norm_opt_kv = None
-            self.opt_q = None
-            self.opt_kv = None
-            self.opt_out = None
+            self.norm_prompt = None
+            self.norm_prompt_kv = None
+            self.prompt_q = None
+            self.prompt_kv = None
+            self.prompt_out = None
 
         self.norm2 = RMSNorm(dim)
         self.norm_vis = RMSNorm(dim)
@@ -115,8 +115,8 @@ class AdaLNFlowBlock(nn.Module):
 
         # Keep shifts/scales at 0 and small nonzero gates (0.1) so cross-attention features
         # reach out_proj on step 1 while out_proj=0 guarantees exact v_theta == 0 at step 0.
-        n_mod = 12 if self.use_option_attn else 9
-        gate_slots = (2, 5, 8, 11) if self.use_option_attn else (2, 5, 8)
+        n_mod = 12 if self.use_prompt_attn else 9
+        gate_slots = (2, 5, 8, 11) if self.use_prompt_attn else (2, 5, 8)
         self.ada = nn.Sequential(nn.SiLU(), nn.Linear(dim, n_mod * dim))
         nn.init.zeros_(self.ada[1].weight)
         nn.init.zeros_(self.ada[1].bias)
@@ -141,9 +141,9 @@ class AdaLNFlowBlock(nn.Module):
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
 
-    def forward(self, x, cond, vis_kv, vis_mask=None, opt_kv=None, opt_mask=None):
-        if self.use_option_attn:
-            s1, sc1, g1, so, sco, go, s2, sc2, g2, s3, sc3, g3 = self.ada(cond).chunk(12, dim=-1)
+    def forward(self, x, cond, vis_kv, vis_mask=None, prompt_kv=None, prompt_mask=None):
+        if self.use_prompt_attn:
+            s1, sc1, g1, sp, scp, gp, s2, sc2, g2, s3, sc3, g3 = self.ada(cond).chunk(12, dim=-1)
         else:
             s1, sc1, g1, s2, sc2, g2, s3, sc3, g3 = self.ada(cond).chunk(9, dim=-1)
 
@@ -152,18 +152,18 @@ class AdaLNFlowBlock(nn.Module):
         q, k, v = self.self_qkv(h).chunk(3, dim=-1)
         x = x + g1.unsqueeze(1) * self.self_out(self._mha(q, k, v))
 
-        # 1b. Candidate-option & question cross-attention (hypothesis-driven visual search)
-        if self.use_option_attn and opt_kv is not None and opt_kv.shape[1] > 0:
-            has_opt = opt_mask.any(dim=1) if opt_mask is not None else torch.ones((x.shape[0],), device=x.device, dtype=torch.bool)
-            if has_opt.any():
-                safe_mask = opt_mask.clone() if opt_mask is not None else None
-                if safe_mask is not None and (~has_opt).any():
-                    safe_mask[~has_opt, 0] = True
-                ho = _modulate(self.norm_opt(x), so, sco)
-                qo = self.opt_q(ho)
-                ko, vo = self.opt_kv(self.norm_opt_kv(opt_kv)).chunk(2, dim=-1)
-                opt_delta = self.opt_out(self._mha(qo, ko, vo, key_mask=safe_mask))
-                x = x + (go * has_opt.float().unsqueeze(-1)).unsqueeze(1) * opt_delta
+        # 1b. Task-agnostic user-prompt cross-attention
+        if self.use_prompt_attn and prompt_kv is not None and prompt_kv.shape[1] > 0:
+            has_p = prompt_mask.any(dim=1) if prompt_mask is not None else torch.ones((x.shape[0],), device=x.device, dtype=torch.bool)
+            if has_p.any():
+                safe_mask = prompt_mask.clone() if prompt_mask is not None else None
+                if safe_mask is not None and (~has_p).any():
+                    safe_mask[~has_p, 0] = True
+                hp = _modulate(self.norm_prompt(x), sp, scp)
+                qp = self.prompt_q(hp)
+                kp, vp = self.prompt_kv(self.norm_prompt_kv(prompt_kv)).chunk(2, dim=-1)
+                p_delta = self.prompt_out(self._mha(qp, kp, vp, key_mask=safe_mask))
+                x = x + (gp * has_p.float().unsqueeze(-1)).unsqueeze(1) * p_delta
 
         # 2. Cross-attention from K registers to visual tokens [H_ref, H_query] (optionally Dual-Focus Global + Top-K)
         if vis_kv is not None and vis_kv.shape[1] > 0:
@@ -214,12 +214,9 @@ class CrossImageComparisonBlock(nn.Module):
     """Trainable L0 post-ViT Cross-Image Comparison Attention (O(N) Flash/SDPA memory).
 
     Supports both legacy unidirectional (`Query - Attn(Query, Ref)`) and symmetric
-    bidirectional (`Query <-> Ref`) comparison with median-calibrated per-image RMS
-    contrast normalization:
-      - `Query - Attn(Query, Ref)` captures added/damaged surface anomalies on Query.
-      - `Ref - Attn(Ref, Query)` captures missing parts, broken-off chunks, and opened flaps.
-      - Median RMS calibration keeps 3000x3000 multi-view images (e.g. GoodsAD) invariant to
-        global sub-pixel registration floor while sharpening localized anomaly spikes.
+    bidirectional (`Query <-> Ref`) cross-image residual alignment:
+      - `Query - Attn(Query, Ref)` captures added or altered local structure on Query.
+      - `Ref - Attn(Ref, Query)` captures missing or displaced structure relative to Reference.
     Cleanly outputs 0 when no reference image is present (single-image VISION samples).
     """
 
@@ -285,15 +282,8 @@ class CrossImageComparisonBlock(nn.Module):
 
             vq_2d = self.v_proj(hq)
             diff_q = vq_2d - matched_r
-            rms_q = diff_q.detach().pow(2).mean(dim=-1).add(1e-6).sqrt()
-            med_q = rms_q.median()
-            sal[b, q_idx] = F.relu(rms_q - med_q) / (med_q + 0.15)
-
-            if self.bidirectional:
-                diff_q_in = diff_q / (med_q + 0.15)
-            else:
-                diff_q_in = diff_q
-            feat_q = self.fuse(torch.cat([diff_q_in, diff_q_in.abs()], dim=-1))
+            sal[b, q_idx] = diff_q.detach().norm(dim=-1)
+            feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
             out[b, q_idx] = self.out_proj(feat_q)
 
             if self.bidirectional and self.fuse_ref is not None and self.out_proj_ref is not None:
@@ -304,12 +294,8 @@ class CrossImageComparisonBlock(nn.Module):
                 matched_q = matched_q.transpose(1, 2).contiguous().view(nr, self.cmp_dim)
 
                 diff_r = vr_2d - matched_q
-                rms_r = diff_r.detach().pow(2).mean(dim=-1).add(1e-6).sqrt()
-                med_r = rms_r.median()
-                sal[b, r_idx] = F.relu(rms_r - med_r) / (med_r + 0.15)
-
-                diff_r_in = diff_r / (med_r + 0.15)
-                feat_r = self.fuse_ref(torch.cat([diff_r_in, diff_r_in.abs()], dim=-1))
+                sal[b, r_idx] = diff_r.detach().norm(dim=-1)
+                feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs()], dim=-1))
                 out[b, r_idx] = self.out_proj_ref(feat_r)
         return out, sal
 
@@ -350,7 +336,7 @@ def build_dual_focus_visual_mask(vis_mask, vis_saliency, num_registers, topk):
 
 
 class RegisterVelocityNet(nn.Module):
-    """Conditional (and optionally bidirectional L0 / option-cross-attn / Dual-Focus Top-K) velocity field in float32."""
+    """Conditional (symmetric L0 / prompt-conditioned / multi-scale) velocity field in float32."""
 
     def __init__(
         self,
@@ -364,7 +350,7 @@ class RegisterVelocityNet(nn.Module):
         num_slots=1,
         use_l0_comparison=False,
         bidirectional_l0=False,
-        option_cross_attn=False,
+        prompt_cross_attn=False,
         saliency_topk=0,
     ):
         super().__init__()
@@ -373,8 +359,8 @@ class RegisterVelocityNet(nn.Module):
         self.flow_dim = int(flow_dim)
         self.num_blocks = int(num_blocks)
         self.num_heads = int(num_heads)
-        self.option_cross_attn = bool(option_cross_attn)
-        self.condition_on_question = bool(condition_on_question or self.option_cross_attn)
+        self.prompt_cross_attn = bool(prompt_cross_attn)
+        self.condition_on_question = bool(condition_on_question or self.prompt_cross_attn)
         self.use_gate = bool(use_gate)
         self.num_slots = int(num_slots)
         self.use_l0_comparison = bool(use_l0_comparison)
@@ -420,11 +406,11 @@ class RegisterVelocityNet(nn.Module):
         )
         if self.condition_on_question or self.use_gate:
             self.q_proj = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
-            nn.init.normal_(self.q_proj[1].weight, mean=0.0, std=0.02 if (self.use_gate or self.option_cross_attn) else 0.0)
+            nn.init.normal_(self.q_proj[1].weight, mean=0.0, std=0.02 if (self.use_gate or self.prompt_cross_attn) else 0.0)
         else:
             self.q_proj = None
 
-        if self.option_cross_attn:
+        if self.prompt_cross_attn:
             self.q_token_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         else:
             self.q_token_in = None
@@ -441,7 +427,7 @@ class RegisterVelocityNet(nn.Module):
             self.gate_net = None
 
         self.blocks = nn.ModuleList([
-            AdaLNFlowBlock(flow_dim, num_heads=num_heads, use_option_attn=self.option_cross_attn)
+            AdaLNFlowBlock(flow_dim, num_heads=num_heads, use_prompt_attn=self.prompt_cross_attn)
             for _ in range(num_blocks)
         ])
         self.out_norm = RMSNorm(flow_dim)
@@ -469,7 +455,7 @@ class RegisterVelocityNet(nn.Module):
         return v
 
     def encode_question_tokens(self, q_tokens):
-        if not self.option_cross_attn or self.q_token_in is None or q_tokens is None or q_tokens.shape[1] == 0:
+        if not self.prompt_cross_attn or self.q_token_in is None or q_tokens is None or q_tokens.shape[1] == 0:
             return None
         return self.q_token_in(q_tokens.float())
 
@@ -505,11 +491,11 @@ class RegisterVelocityNet(nn.Module):
         vis_mask=None,
         q_summary=None,
         gate=None,
-        opt_encoded=None,
-        opt_mask=None,
+        prompt_encoded=None,
+        prompt_mask=None,
         vis_saliency=None,
     ):
-        """Evaluate velocity using pre-projected visual & option context (fast across ODE steps)."""
+        """Evaluate velocity using pre-projected visual & prompt context (fast across ODE steps)."""
         k_len = x_t.shape[1]
         x = self.x_in(x_t.float()) + self.reg_pos[:, :k_len, :]
         if self.slot_emb is not None:
@@ -523,7 +509,7 @@ class RegisterVelocityNet(nn.Module):
             else vis_mask
         )
         for block in self.blocks:
-            x = block(x, cond, vis_encoded, vis_mask=eff_vis_mask, opt_kv=opt_encoded, opt_mask=opt_mask)
+            x = block(x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask)
         shift, scale = self.out_ada(cond).chunk(2, dim=-1)
         x = _modulate(self.out_norm(x), shift, scale)
         v = self.out_proj(x)
@@ -546,11 +532,11 @@ class RegisterVelocityNet(nn.Module):
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
             h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
         )
-        opt_encoded = self.encode_question_tokens(q_tokens)
+        prompt_encoded = self.encode_question_tokens(q_tokens)
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
         return self.forward_encoded(
             x_t, t, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate,
-            opt_encoded=opt_encoded, opt_mask=q_mask, vis_saliency=vis_sal,
+            prompt_encoded=prompt_encoded, prompt_mask=q_mask, vis_saliency=vis_sal,
         )
 
     def integrate_encoded(
@@ -560,14 +546,14 @@ class RegisterVelocityNet(nn.Module):
         vis_roles=None,
         vis_mask=None,
         q_summary=None,
-        opt_encoded=None,
-        opt_mask=None,
+        prompt_encoded=None,
+        prompt_mask=None,
         vis_saliency=None,
         steps=4,
         solver="euler",
         return_gate=False,
     ):
-        """Integrate velocity field from t=0 to t=1 reusing pre-encoded visual & option features."""
+        """Integrate velocity field from t=0 to t=1 reusing pre-encoded visual & prompt features."""
         if steps < 1:
             raise ValueError("ODE integration steps must be >= 1")
         if solver not in SOLVERS:
@@ -585,14 +571,14 @@ class RegisterVelocityNet(nn.Module):
             t0 = torch.full((bsz,), step * dt, device=x.device, dtype=torch.float32)
             v0 = self.forward_encoded(
                 x, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
-                opt_encoded=opt_encoded, opt_mask=opt_mask, vis_saliency=None,
+                prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
             )
             if solver == "heun":
                 x_pred = x + dt * v0
                 t1 = torch.full((bsz,), (step + 1) * dt, device=x.device, dtype=torch.float32)
                 v1 = self.forward_encoded(
                     x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
-                    opt_encoded=opt_encoded, opt_mask=opt_mask, vis_saliency=None,
+                    prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
                 )
                 x = x + 0.5 * dt * (v0 + v1)
             else:
@@ -615,19 +601,19 @@ class RegisterVelocityNet(nn.Module):
         solver="euler",
         return_gate=False,
     ):
-        """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, Delta_L0, H_opt) from t=0 to t=1."""
+        """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, Delta_L0, H_prompt) from t=0 to t=1."""
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
             h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
         )
-        opt_encoded = self.encode_question_tokens(q_tokens)
+        prompt_encoded = self.encode_question_tokens(q_tokens)
         return self.integrate_encoded(
             x_init,
             vis_encoded,
             vis_roles=vis_roles,
             vis_mask=vis_mask,
             q_summary=q_summary,
-            opt_encoded=opt_encoded,
-            opt_mask=q_mask,
+            prompt_encoded=prompt_encoded,
+            prompt_mask=q_mask,
             vis_saliency=vis_sal,
             steps=steps,
             solver=solver,
@@ -999,7 +985,7 @@ class FlowRegModule(nn.Module):
         num_slots=1,
         use_l0_comparison=False,
         bidirectional_l0=False,
-        option_cross_attn=False,
+        prompt_cross_attn=False,
         saliency_topk=0,
         placeholder_token_id=0,
         init_register_embeds=None,
@@ -1011,7 +997,7 @@ class FlowRegModule(nn.Module):
             raise ValueError(f"Invalid flow_source {flow_source}; expected one of {SOURCES}")
         if solver not in SOLVERS:
             raise ValueError(f"Invalid solver {solver}; expected one of {SOLVERS}")
-        eff_cond_q = bool(condition_on_question or option_cross_attn)
+        eff_cond_q = bool(condition_on_question or prompt_cross_attn)
         self.config = dict(
             hidden_size=int(hidden_size),
             num_registers=int(num_registers),
@@ -1029,7 +1015,7 @@ class FlowRegModule(nn.Module):
             num_slots=int(num_slots),
             use_l0_comparison=bool(use_l0_comparison),
             bidirectional_l0=bool(bidirectional_l0),
-            option_cross_attn=bool(option_cross_attn),
+            prompt_cross_attn=bool(prompt_cross_attn),
             saliency_topk=max(0, int(saliency_topk)),
             placeholder_token_id=int(placeholder_token_id),
         )
@@ -1054,7 +1040,7 @@ class FlowRegModule(nn.Module):
                 num_slots=num_slots,
                 use_l0_comparison=use_l0_comparison,
                 bidirectional_l0=bidirectional_l0,
-                option_cross_attn=option_cross_attn,
+                prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
             )
         )
@@ -1076,7 +1062,9 @@ class FlowRegModule(nn.Module):
         cfg.setdefault("num_slots", 1)
         cfg.setdefault("use_l0_comparison", False)
         cfg.setdefault("bidirectional_l0", False)
-        cfg.setdefault("option_cross_attn", False)
+        if "option_cross_attn" in cfg and "prompt_cross_attn" not in cfg:
+            cfg["prompt_cross_attn"] = bool(cfg.pop("option_cross_attn"))
+        cfg.setdefault("prompt_cross_attn", False)
         cfg.setdefault("saliency_topk", 0)
         module = cls(**cfg)
         state = torch.load(directory / "flowreg_weights.pt", map_location=map_location, weights_only=True)
@@ -1345,7 +1333,7 @@ class FlowRegWrapper(nn.Module):
         h_vis_l0 = ctx.get("h_vis_l0")
         q_tokens = q_mask = q_summary = None
         vnet = self.flowreg.velocity_net
-        if vnet is not None and (vnet.condition_on_question or vnet.use_gate or vnet.option_cross_attn):
+        if vnet is not None and (vnet.condition_on_question or vnet.use_gate or vnet.prompt_cross_attn):
             q_tokens, q_mask, q_summary = _extract_question_context(
                 hidden,
                 reg_slices,
@@ -1368,11 +1356,11 @@ class FlowRegWrapper(nn.Module):
                 vis_enc, vis_sal = vnet.encode_visual_with_saliency(
                     h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
                 )
-                opt_enc = vnet.encode_question_tokens(q_tokens)
+                prompt_enc = vnet.encode_question_tokens(q_tokens)
                 gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
                 delta_tensor = vnet.forward_encoded(
                     h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor,
-                    opt_encoded=opt_enc, opt_mask=q_mask, vis_saliency=vis_sal,
+                    prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
                 )
                 injected = (h_r.float() + delta_tensor).to(hidden.dtype)
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
@@ -1381,11 +1369,11 @@ class FlowRegWrapper(nn.Module):
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
                 h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
             )
-            opt_enc = vnet.encode_question_tokens(q_tokens)
+            prompt_enc = vnet.encode_question_tokens(q_tokens)
             gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
             delta_tensor = vnet.forward_encoded(
                 h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor,
-                opt_encoded=opt_enc, opt_mask=q_mask, vis_saliency=vis_sal,
+                prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
             )
             pred = h_r.float() + delta_tensor
             injected = pred.to(hidden.dtype)
@@ -1402,11 +1390,11 @@ class FlowRegWrapper(nn.Module):
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
             cfg = self.flowreg.config
-            # Pre-project visual, L0 residual/saliency, and candidate-option features ONCE per batch
+            # Pre-project visual, L0 residual/saliency, and user-prompt features ONCE per batch
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
                 h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
             )
-            opt_enc = vnet.encode_question_tokens(q_tokens)
+            prompt_enc = vnet.encode_question_tokens(q_tokens)
             # 1. Flow Matching loss against self-teacher target (training only)
             if ctx.get("teacher_target") is not None:
                 x1 = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
@@ -1430,7 +1418,7 @@ class FlowRegWrapper(nn.Module):
                 gate_fm = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
                 v_pred = vnet.forward_encoded(
                     x_t, t, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_fm,
-                    opt_encoded=opt_enc, opt_mask=q_mask, vis_saliency=vis_sal,
+                    prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
                 )
                 mse_b = (v_pred - u_target).pow(2).mean(dim=(1, 2)) / scale_b
                 ctx["align_loss"] = mse_b.mean()
@@ -1438,7 +1426,7 @@ class FlowRegWrapper(nn.Module):
                     w_b = ctx["teacher_weights"].to(device=mse_b.device, dtype=mse_b.dtype)
                     ctx["align_loss_weighted_sum"] = (mse_b * w_b).sum()
 
-            # 2. ODE integration from t=0 to t=1 reusing pre-encoded visual & option features
+            # 2. ODE integration from t=0 to t=1 reusing pre-encoded visual & prompt features
             if cfg["flow_source"] == "noise":
                 if self.training and ctx.get("ode_noise", False):
                     x_init = torch.randn_like(h_r.float()) * h_r.detach().float().pow(2).mean().clamp_min(1e-4).sqrt()
@@ -1454,8 +1442,8 @@ class FlowRegWrapper(nn.Module):
                 vis_roles=vis_roles,
                 vis_mask=vis_mask,
                 q_summary=q_summary,
-                opt_encoded=opt_enc,
-                opt_mask=q_mask,
+                prompt_encoded=prompt_enc,
+                prompt_mask=q_mask,
                 vis_saliency=vis_sal,
                 steps=steps,
                 solver=solver,

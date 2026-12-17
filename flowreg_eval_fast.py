@@ -577,7 +577,7 @@ def run_eval(args):
         print(
             f"  Ckpt   : {args.flowreg} (L={c['layer_idx']}, K={c['num_registers']}, "
             f"L0_cmp={c.get('use_l0_comparison', False)}[bidir={c.get('bidirectional_l0', False)}], "
-            f"opt_attn={c.get('option_cross_attn', False)}, topk={c.get('saliency_topk', 0)}, "
+            f"prompt_attn={c.get('prompt_cross_attn', False)}, topk={c.get('saliency_topk', 0)}, "
             f"lora={has_lora}, S={model_info['ode_steps']}/{model_info['solver']})",
             flush=True,
         )
