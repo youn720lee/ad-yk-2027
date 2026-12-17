@@ -576,8 +576,9 @@ def run_eval(args):
         has_lora = (args.flowreg.resolve() / "lora_adapter").is_dir()
         print(
             f"  Ckpt   : {args.flowreg} (L={c['layer_idx']}, K={c['num_registers']}, "
-            f"L0_cmp={c.get('use_l0_comparison', False)}, slots={c.get('num_slots', 1)}, "
-            f"gate={c.get('use_gate', False)}, lora={has_lora}, S={model_info['ode_steps']}/{model_info['solver']})",
+            f"L0_cmp={c.get('use_l0_comparison', False)}[bidir={c.get('bidirectional_l0', False)}], "
+            f"opt_attn={c.get('option_cross_attn', False)}, topk={c.get('saliency_topk', 0)}, "
+            f"lora={has_lora}, S={model_info['ode_steps']}/{model_info['solver']})",
             flush=True,
         )
     print(

@@ -45,6 +45,7 @@ import torch
 import torch.nn.functional as F
 
 from evaluate_adapter import file_hash
+from flowreg_debias_dc import canonical_dc_concept, compute_dc_concept_weights
 from flowreg_eval_fast import (
     _split_after_last_vision_end,
     collate_left_padded,
@@ -75,14 +76,44 @@ from flowreg_oracle_check import (
 
 
 TASK_LOSS_WEIGHTS = {
-    "Anomaly Detection": 1.0,
-    "Defect Localization": 1.0,
-    "Defect Classification": 1.90,
+    "Anomaly Detection": 1.05,
+    "Defect Localization": 1.00,
+    "Defect Classification": 1.35,
     "Defect Description": 1.35,
     "Defect Analysis": 1.25,
     "Object Analysis": 0.85,
-    "Object Classification": 0.70,
+    "Object Classification": 0.75,
 }
+
+
+def compute_option_margin_loss(logits_1d, options_dict, answer_letter, letter_map, margin=0.60):
+    """Candidate-restricted cross-entropy + hard-distractor hinge margin over valid MCQ options."""
+    cand_letters = [k for k in options_dict.keys() if k in letter_map]
+    if len(cand_letters) < 2 or answer_letter not in cand_letters:
+        return None
+    gold_idx = cand_letters.index(answer_letter)
+    cand_ids = [int(letter_map[k]) for k in cand_letters]
+    z_cand = logits_1d[cand_ids]
+    ce_cand = F.cross_entropy(z_cand.unsqueeze(0), torch.tensor([gold_idx], dtype=torch.long, device=logits_1d.device))
+    z_gold = z_cand[gold_idx]
+    neg_mask = torch.ones((len(cand_letters),), dtype=torch.bool, device=logits_1d.device)
+    neg_mask[gold_idx] = False
+    z_neg_max = z_cand[neg_mask].max()
+    hinge = F.relu(float(margin) - (z_gold - z_neg_max))
+    return ce_cand + 0.5 * hinge
+
+
+def compute_candidate_kl_loss(student_logits_1d, base_logits_1d, options_dict, letter_map, temp=2.0):
+    """Temperature-smoothed KL(p_base(A..D) || p_student(A..D)) anchoring pretrained category knowledge."""
+    cand_letters = [k for k in options_dict.keys() if k in letter_map]
+    if len(cand_letters) < 2:
+        return None
+    cand_ids = [int(letter_map[k]) for k in cand_letters]
+    tau = max(0.25, float(temp))
+    s_cand = student_logits_1d[cand_ids].float() / tau
+    b_cand = base_logits_1d[cand_ids].float() / tau
+    base_probs = F.softmax(b_cand.unsqueeze(0), dim=-1)
+    return F.kl_div(F.log_softmax(s_cand.unsqueeze(0), dim=-1), base_probs, reduction="batchmean") * (tau * tau)
 
 OBJECT_PRESERVATION_PROMPTS = (
     "What is the primary color of the intact object shown in the inspection image?",
@@ -526,10 +557,18 @@ def options():
     parser.add_argument("--noise-sigma", type=float, default=0.05)
     parser.add_argument("--teacher-mode", choices=("visual_semantic", "visual_only"), default="visual_semantic")
 
-    # FlowReg v3 architecture switches (L0 cross-image comparison + task-agnostic visual flow)
+    # FlowReg architecture switches (Bidirectional L0 + Option-Conditioned Dual-Focus Top-K Flow)
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
-    parser.add_argument("--condition-on-question", dest="condition_on_question", action="store_true", default=False)
+    parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=True,
+                        help="Symmetric Query<->Ref Layer-0 residuals with median-RMS resolution calibration")
+    parser.add_argument("--no-bidirectional-l0", dest="bidirectional_l0", action="store_false")
+    parser.add_argument("--option-cross-attn", dest="option_cross_attn", action="store_true", default=True,
+                        help="Cross-attend Layer-4 registers to prompt-only Question + Candidate Options (A-D)")
+    parser.add_argument("--no-option-cross-attn", dest="option_cross_attn", action="store_false")
+    parser.add_argument("--saliency-topk", type=int, default=128,
+                        help="Split K registers into K/2 Global + K/2 Top-K L0-discrepancy Focus patches (0=off)")
+    parser.add_argument("--condition-on-question", dest="condition_on_question", action="store_true", default=True)
     parser.add_argument("--no-condition-on-question", dest="condition_on_question", action="store_false")
     parser.add_argument("--use-gate", dest="use_gate", action="store_true", default=False)
     parser.add_argument("--no-gate", dest="use_gate", action="store_false")
@@ -537,6 +576,7 @@ def options():
     parser.add_argument("--no-null-normal-flow", dest="null_normal_flow", action="store_false")
     parser.add_argument("--v1-compat", action="store_true", help="Reproduce v1 exactly")
     parser.add_argument("--v2-compat", action="store_true", help="Reproduce v2 settings exactly")
+    parser.add_argument("--v3-compat", action="store_true", help="Reproduce v3 settings exactly")
 
     # Co-Adapted Upper-Decoder LoRA (default r=16 on layers >= 5; ViT & Layers 0..4 stay 100% frozen!)
     parser.add_argument("--lora-r", type=int, default=16,
@@ -545,34 +585,49 @@ def options():
     parser.add_argument("--lora-start-layer", type=int, default=5)
     parser.add_argument("--lora-lr", type=float, default=3e-5)
 
-    # Dual-Mode Latent-to-Explicit Evidence Flow (<think> + Direct in one unified checkpoint)
-    parser.add_argument("--think-prob", type=float, default=0.60,
-                        help="Probability of training each MCQ in <think>rich_evidence</think> mode (0.0 = Direct only)")
+    # Pure 1-Token Latent Reasoning default (0.0 avoids static <think> lexical poisoning & trains 2x faster)
+    parser.add_argument("--think-prob", type=float, default=0.0,
+                        help="Probability of training each MCQ in <think> mode (0.0 = pure Direct latent register flow)")
     parser.add_argument("--lambda-ev", type=float, default=0.35,
                         help="Weight on <think> rationale CE relative to full 1.0 option-letter CE")
-    parser.add_argument("--val-think-images", type=int, default=72,
-                        help="Stratified val images for live autoregressive Thinking evaluation")
+    parser.add_argument("--val-think-images", type=int, default=0,
+                        help="Stratified val images for live autoregressive Thinking evaluation (0 when Direct-only)")
 
-    # Loss weights (v3: 1:1 AD balance + DC/DD/DA focus + format-matched MCQ OA/OC Self-KL)
+    # Loss weights (1:1 AD balance + de-biased DC class balance + candidate-option margin & KL anchor)
+    parser.add_argument("--dc-weight", type=float, default=1.35,
+                        help="Task loss multiplier for Defect Classification")
+    parser.add_argument("--dc-class-balance", dest="dc_class_balance", action="store_true", default=True,
+                        help="Inverse-sqrt DC concept reweighting preventing Scratch/Contamination frequency dominance")
+    parser.add_argument("--no-dc-class-balance", dest="dc_class_balance", action="store_false")
+    parser.add_argument("--lambda-opt-margin", type=float, default=0.35,
+                        help="Blend weight on candidate-option CE + hard-distractor hinge margin (0.0 = full-vocab CE only)")
+    parser.add_argument("--opt-margin", type=float, default=0.60,
+                        help="Target logit margin between gold option and hardest competing distractor")
     parser.add_argument("--lambda-align", type=float, default=1.0)
     parser.add_argument("--lambda-kl", type=float, default=0.35,
                         help="Format-matched Self-Distillation KL on A/B/C/D OA/OC MCQs")
+    parser.add_argument("--lambda-kl-dc", type=float, default=0.22,
+                        help="Candidate-option KL anchor on DC preserving pretrained Logical/Packaging semantics")
+    parser.add_argument("--lambda-kl-ad", type=float, default=0.08,
+                        help="Gentle candidate-option KL anchor on AD preventing extreme domain threshold drift")
+    parser.add_argument("--kl-dc-temp", type=float, default=2.0,
+                        help="Softmax temperature for candidate-option KL anchor on DC/AD")
     parser.add_argument("--lambda-gate", type=float, default=0.0)
     parser.add_argument("--lambda-null", type=float, default=0.0)
     parser.add_argument("--lambda-ortho", type=float, default=0.0)
     parser.add_argument("--lambda-disp", type=float, default=0.0)
     parser.add_argument("--disp-margin", type=float, default=0.25)
     parser.add_argument("--preserve-prob", type=float, default=0.0,
-                        help="Legacy v2 open-ended KL pass (0.0 for v3 since OA/OC are real MCQs)")
+                        help="Legacy v2 open-ended KL pass (0.0 since OA/OC are real MCQs)")
 
     # Optimization, schedule & B300 High-Throughput Engine
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--max-steps", type=int, default=0, help="0 = full epochs")
     parser.add_argument("--grad-accum", type=int, default=12, help="Images per optimizer step")
-    parser.add_argument("--micro-batch-images", type=int, default=2,
-                        help="Images batched together per GPU forward/backward on B300 (~8-10 QAs/call)")
-    parser.add_argument("--max-micro-tokens", type=int, default=20480,
-                        help="Dynamic padded token budget B*L per GPU sub-batch (~170/268 GiB on B300, zero recompute)")
+    parser.add_argument("--micro-batch-images", type=int, default=3,
+                        help="Images batched together per GPU forward/backward on B300 (~12-14 Direct QAs/call)")
+    parser.add_argument("--max-micro-tokens", type=int, default=24576,
+                        help="Dynamic padded token budget B*L per GPU sub-batch (~155/268 GiB on B300 in Direct mode)")
     parser.add_argument("--workers", type=int, default=6,
                         help="Lock-free background CPU image/tokenizer prefetch threads")
     parser.add_argument("--prefetch", type=int, default=12,
@@ -595,13 +650,20 @@ def options():
 
     if args.v1_compat:
         args.use_l0_comparison = False
+        args.bidirectional_l0 = False
+        args.option_cross_attn = False
+        args.saliency_topk = 0
         args.condition_on_question = False
         args.use_gate = False
         args.num_slots = 1
         args.null_normal_flow = False
         args.lora_r = 0
         args.think_prob = 0.0
+        args.dc_class_balance = False
+        args.lambda_opt_margin = 0.0
         args.lambda_kl = 0.0
+        args.lambda_kl_dc = 0.0
+        args.lambda_kl_ad = 0.0
         args.lambda_gate = 0.0
         args.lambda_null = 0.0
         args.lambda_ortho = 0.0
@@ -609,23 +671,53 @@ def options():
         args.preserve_prob = 0.0
     elif args.v2_compat:
         args.use_l0_comparison = False
+        args.bidirectional_l0 = False
+        args.option_cross_attn = False
+        args.saliency_topk = 0
         args.condition_on_question = True
         args.use_gate = True
         args.num_slots = 4
         args.null_normal_flow = True
         args.lora_r = 0
         args.think_prob = 0.0
+        args.dc_class_balance = False
+        args.lambda_opt_margin = 0.0
         args.lambda_kl = 0.5
+        args.lambda_kl_dc = 0.0
+        args.lambda_kl_ad = 0.0
         args.lambda_gate = 0.15
         args.lambda_null = 0.15
         args.lambda_ortho = 0.25
         args.lambda_disp = 0.25
         args.preserve_prob = 0.5
+    elif args.v3_compat:
+        args.use_l0_comparison = True
+        args.bidirectional_l0 = False
+        args.option_cross_attn = False
+        args.saliency_topk = 0
+        args.condition_on_question = False
+        args.use_gate = False
+        args.num_slots = 1
+        args.null_normal_flow = False
+        args.think_prob = 0.60
+        args.val_think_images = 72
+        args.dc_weight = 1.90
+        args.dc_class_balance = False
+        args.lambda_opt_margin = 0.0
+        args.lambda_kl_dc = 0.0
+        args.lambda_kl_ad = 0.0
+
+    if args.option_cross_attn:
+        args.condition_on_question = True
 
     if args.out is None:
         tag = f"{args.mode}-L{args.layer_idx}-K{args.num_registers}"
         if args.use_l0_comparison:
-            tag += "-L0C"
+            tag += "-BiL0" if args.bidirectional_l0 else "-L0C"
+        if args.option_cross_attn:
+            tag += f"-OptK{args.saliency_topk}" if args.saliency_topk > 0 else "-Opt"
+        elif args.saliency_topk > 0:
+            tag += f"-TopK{args.saliency_topk}"
         if args.use_gate and args.num_slots > 1:
             tag += f"-S{args.num_slots}G"
         if args.lora_r > 0:
@@ -1158,7 +1250,25 @@ def backward_micro_batch(
         else:
             t_target_b = t_weights_b = t_time_b = None
 
-        oa_indices = [b for b, it in enumerate(sub_items) if it["is_obj_task"]]
+        lam_kl_oa = float(getattr(args, "lambda_kl", 0.0))
+        lam_kl_dc = float(getattr(args, "lambda_kl_dc", 0.0))
+        lam_kl_ad = float(getattr(args, "lambda_kl_ad", 0.0))
+        kl_dc_temp = float(getattr(args, "kl_dc_temp", 2.0))
+        lam_opt_margin = float(getattr(args, "lambda_opt_margin", 0.0))
+        opt_margin_val = float(getattr(args, "opt_margin", 0.60))
+        dc_weight_override = getattr(args, "dc_weight", None)
+        dc_concept_weights = getattr(args, "_dc_concept_weights", None)
+
+        kl_indices = [
+            b for b, it in enumerate(sub_items)
+            if (it["is_obj_task"] and lam_kl_oa > 0.0)
+            or (it["task"] == "Defect Classification" and lam_kl_dc > 0.0)
+            or (it["task"] == "Anomaly Detection" and lam_kl_ad > 0.0)
+        ]
+        target_lengths_b = [
+            int(it["target_1d"].shape[0]) if (it["is_think"] and it["target_1d"] is not None) else 0
+            for it in sub_items
+        ]
         grad_backup = None
         if len(sub_items) > 1:
             grad_backup = [p.grad.detach().clone() if p.grad is not None else None for p in trainable_params]
@@ -1171,20 +1281,21 @@ def backward_micro_batch(
                 teacher_target=t_target_b,
                 teacher_weights=t_weights_b,
                 teacher_t=t_time_b,
+                target_lengths=target_lengths_b,
                 use_cache=False,
                 logits_to_keep=max_keep,
             )
 
             base_oa_logits = None
-            if args.lambda_kl > 0.0 and oa_indices:
-                oa_sub = [sub_items[b] for b in oa_indices]
+            if kl_indices:
+                oa_sub = [sub_items[b] for b in kl_indices]
                 oa_cpu = collate_left_padded(oa_sub, pad_token_id)
                 oa_gpu = {k: v.to(device, non_blocking=True) for k, v in oa_cpu.items()}
                 oa_keep = max((int(it["target_1d"].shape[0]) + 1 if it["is_think"] else 1) for it in oa_sub)
                 with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
                     base_oa_logits = wrapper.base_model(**oa_gpu, use_cache=False, logits_to_keep=oa_keep).logits
 
-            oa_pos_map = {b: j for j, b in enumerate(oa_indices)}
+            oa_pos_map = {b: j for j, b in enumerate(kl_indices)}
             sub_loss = out.logits.new_zeros((), dtype=torch.float32)
 
             local_qa_w_sum = 0.0
@@ -1205,7 +1316,13 @@ def backward_micro_batch(
                 task = it["task"]
                 mcq = it["mcq"]
                 is_def = it["is_defective"]
-                w_task = float(TASK_LOSS_WEIGHTS.get(task, 1.0))
+                if task == "Defect Classification" and dc_weight_override is not None:
+                    w_task = float(dc_weight_override)
+                else:
+                    w_task = float(TASK_LOSS_WEIGHTS.get(task, 1.0))
+                if task == "Defect Classification" and dc_concept_weights:
+                    g_txt = mcq.get("options", {}).get(mcq.get("answer"), "")
+                    w_task = w_task * float(dc_concept_weights.get(canonical_dc_concept(g_txt), 1.0))
                 if task == "Anomaly Detection" and not is_def:
                     w_task = w_task * float(ad_norm_weight)
 
@@ -1216,6 +1333,12 @@ def backward_micro_batch(
                     ans_loss, ev_loss, ans_logit_live = compute_decoupled_thinking_loss(
                         tail_b, tgt_gpu, it["ans_idx"], lambda_ev=args.lambda_ev, return_live_ans=True
                     )
+                    if lam_opt_margin > 0.0:
+                        opt_l = compute_option_margin_loss(
+                            ans_logit_live, mcq["options"], mcq["answer"], space_letter_ids, margin=opt_margin_val
+                        )
+                        if opt_l is not None:
+                            ans_loss = (1.0 - lam_opt_margin) * ans_loss + lam_opt_margin * opt_l
                     qa_loss_b = ans_loss + args.lambda_ev * ev_loss
                     student_ans_logit = ans_logit_live
                     pred = predict_option_letter(ans_logit_live.detach(), mcq["options"], space_letter_ids)
@@ -1223,7 +1346,14 @@ def backward_micro_batch(
                 else:
                     logits_last = out.logits[b, -1, :].float()
                     gold_t = torch.tensor([it["gold_id"]], dtype=torch.long, device=device)
-                    qa_loss_b = F.cross_entropy(logits_last.unsqueeze(0), gold_t)
+                    full_ce = F.cross_entropy(logits_last.unsqueeze(0), gold_t)
+                    qa_loss_b = full_ce
+                    if lam_opt_margin > 0.0:
+                        opt_l = compute_option_margin_loss(
+                            logits_last, mcq["options"], mcq["answer"], letter_ids, margin=opt_margin_val
+                        )
+                        if opt_l is not None:
+                            qa_loss_b = (1.0 - lam_opt_margin) * full_ce + lam_opt_margin * opt_l
                     student_ans_logit = logits_last
                     pred = predict_option_letter(logits_last.detach(), mcq["options"], letter_ids)
                     local_qa_w_sum += float(qa_loss_b.detach().item()) * w_task
@@ -1236,7 +1366,7 @@ def backward_micro_batch(
                 gate_b_val = float(gate_all[b : b + 1].detach().mean().item()) if gate_all is not None else 1.0
                 if it["is_obj_task"]:
                     local_gobjs.append(gate_b_val)
-                    if args.lambda_kl > 0.0 and base_oa_logits is not None:
+                    if lam_kl_oa > 0.0 and base_oa_logits is not None and b in oa_pos_map:
                         j_oa = oa_pos_map[b]
                         if it["is_think"]:
                             t_keep = int(it["target_1d"].shape[0]) + 1
@@ -1249,11 +1379,28 @@ def backward_micro_batch(
                             base_probs,
                             reduction="batchmean",
                         )
-                        sub_loss = sub_loss + (args.lambda_kl / qa_scale) * kl_b
+                        sub_loss = sub_loss + (lam_kl_oa / qa_scale) * kl_b
                         local_kl_sum += float(kl_b.detach().item())
                         local_kl_cnt += 1
                     if args.lambda_gate > 0.0 and gate_all is not None:
                         sub_loss = sub_loss + (args.lambda_gate / qa_scale) * gate_all[b : b + 1].pow(2).mean()
+                elif b in oa_pos_map and base_oa_logits is not None:
+                    j_kl = oa_pos_map[b]
+                    if it["is_think"]:
+                        t_keep = int(it["target_1d"].shape[0]) + 1
+                        base_ans = base_oa_logits[j_kl, -t_keep:, :][it["ans_idx"]].float()
+                        lmap = space_letter_ids
+                    else:
+                        base_ans = base_oa_logits[j_kl, -1, :].float()
+                        lmap = letter_ids
+                    lam_cand = lam_kl_dc if task == "Defect Classification" else lam_kl_ad
+                    kl_cand = compute_candidate_kl_loss(
+                        student_ans_logit, base_ans, mcq["options"], lmap, temp=kl_dc_temp
+                    )
+                    if kl_cand is not None and lam_cand > 0.0:
+                        sub_loss = sub_loss + (lam_cand / qa_scale) * kl_cand
+                        local_kl_sum += float(kl_cand.detach().item())
+                        local_kl_cnt += 1
 
                 if it["is_first_of_rec"]:
                     delta_b = delta_all[b : b + 1] if delta_all is not None else None
@@ -1622,6 +1769,9 @@ def run(args):
             use_gate=args.use_gate,
             num_slots=args.num_slots,
             use_l0_comparison=args.use_l0_comparison,
+            bidirectional_l0=args.bidirectional_l0,
+            option_cross_attn=args.option_cross_attn,
+            saliency_topk=args.saliency_topk,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -1666,22 +1816,25 @@ def run(args):
     n_logi = sum(r.get("anomaly_regime") == "logical" for r in train_rows)
     # Exact 1:1 AD gradient balance between normal & defective images (eliminates v2 Normal-bias bug!)
     ad_norm_weight = (float(n_def_total) / float(max(1, n_norm))) if n_norm > 0 else 1.0
+    args._dc_concept_weights = compute_dc_concept_weights(train_rows) if args.dc_class_balance else {}
     backbone_desc = (
         f"backbone 100% frozen"
         if n_lora == 0
         else f"flow={n_flow:,} + upper-LoRA(r={args.lora_r}, L>={args.lora_start_layer})={n_lora:,}"
     )
     print("=" * 112, flush=True)
-    print(f"  FlowReg v3 Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
+    print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (adaptive full-evidence) | "
-        f"L0_CrossAttn={args.use_l0_comparison} | think_prob={args.think_prob:.2f} (ev_w={args.lambda_ev}) | "
-        f"ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | "
+        f"L0_CrossAttn={args.use_l0_comparison} (bidir={args.bidirectional_l0}) | "
+        f"OptAttn={args.option_cross_attn} | TopK={args.saliency_topk} | "
+        f"think_prob={args.think_prob:.2f} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
     print(
-        f"  Losses : align={args.lambda_align} | kl_oa={args.lambda_kl} | ad_norm_w={ad_norm_weight:.2f} (exact 1:1 AD) | "
-        f"DC/DD/DA_w=1.90/1.35/1.25",
+        f"  Losses : align={args.lambda_align} | kl_oa={args.lambda_kl} | kl_dc={args.lambda_kl_dc} (T={args.kl_dc_temp}) | "
+        f"opt_margin={args.lambda_opt_margin} (m={args.opt_margin}) | dc_bal={args.dc_class_balance} | "
+        f"ad_norm_w={ad_norm_weight:.2f} | DC_w={args.dc_weight}",
         flush=True,
     )
     print(
