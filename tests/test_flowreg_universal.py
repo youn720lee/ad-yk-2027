@@ -26,6 +26,8 @@ from flowreg_model import (
 )
 from flowreg_train import (
     backward_micro_batch,
+    build_corpus_option_stats,
+    compute_mcq_prior_offsets,
     compute_universal_focal_ce,
     options,
 )
@@ -183,22 +185,25 @@ class FlowRegUniversalTests(unittest.TestCase):
         finally:
             sys.argv = old_argv
         self.assertTrue(parsed.uniform_loss)
-        self.assertTrue(parsed.balance_ad_prior)
+        self.assertFalse(parsed.balance_ad_prior)
         self.assertTrue(parsed.universal_kl)
         self.assertTrue(parsed.robust_snr_l0)
-        self.assertAlmostEqual(parsed.max_transport_ratio, 0.45)
+        self.assertTrue(parsed.null_eq_flow)
+        self.assertAlmostEqual(parsed.max_transport_ratio, 1.15)
+        self.assertAlmostEqual(parsed.logit_adjust_tau, 1.0)
+        self.assertAlmostEqual(parsed.logit_adjust_alpha, 8.0)
         self.assertFalse(parsed.bidirectional_l0)
         self.assertFalse(parsed.spatial_l0)
         self.assertFalse(parsed.query_readout)
         self.assertTrue(parsed.multi_scale_teacher)
         self.assertFalse(parsed.prompt_cross_attn)
         self.assertEqual(parsed.saliency_topk, 0)
-        self.assertAlmostEqual(parsed.think_prob, 0.35)
+        self.assertAlmostEqual(parsed.think_prob, 0.0)
         self.assertEqual(parsed.val_think_images, 0)
         self.assertAlmostEqual(parsed.focal_gamma, 0.0)
-        self.assertAlmostEqual(parsed.lambda_prior_kl, 0.50)
-        self.assertAlmostEqual(parsed.lambda_kl, 0.30)
-        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-SNRL0-TB45-LoRA16"))
+        self.assertAlmostEqual(parsed.lambda_prior_kl, 0.0)
+        self.assertAlmostEqual(parsed.lambda_kl, 0.25)
+        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-SNRL0-NullFM-TB115-LA-LoRA16"))
 
         # Multi-scale teacher includes BOTH full query and zoomed crop on defective images
         class _MiniTok:
@@ -422,6 +427,166 @@ class FlowRegUniversalTests(unittest.TestCase):
         ce0, _ = compute_universal_focal_ce(z, 1, gamma=0.0)
         self.assertAlmostEqual(float(ce0.item()), float(F.cross_entropy(z.unsqueeze(0), torch.tensor([1])).item()), places=6)
         self.assertIsNotNone(LatentQueryReadout)
+
+    def test_loo_logit_adjustment_and_null_equilibrium_flow_matching(self):
+        # 1. Build synthetic corpus with:
+        #    (a) skewed DC labels ("Scratch" gold 40x, "Discoloration" distractor 40x / gold 0x)
+        #    (b) unique open-ended DD/DA sentences (appear == 1 -> exact 0.0 LOO offset!)
+        #    (c) imbalanced binary AD ("Yes." 35x vs "No." 15x)
+        rows = []
+        for idx in range(40):
+            rows.append({
+                "id": f"d_{idx}",
+                "defective": True,
+                "mcqs": [
+                    {
+                        "task": "Defect Classification",
+                        "options": {"A": "Scratch", "B": "Discoloration.", "C": "Chipped edge", "D": "Burn mark"},
+                        "answer": "A",
+                    },
+                    {
+                        "task": "Defect Description",
+                        "options": {
+                            "A": f"Unique fine linear mark number {idx}",
+                            "B": f"Unique dark circular stain number {idx}",
+                            "C": f"Unique flaky white patch number {idx}",
+                            "D": f"Unique glossy raised bump number {idx}",
+                        },
+                        "answer": "A",
+                    },
+                    {
+                        "task": "Anomaly Detection",
+                        "options": {"A": "Yes.", "B": "No."},
+                        "answer": "A" if idx < 35 else "B",
+                    },
+                ],
+            })
+        stats = build_corpus_option_stats(rows)
+        letter_ids = {"A": 10, "B": 11, "C": 12, "D": 13}
+
+        # Open-ended unique DD sentence MUST receive exact None (0.000000 offset, zero self-leakage!)
+        dd_mcq = rows[0]["mcqs"][1]
+        self.assertIsNone(compute_mcq_prior_offsets(dd_mcq, stats, letter_ids, alpha=8.0, tau=1.0))
+
+        # Binary AD receives positive offset on majority "Yes" and negative on minority "No"
+        ad_mcq = rows[0]["mcqs"][2]
+        ad_off = compute_mcq_prior_offsets(ad_mcq, stats, letter_ids, alpha=8.0, tau=1.0)
+        self.assertIsNotNone(ad_off)
+        self.assertGreater(ad_off[10], 0.0)
+        self.assertLess(ad_off[11], 0.0)
+
+        # Skewed DC: "Scratch" gets positive offset, "Discoloration" gets negative offset,
+        # dramatically suppressing unfair negative distractor gradient on "Discoloration" while
+        # keeping raw_log_probs (for Trust-Region KL) 100% unadjusted!
+        dc_mcq = rows[0]["mcqs"][0]
+        dc_off = compute_mcq_prior_offsets(dc_mcq, stats, letter_ids, alpha=8.0, tau=1.0)
+        self.assertGreater(dc_off[10], 0.8)
+        self.assertLess(dc_off[11], -1.5)
+
+        base_opt_logits = torch.zeros(20)
+        for tid in letter_ids.values():
+            base_opt_logits[tid] = 10.0  # Realistic LLM state: probability mass concentrated on valid option letters
+        logits_std = base_opt_logits.clone().requires_grad_(True)
+        loss_std, raw_lp_std = compute_universal_focal_ce(logits_std, 10, gamma=0.0, prior_offsets=None)
+        loss_std.backward()
+        grad_discolor_std = float(logits_std.grad[11].item())  # positive dL/dz_11 pushes z_11 DOWN
+
+        logits_la = base_opt_logits.clone().requires_grad_(True)
+        loss_la, raw_lp_la = compute_universal_focal_ce(logits_la, 10, gamma=0.0, prior_offsets=dc_off)
+        loss_la.backward()
+        grad_discolor_la = float(logits_la.grad[11].item())
+
+        self.assertTrue(torch.equal(raw_lp_std, raw_lp_la))
+        # Exact theoretical LOO ratio for N=40, alpha=8, M=4: (4 * (0 + 2) / (39 + 8)) = 8/47 (~83% suppression; >97% at N=300)
+        self.assertAlmostEqual(grad_discolor_la / grad_discolor_std, 8.0 / 47.0, places=2)
+
+        # 2. Null-Equilibrium Flow Matching on normal record WITHOUT teacher_inputs (0 teacher forward passes)
+        torch.manual_seed(91)
+        base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        for p in base.parameters():
+            p.requires_grad_(False)
+        mod = FlowRegModule(
+            hidden_size=32,
+            num_registers=6,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=32,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=2,
+            noise_sigma=0.0,
+            use_l0_comparison=True,
+            robust_snr_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=5,
+        )
+        with torch.no_grad():
+            for p in mod.parameters():
+                p.normal_(mean=0.0, std=0.08)  # Non-zero velocity field -> must incur positive Null-Eq FM loss!
+        wrapper = FlowRegWrapper(base, mod)
+        trainable = [p for p in mod.parameters() if p.requires_grad]
+
+        seq_norm = torch.tensor([[1, 11, 10, 10, 10, 10, 12, 3, 11, 10, 10, 10, 10, 12, 45, 46]])
+        norm_rec = {
+            "record": {"id": "norm_0", "defective": False, "defect_type": None},
+            "qa_items": [{
+                "mcq_idx": 0,
+                "record": {"id": "norm_0", "defective": False, "defect_type": None},
+                "mcq": ad_mcq,
+                "task": "Anomaly Detection",
+                "is_obj_task": False,
+                "is_defective": False,
+                "is_logical": False,
+                "is_think": False,
+                "gold_id": 11,
+                "target_1d": None,
+                "ans_idx": -1,
+                "inputs": {"input_ids": seq_norm, "attention_mask": torch.ones_like(seq_norm)},
+                "prior_inputs": None,
+            }],
+            "need_teacher": True,
+            "teacher_inputs": None,  # Proves zero teacher forward pass is needed for normal images!
+            "preserve_prompt": None,
+        }
+        args_null = SimpleNamespace(
+            mode="flow",
+            grad_accum=1,
+            max_micro_tokens=4096,
+            stratified_fm=True,
+            null_eq_flow=True,
+            null_normal_flow=False,
+            uniform_loss=True,
+            logit_adjust_tau=1.0,
+            logit_adjust_alpha=8.0,
+            _option_stats=stats,
+            balance_ad_prior=False,
+            universal_kl=False,
+            focal_gamma=0.0,
+            lambda_align=1.0,
+            lambda_prior_kl=0.0,
+            lambda_kl=0.0,
+            lambda_ev=0.35,
+            lambda_gate=0.0,
+            lambda_null=0.0,
+            lambda_ortho=0.0,
+            lambda_disp=0.0,
+            preserve_prob=0.0,
+        )
+        st_null = backward_micro_batch(
+            wrapper=wrapper,
+            processor=None,
+            prepared_records=[norm_rec],
+            trainable_params=trainable,
+            letter_ids=letter_ids,
+            space_letter_ids=letter_ids,
+            pad_token_id=0,
+            args=args_null,
+            dispersion_bank=None,
+            rng=random.Random(7),
+            device="cpu",
+        )
+        self.assertGreater(st_null["align_loss_sum"], 0.0)
+        self.assertGreater(float(mod.velocity_net.out_proj.weight.grad.abs().sum().item()), 0.0)
 
 
 if __name__ == "__main__":

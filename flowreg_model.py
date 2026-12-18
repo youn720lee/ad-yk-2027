@@ -370,8 +370,9 @@ class CrossImageComparisonBlock(nn.Module):
                         med = mags.median()
                         mad = (mags - med).abs().median()
                         z = (mags - med) / (1.4826 * mad + 1e-5)
-                        sp = F.softplus(z)
-                        snr_gate = (sp / (1.0 + sp)).unsqueeze(-1)
+                        # Outlier-centered smooth SNR gate (z=0 -> 0.27, z=1 -> 0.50, z=3 -> 0.88):
+                        # suppresses background/pose floor while preserving localized anomalies of any scale (<50% area)
+                        snr_gate = torch.sigmoid(z - 1.0).unsqueeze(-1)
                         diff_q = diff_q * snr_gate
                 else:
                     diff_q = raw_diff_q
@@ -1710,6 +1711,10 @@ class FlowRegWrapper(nn.Module):
                 target = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
                 if target.shape[0] == 1 and pred.shape[0] > 1:
                     target = target.expand(pred.shape[0], -1, -1)
+                t_null = ctx.get("teacher_is_null")
+                if t_null is not None:
+                    null_mask = t_null.to(device=hidden.device, dtype=torch.bool).view(-1, 1, 1)
+                    target = torch.where(null_mask, h_r.detach().float(), target)
                 scale_b = target.pow(2).mean(dim=(1, 2)).clamp_min(1e-4)
                 mse_b = (pred - target).pow(2).mean(dim=(1, 2)) / scale_b
                 ctx["align_loss"] = mse_b.mean()
@@ -1730,11 +1735,15 @@ class FlowRegWrapper(nn.Module):
                 h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
             )
             prompt_enc = vnet.encode_question_tokens(q_tokens)
-            # 1. Flow Matching loss against self-teacher target (training only; conflict-free visual transport)
+            # 1. Flow Matching loss against self-teacher target (or Null-Equilibrium R_0 on intact normal images)
             if ctx.get("teacher_target") is not None:
                 x1 = ctx["teacher_target"].to(device=hidden.device, dtype=torch.float32)
                 if x1.shape[0] == 1 and hidden.shape[0] > 1:
                     x1 = x1.expand(hidden.shape[0], -1, -1)
+                t_null = ctx.get("teacher_is_null")
+                if t_null is not None:
+                    null_mask = t_null.to(device=hidden.device, dtype=torch.bool).view(-1, 1, 1)
+                    x1 = torch.where(null_mask, h_r.detach().float(), x1)
                 scale_b = x1.pow(2).mean(dim=(1, 2)).clamp_min(1e-4)
                 rms_b = scale_b.sqrt()[:, None, None]
                 if cfg["flow_source"] == "noise":
@@ -1854,6 +1863,7 @@ class FlowRegWrapper(nn.Module):
         teacher_target=None,
         teacher_weights=None,
         teacher_t=None,
+        teacher_is_null=None,
         oracle_target=None,
         target_lengths=None,
         mode=None,
@@ -1883,6 +1893,7 @@ class FlowRegWrapper(nn.Module):
             mode=effective_mode,
             teacher_target=teacher_target,
             teacher_weights=teacher_weights,
+            teacher_is_null=teacher_is_null,
             teacher_t=teacher_t,
             oracle_target=oracle_target,
             use_trainable_embeds=use_trainable_embeds,

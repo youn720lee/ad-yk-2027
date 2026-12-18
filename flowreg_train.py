@@ -85,16 +85,89 @@ LEGACY_V3_TASK_WEIGHTS = {
 }
 
 
-def compute_universal_focal_ce(logits_1d, target_id, gamma=0.75):
-    """Task-agnostic & class-agnostic Focal Cross-Entropy: -(1 - p_t)^gamma * log(p_t)."""
-    log_probs = F.log_softmax(logits_1d.float().unsqueeze(0), dim=-1)
-    log_pt = log_probs[0, int(target_id)]
+def normalize_option_concept(text):
+    """Canonicalize option text via standard alphanumeric casefolding (zero domain keywords)."""
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").casefold()).strip()
+
+
+def build_corpus_option_stats(train_rows):
+    """Count total appearances and gold selections of each normalized option phrase in train_rows."""
+    appear_counts = Counter()
+    gold_counts = Counter()
+    for rec in train_rows:
+        for mcq in rec.get("mcqs", ()):
+            opts = mcq.get("options") or {}
+            ans = str(mcq.get("answer") or "").strip().upper()
+            for letter, txt in opts.items():
+                key = normalize_option_concept(txt)
+                if not key:
+                    continue
+                appear_counts[key] += 1
+                if str(letter).strip().upper() == ans:
+                    gold_counts[key] += 1
+    return {"appear": appear_counts, "gold": gold_counts}
+
+
+def compute_mcq_prior_offsets(mcq, option_stats, token_id_map, alpha=8.0, tau=1.0):
+    """Leave-One-Out Prior-Neutral Logit Adjustment (Menon et al., ICLR 2021).
+
+    Returns {token_id: tau * log(M * pi_LOO(c_k))} centered at 0 for uniform 1/M chance:
+      - Unique open-ended sentences (DD, DA, OA; appear == 1) -> exact 0.000000 (zero self-leakage).
+      - Balanced options (DL, OC) -> ~0.000.
+      - Binary AD (Yes/No) -> exact 50:50 prior calibration.
+      - Skewed recurring taxonomy nouns (DC) -> cancels frequency bonus & distractor penalty.
+    """
+    if not option_stats or tau <= 0.0 or not token_id_map:
+        return None
+    opts = mcq.get("options") or {}
+    m_choices = len(opts)
+    if m_choices < 2:
+        return None
+    ans = str(mcq.get("answer") or "").strip().upper()
+    appear_counts = option_stats["appear"]
+    gold_counts = option_stats["gold"]
+    alpha = max(1e-3, float(alpha))
+    tau = float(tau)
+    offsets = {}
+    any_nonzero = False
+    for letter, txt in opts.items():
+        let_u = str(letter).strip().upper()
+        tok_id = token_id_map.get(let_u)
+        if tok_id is None:
+            continue
+        key = normalize_option_concept(txt)
+        if not key:
+            continue
+        is_gold = 1 if let_u == ans else 0
+        n_app_loo = max(0, int(appear_counts.get(key, 0)) - 1)
+        n_gold_loo = max(0, int(gold_counts.get(key, 0)) - is_gold)
+        pi_loo = (n_gold_loo + alpha / float(m_choices)) / (n_app_loo + alpha)
+        val = tau * math.log(max(1e-6, float(m_choices) * pi_loo))
+        if abs(val) > 1e-7:
+            any_nonzero = True
+            offsets[int(tok_id)] = float(val)
+    return offsets if any_nonzero else None
+
+
+def compute_universal_focal_ce(logits_1d, target_id, gamma=0.75, prior_offsets=None):
+    """Task-agnostic & class-agnostic (Logit-Adjusted) Cross-Entropy; returns (loss, raw_log_probs)."""
+    raw_f = logits_1d.float().unsqueeze(0)
+    raw_log_probs = F.log_softmax(raw_f, dim=-1)
+    if prior_offsets:
+        adj_f = raw_f.clone()
+        for tok_id, delta_val in prior_offsets.items():
+            if 0 <= int(tok_id) < adj_f.shape[1]:
+                adj_f[0, int(tok_id)] = adj_f[0, int(tok_id)] + float(delta_val)
+        ce_log_probs = F.log_softmax(adj_f, dim=-1)
+    else:
+        ce_log_probs = raw_log_probs
+    log_pt = ce_log_probs[0, int(target_id)]
     nll = -log_pt
     if gamma <= 0.0:
-        return nll, log_probs
+        return nll, raw_log_probs
     pt = log_pt.exp().clamp(0.0, 1.0)
     mod = (1.0 - pt).clamp_min(0.0).pow(float(gamma))
-    return mod * nll, log_probs
+    return mod * nll, raw_log_probs
 
 OBJECT_PRESERVATION_PROMPTS = (
     "What is the primary color of the intact object shown in the inspection image?",
@@ -576,10 +649,13 @@ def options():
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
     parser.add_argument("--robust-snr-l0", dest="robust_snr_l0", action="store_true", default=True,
-                        help="Viewpoint-tolerant median-MAD spatial concentration SNR gating on Query->Ref L0 residual")
+                        help="Outlier-centered median-MAD SNR gating on Query->Ref L0 residual")
     parser.add_argument("--no-robust-snr-l0", dest="robust_snr_l0", action="store_false")
-    parser.add_argument("--max-transport-ratio", type=float, default=0.45,
-                        help="Radial Trust-Ball bound ||Delta R||_rms < ratio * ||R_0||_rms preventing attention-sink collapse (0=off)")
+    parser.add_argument("--max-transport-ratio", type=float, default=1.15,
+                        help="Calibrated Trust-Ball bound ||Delta R||_rms < ratio * ||R_0||_rms (~0.48 RMS; preserves erank>3 while blocking sinks)")
+    parser.add_argument("--null-eq-flow", dest="null_eq_flow", action="store_true", default=True,
+                        help="Null-Equilibrium Flow Matching: supervise normal images toward R_1* = R_0 (u_target = 0) inside L_FM")
+    parser.add_argument("--no-null-eq-flow", dest="null_eq_flow", action="store_false")
     parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=False,
                         help="Optional reverse Ref->Query L0 path (default False to preserve 3D multi-view occlusion invariance)")
     parser.add_argument("--no-bidirectional-l0", dest="bidirectional_l0", action="store_false")
@@ -614,20 +690,24 @@ def options():
     parser.add_argument("--lora-start-layer", type=int, default=5)
     parser.add_argument("--lora-lr", type=float, default=3e-5)
 
-    # Auxiliary training-time evidence grounding (0.35 keeps dense semantic gradients; 100% Direct eval!)
-    parser.add_argument("--think-prob", type=float, default=0.35,
-                        help="Training-only auxiliary <think> evidence supervision prob (eval stays 1-token Direct)")
+    # Pure 1-Token Direct training by default (optional --think-prob > 0 for rationale ablation)
+    parser.add_argument("--think-prob", type=float, default=0.0,
+                        help="Optional <think> evidence supervision prob (default 0.0 = pure 1-token Direct)")
     parser.add_argument("--lambda-ev", type=float, default=0.35,
                         help="Weight on <think> rationale CE when think-prob > 0")
     parser.add_argument("--val-think-images", type=int, default=0,
                         help="Stratified val images for Thinking evaluation (0 = skip slow Thinking val)")
 
-    # Dual Multimodal + Language-Prior Trust-Region Objective (zero per-task weights, zero per-class rules)
+    # Pure 3-Term Objective: Prior-Neutral LA-CE + Null-Equilibrium FM + Universal Multimodal Trust-Region KL
     parser.add_argument("--uniform-loss", dest="uniform_loss", action="store_true", default=True,
                         help="Identical unit task weight (1.0) across all 7 tasks")
     parser.add_argument("--no-uniform-loss", dest="uniform_loss", action="store_false")
-    parser.add_argument("--balance-ad-prior", dest="balance_ad_prior", action="store_true", default=True,
-                        help="Normalize empirical normal:defective dataset count to 50:50 expected binary weight (mean=1.0)")
+    parser.add_argument("--logit-adjust-tau", type=float, default=1.0,
+                        help="Menon et al. (ICLR 2021) Leave-One-Out Prior-Neutral Logit Adjustment temperature (0=off)")
+    parser.add_argument("--logit-adjust-alpha", type=float, default=8.0,
+                        help="Dirichlet smoothing concentration centered at uniform 1/M chance for LOO option prior")
+    parser.add_argument("--balance-ad-prior", dest="balance_ad_prior", action="store_true", default=False,
+                        help="Optional loss-weight AD balance (False when logit-adjust-tau > 0 already calibrates AD in logit space)")
     parser.add_argument("--no-balance-ad-prior", dest="balance_ad_prior", action="store_false")
     parser.add_argument("--universal-kl", dest="universal_kl", action="store_true", default=True,
                         help="Apply multimodal trust-region KL(p_base || p_theta) uniformly across ALL 7 tasks")
@@ -635,9 +715,9 @@ def options():
     parser.add_argument("--focal-gamma", type=float, default=0.0,
                         help="Optional Focal CE exponent (0.0 = full-gradient Cross-Entropy)")
     parser.add_argument("--lambda-align", type=float, default=1.0)
-    parser.add_argument("--lambda-prior-kl", type=float, default=0.50,
-                        help="Null-Visual Language-Prior KL(p_base(.|empty,Q) || p_theta(.|empty,Q)) across all MCQs")
-    parser.add_argument("--lambda-kl", type=float, default=0.30,
+    parser.add_argument("--lambda-prior-kl", type=float, default=0.0,
+                        help="Optional Null-Visual text-only KL (default 0.0; covered cleanly by universal-kl)")
+    parser.add_argument("--lambda-kl", type=float, default=0.25,
                         help="Unified multimodal trust-region KL weight across all 7 tasks (prevents OOD taxonomy regressions)")
     parser.add_argument("--lambda-gate", type=float, default=0.0)
     parser.add_argument("--lambda-null", type=float, default=0.0)
@@ -679,6 +759,7 @@ def options():
         args.use_l0_comparison = False
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
+        args.null_eq_flow = False
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -692,6 +773,7 @@ def options():
         args.lora_r = 0
         args.think_prob = 0.0
         args.uniform_loss = True
+        args.logit_adjust_tau = 0.0
         args.balance_ad_prior = False
         args.universal_kl = False
         args.focal_gamma = 0.0
@@ -706,6 +788,7 @@ def options():
         args.use_l0_comparison = False
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
+        args.null_eq_flow = False
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -719,6 +802,7 @@ def options():
         args.lora_r = 0
         args.think_prob = 0.0
         args.uniform_loss = True
+        args.logit_adjust_tau = 0.0
         args.balance_ad_prior = False
         args.universal_kl = False
         args.focal_gamma = 0.0
@@ -733,6 +817,7 @@ def options():
         args.use_l0_comparison = True
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
+        args.null_eq_flow = False
         args.bidirectional_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
@@ -746,6 +831,7 @@ def options():
         args.think_prob = 0.60
         args.val_think_images = 72
         args.uniform_loss = False
+        args.logit_adjust_tau = 0.0
         args.balance_ad_prior = True
         args.universal_kl = False
         args.focal_gamma = 0.0
@@ -766,8 +852,12 @@ def options():
                 tag += "-SNRL0"
             else:
                 tag += "-L0C"
+        if args.null_eq_flow:
+            tag += "-NullFM"
         if args.max_transport_ratio > 0.0:
             tag += f"-TB{int(round(100 * args.max_transport_ratio))}"
+        if args.logit_adjust_tau > 0.0:
+            tag += "-LA"
         if args.query_readout:
             tag += "-QRead"
         if args.prompt_cross_attn:
@@ -1209,7 +1299,8 @@ def backward_micro_batch(
     qa_scale = 4.0 * float(args.grad_accum)
     n_images = len(prepared_records)
 
-    # 1. Resolve Stationary Frozen Layer-4 Teacher Targets (Epoch 1 GPU -> Epoch 2..N 0ms RAM Cache)
+    # 1. Resolve Stationary Frozen Layer-4 Teacher Targets (or 0-ms Null-Equilibrium R_0 on normal images)
+    null_eq_flow = bool(getattr(args, "null_eq_flow", False))
     qa_items = []
     n_teacher_imgs = 0
     for p_rec in prepared_records:
@@ -1217,24 +1308,26 @@ def backward_micro_batch(
         rec_id = str(record.get("id") or record["image"])
         rec_qas = p_rec["qa_items"]
         need_teacher = p_rec["need_teacher"]
+        is_null_eq = bool(need_teacher and null_eq_flow and (not bool(record.get("defective"))))
         x1 = None
         if need_teacher:
             n_teacher_imgs += 1
-            if teacher_cache is not None and rec_id in teacher_cache:
-                x1 = teacher_cache[rec_id].to(device=device, dtype=torch.float32, non_blocking=True)
-            else:
-                t_cpu = p_rec["teacher_inputs"]
-                t_gpu = {
-                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
-                    for k, v in t_cpu.items()
-                }
-                with _base_no_adapter_ctx(wrapper.base_model):
-                    x1 = wrapper.extract_teacher_target(t_gpu)
-                if teacher_cache is not None:
-                    teacher_cache[rec_id] = x1.detach().to(device="cpu", dtype=torch.bfloat16)
+            if not is_null_eq:
+                if teacher_cache is not None and rec_id in teacher_cache:
+                    x1 = teacher_cache[rec_id].to(device=device, dtype=torch.float32, non_blocking=True)
+                else:
+                    t_cpu = p_rec["teacher_inputs"]
+                    t_gpu = {
+                        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+                        for k, v in t_cpu.items()
+                    }
+                    with _base_no_adapter_ctx(wrapper.base_model):
+                        x1 = wrapper.extract_teacher_target(t_gpu)
+                    if teacher_cache is not None:
+                        teacher_cache[rec_id] = x1.detach().to(device="cpu", dtype=torch.bfloat16)
 
         m_total = len(rec_qas)
-        if x1 is not None and m_total > 0:
+        if (x1 is not None or is_null_eq) and m_total > 0:
             if getattr(args, "stratified_fm", True) and args.mode == "flow" and m_total > 1:
                 perm = list(range(m_total))
                 rng.shuffle(perm)
@@ -1253,7 +1346,8 @@ def backward_micro_batch(
 
         for i, q_it in enumerate(rec_qas):
             item = dict(q_it)
-            item["teacher_x1"] = x1 if w_vals[i] > 0.0 else None
+            item["teacher_x1"] = x1 if (w_vals[i] > 0.0 and not is_null_eq) else None
+            item["teacher_is_null"] = bool(is_null_eq and w_vals[i] > 0.0)
             item["teacher_w"] = float(w_vals[i])
             item["teacher_t"] = float(t_vals[i])
             item["is_first_of_rec"] = (i == 0)
@@ -1304,10 +1398,15 @@ def backward_micro_batch(
                 [it["teacher_x1"] if it["teacher_x1"] is not None else dummy_x1 for it in sub_items],
                 dim=0,
             )
+            t_null_b = torch.tensor(
+                [bool(it.get("teacher_is_null", False)) for it in sub_items],
+                device=device,
+                dtype=torch.bool,
+            )
             t_weights_b = torch.tensor([it["teacher_w"] for it in sub_items], device=device, dtype=torch.float32)
             t_time_b = torch.tensor([it["teacher_t"] for it in sub_items], device=device, dtype=torch.float32)
         else:
-            t_target_b = t_weights_b = t_time_b = None
+            t_target_b = t_null_b = t_weights_b = t_time_b = None
 
         lam_kl = float(getattr(args, "lambda_kl", 0.0))
         lam_prior_kl = float(getattr(args, "lambda_prior_kl", 0.0))
@@ -1315,6 +1414,9 @@ def backward_micro_batch(
         uniform_loss = bool(getattr(args, "uniform_loss", False))
         balance_ad_prior = bool(getattr(args, "balance_ad_prior", False))
         focal_gamma = float(getattr(args, "focal_gamma", 0.0))
+        la_tau = float(getattr(args, "logit_adjust_tau", 0.0))
+        la_alpha = float(getattr(args, "logit_adjust_alpha", 8.0))
+        option_stats = getattr(args, "_option_stats", None)
         ad_def_weight = float(getattr(args, "_ad_def_weight", 1.0))
 
         kl_indices = (
@@ -1360,6 +1462,7 @@ def backward_micro_batch(
                 teacher_target=t_target_b,
                 teacher_weights=t_weights_b,
                 teacher_t=t_time_b,
+                teacher_is_null=t_null_b,
                 target_lengths=target_lengths_b,
                 use_cache=False,
                 logits_to_keep=max_keep,
@@ -1407,9 +1510,17 @@ def backward_micro_batch(
                     ans_loss, ev_loss, ans_logit_live = compute_decoupled_thinking_loss(
                         tail_b, tgt_gpu, it["ans_idx"], lambda_ev=args.lambda_ev, return_live_ans=True
                     )
-                    if focal_gamma > 0.0:
+                    prior_off_b = (
+                        compute_mcq_prior_offsets(mcq, option_stats, space_letter_ids, alpha=la_alpha, tau=la_tau)
+                        if (la_tau > 0.0 and option_stats is not None)
+                        else None
+                    )
+                    if focal_gamma > 0.0 or prior_off_b is not None:
                         ans_loss, student_log_probs = compute_universal_focal_ce(
-                            ans_logit_live, int(tgt_gpu[it["ans_idx"]].item()), gamma=focal_gamma
+                            ans_logit_live,
+                            int(tgt_gpu[it["ans_idx"]].item()),
+                            gamma=focal_gamma,
+                            prior_offsets=prior_off_b,
                         )
                     else:
                         student_log_probs = F.log_softmax(ans_logit_live.unsqueeze(0), dim=-1)
@@ -1418,8 +1529,13 @@ def backward_micro_batch(
                     local_qa_w_sum += float(ans_loss.detach().item()) * w_task
                 else:
                     logits_last = out.logits[b, -1, :].float()
+                    prior_off_b = (
+                        compute_mcq_prior_offsets(mcq, option_stats, letter_ids, alpha=la_alpha, tau=la_tau)
+                        if (la_tau > 0.0 and option_stats is not None)
+                        else None
+                    )
                     qa_loss_b, student_log_probs = compute_universal_focal_ce(
-                        logits_last, it["gold_id"], gamma=focal_gamma
+                        logits_last, it["gold_id"], gamma=focal_gamma, prior_offsets=prior_off_b
                     )
                     pred = predict_option_letter(logits_last.detach(), mcq["options"], letter_ids)
                     local_qa_w_sum += float(qa_loss_b.detach().item()) * w_task
@@ -1612,10 +1728,12 @@ def backward_image_losses(
         (args.think_prob > 0.0) and (rng.random() < args.think_prob)
         for _ in record["mcqs"]
     ]
+    is_def_rec = bool(record["defective"])
+    use_null_eq_rec = bool(getattr(args, "null_eq_flow", False)) and (not is_def_rec)
     need_teacher = (
         args.mode in ("mse", "flow")
         and args.lambda_align > 0.0
-        and (bool(record["defective"]) or not args.null_normal_flow)
+        and (is_def_rec or use_null_eq_rec or not args.null_normal_flow)
     )
     t_inp = (
         build_teacher_inputs(
@@ -1625,9 +1743,10 @@ def backward_image_losses(
             placeholder_id,
             teacher_mode=args.teacher_mode,
             num_slots=int(wrapper.flowreg.config.get("num_slots", 1)),
+            include_full_query=bool(getattr(args, "multi_scale_teacher", False)),
             device="cpu",
         )
-        if need_teacher
+        if (need_teacher and not use_null_eq_rec)
         else None
     )
     has_obj_mcq = any(m["task"] in ("Object Analysis", "Object Classification") for m in record["mcqs"])
@@ -1720,7 +1839,7 @@ def run(args):
     provenance_args = {
         k: (str(v) if isinstance(v, Path) else v)
         for k, v in vars(args).items()
-        if k not in ("log_every", "workers", "prefetch", "micro_batch_images", "max_micro_tokens")
+        if (not k.startswith("_")) and k not in ("log_every", "workers", "prefetch", "micro_batch_images", "max_micro_tokens")
     }
     settings = dict(
         args=provenance_args,
@@ -1901,6 +2020,11 @@ def run(args):
     else:
         ad_norm_weight = (float(n_def_total) / float(max(1, n_norm))) if n_norm > 0 else 1.0
         args._ad_def_weight = 1.0
+    args._option_stats = (
+        build_corpus_option_stats(train_rows)
+        if float(getattr(args, "logit_adjust_tau", 0.0)) > 0.0
+        else None
+    )
     backbone_desc = (
         f"backbone 100% frozen"
         if n_lora == 0
@@ -1911,14 +2035,14 @@ def run(args):
     print(
         f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | "
         f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, spatial2d={args.spatial_l0}) | "
-        f"TrustBall={args.max_transport_ratio:.2f} | MultiScaleR*={args.multi_scale_teacher} | "
+        f"NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | MultiScaleR*={args.multi_scale_teacher} | "
         f"think_prob={args.think_prob:.2f} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
     print(
-        f"  Losses : uniform_tasks={args.uniform_loss} (AD_50:50={args.balance_ad_prior}) | "
-        f"prior_kl={args.lambda_prior_kl} | vis_kl={args.lambda_kl} (univ={args.universal_kl}) | "
-        f"align={args.lambda_align} | focal_gamma={args.focal_gamma}",
+        f"  Losses : LA_tau={args.logit_adjust_tau} (alpha={args.logit_adjust_alpha}, phrases={len(args._option_stats['appear']) if args._option_stats else 0:,}) | "
+        f"uniform_tasks={args.uniform_loss} | vis_kl={args.lambda_kl} (univ={args.universal_kl}) | "
+        f"align={args.lambda_align} | prior_kl={args.lambda_prior_kl}",
         flush=True,
     )
     print(
@@ -2048,12 +2172,18 @@ def run(args):
                     (args.think_prob > 0.0) and (probe_rng.random() < args.think_prob)
                     for _ in rec["mcqs"]
                 ]
+                is_def_job = bool(rec["defective"])
+                use_null_eq_job = bool(getattr(args, "null_eq_flow", False)) and (not is_def_job)
                 need_t = (
                     args.mode in ("mse", "flow")
                     and args.lambda_align > 0.0
-                    and (bool(rec["defective"]) or not args.null_normal_flow)
+                    and (is_def_job or use_null_eq_job or not args.null_normal_flow)
                 )
-                build_t_inp = need_t and not (teacher_cache is not None and rec_id in teacher_cache)
+                build_t_inp = (
+                    need_t
+                    and (not use_null_eq_job)
+                    and not (teacher_cache is not None and rec_id in teacher_cache)
+                )
                 has_obj_mcq = any(m["task"] in ("Object Analysis", "Object Classification") for m in rec["mcqs"])
                 do_pres = (
                     (not has_obj_mcq)
