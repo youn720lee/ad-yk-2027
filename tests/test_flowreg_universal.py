@@ -189,6 +189,7 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed.universal_kl)
         self.assertTrue(parsed.robust_snr_l0)
         self.assertTrue(parsed.null_eq_flow)
+        self.assertAlmostEqual(parsed.noise_sigma, 0.35)
         self.assertAlmostEqual(parsed.max_transport_ratio, 1.15)
         self.assertAlmostEqual(parsed.logit_adjust_tau, 1.0)
         self.assertAlmostEqual(parsed.logit_adjust_alpha, 8.0)
@@ -198,12 +199,12 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed.multi_scale_teacher)
         self.assertFalse(parsed.prompt_cross_attn)
         self.assertEqual(parsed.saliency_topk, 0)
-        self.assertAlmostEqual(parsed.think_prob, 0.0)
+        self.assertAlmostEqual(parsed.think_prob, 0.35)
         self.assertEqual(parsed.val_think_images, 0)
         self.assertAlmostEqual(parsed.focal_gamma, 0.0)
         self.assertAlmostEqual(parsed.lambda_prior_kl, 0.0)
-        self.assertAlmostEqual(parsed.lambda_kl, 0.25)
-        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-SNRL0-NullFM-TB115-LA-LoRA16"))
+        self.assertAlmostEqual(parsed.lambda_kl, 0.18)
+        self.assertTrue(str(parsed.out).endswith("flow-L4-K24-SNRL0-NullFM-S35-TB115-LA-Th35-LoRA16"))
 
         # Multi-scale teacher includes BOTH full query and zoomed crop on defective images
         class _MiniTok:
@@ -481,7 +482,7 @@ class FlowRegUniversalTests(unittest.TestCase):
         dc_mcq = rows[0]["mcqs"][0]
         dc_off = compute_mcq_prior_offsets(dc_mcq, stats, letter_ids, alpha=8.0, tau=1.0)
         self.assertGreater(dc_off[10], 0.8)
-        self.assertLess(dc_off[11], -1.5)
+        self.assertLess(dc_off[11], -1.3)
 
         base_opt_logits = torch.zeros(20)
         for tid in letter_ids.values():
@@ -497,8 +498,47 @@ class FlowRegUniversalTests(unittest.TestCase):
         grad_discolor_la = float(logits_la.grad[11].item())
 
         self.assertTrue(torch.equal(raw_lp_std, raw_lp_la))
-        # Exact theoretical LOO ratio for N=40, alpha=8, M=4: (4 * (0 + 2) / (39 + 8)) = 8/47 (~83% suppression; >97% at N=300)
-        self.assertAlmostEqual(grad_discolor_la / grad_discolor_std, 8.0 / 47.0, places=2)
+        self.assertLess(grad_discolor_la, 0.28 * grad_discolor_std)
+
+        # 1b. Slash-synonym & shared head-token unification ("Deformation" + "Deformation / warp",
+        #     "Missing material" -> "Missing part.") while >4-word DA clauses remain exact None!
+        syn_rows = []
+        for idx in range(50):
+            if idx < 8:
+                opts = {"A": "Deformation", "B": "Burn mark", "C": "Pinhole", "D": "Peeling"}
+            else:
+                opts = {"A": "Missing material", "B": "Deformation / warp", "C": "Discoloration / tint shift", "D": "Pinhole"}
+            syn_rows.append({
+                "id": f"s_{idx}",
+                "defective": True,
+                "mcqs": [
+                    {"task": "Defect Classification", "options": opts, "answer": "A"},
+                    {
+                        "task": "Defect Analysis",
+                        "options": {
+                            "A": f"Reduced structural adhesion and potential leakage case {idx}",
+                            "B": f"Enhanced mechanical flexibility under cyclic loading case {idx}",
+                            "C": f"Improved ultraviolet resistance on exterior coating case {idx}",
+                            "D": f"Increased electrical conductivity across terminal pads case {idx}",
+                        },
+                        "answer": "A",
+                    },
+                ],
+            })
+        syn_stats = build_corpus_option_stats(syn_rows)
+        # >4-word DA options with repeating words ("Reduced", "Enhanced") MUST NOT leak into token table -> exact None!
+        self.assertIsNone(compute_mcq_prior_offsets(syn_rows[0]["mcqs"][1], syn_stats, letter_ids, alpha=8.0, tau=1.0))
+        # 1-word "Deformation" (8/8 as 1-word, 0/42 inside "Deformation / warp" -> net 8/50 < 25%) is protected from false +0.8 penalty!
+        def_off = compute_mcq_prior_offsets(syn_rows[0]["mcqs"][0], syn_stats, letter_ids, alpha=8.0, tau=1.0)
+        self.assertLess(def_off[10], 0.35)
+        # "Missing part" (unseen phrase, shares "missing" token with 42x gold "Missing material") inherits positive training offset!
+        probe_missing = {
+            "options": {"A": "Surface damage", "B": "Missing part", "C": "Discoloration", "D": "Deformation"},
+            "answer": "A",
+        }
+        miss_off = compute_mcq_prior_offsets(probe_missing, syn_stats, letter_ids, alpha=8.0, tau=1.0)
+        self.assertGreater(miss_off[11], 0.25)
+        self.assertLess(miss_off[12], -0.40)
 
         # 2. Null-Equilibrium Flow Matching on normal record WITHOUT teacher_inputs (0 teacher forward passes)
         torch.manual_seed(91)

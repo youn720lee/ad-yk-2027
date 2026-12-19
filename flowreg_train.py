@@ -85,37 +85,85 @@ LEGACY_V3_TASK_WEIGHTS = {
 }
 
 
+_SHORT_LABEL_MAX_WORDS = 4
+_OPTION_STOPWORDS = frozenset({
+    "a", "an", "as", "at", "by", "in", "of", "on", "or", "to",
+    "the", "and", "for", "with", "from", "into", "onto", "near", "that", "this",
+    "are", "was", "were", "has", "have",
+})
+
+
 def normalize_option_concept(text):
     """Canonicalize option text via standard alphanumeric casefolding (zero domain keywords)."""
     return re.sub(r"[^a-z0-9]+", " ", str(text or "").casefold()).strip()
 
 
+def _extract_short_label_tokens(norm_key):
+    """Extract informative tokens from a short category/taxonomy label (includes 'no'/'yes')."""
+    if not norm_key:
+        return ()
+    seen = []
+    for tok in norm_key.split():
+        if len(tok) >= 2 and tok not in _OPTION_STOPWORDS and tok not in seen:
+            seen.append(tok)
+    return tuple(seen)
+
+
+def _is_short_label_mcq(opts):
+    """True when every option in an MCQ is a concise taxonomy/category label (<= 4 words)."""
+    if not opts:
+        return False
+    max_w = 0
+    for txt in opts.values():
+        w_cnt = len(normalize_option_concept(txt).split())
+        if w_cnt > _SHORT_LABEL_MAX_WORDS:
+            return False
+        if w_cnt > max_w:
+            max_w = w_cnt
+    return max_w >= 1
+
+
 def build_corpus_option_stats(train_rows):
-    """Count total appearances and gold selections of each normalized option phrase in train_rows."""
+    """Count phrase-level and short-label token-level appearances/wins across train_rows."""
     appear_counts = Counter()
     gold_counts = Counter()
+    tok_appear_counts = Counter()
+    tok_gold_counts = Counter()
     for rec in train_rows:
         for mcq in rec.get("mcqs", ()):
             opts = mcq.get("options") or {}
             ans = str(mcq.get("answer") or "").strip().upper()
+            is_short = _is_short_label_mcq(opts)
             for letter, txt in opts.items():
                 key = normalize_option_concept(txt)
                 if not key:
                     continue
+                is_gold = str(letter).strip().upper() == ans
                 appear_counts[key] += 1
-                if str(letter).strip().upper() == ans:
+                if is_gold:
                     gold_counts[key] += 1
-    return {"appear": appear_counts, "gold": gold_counts}
+                if is_short:
+                    for tok in _extract_short_label_tokens(key):
+                        tok_appear_counts[tok] += 1
+                        if is_gold:
+                            tok_gold_counts[tok] += 1
+    return {
+        "appear": appear_counts,
+        "gold": gold_counts,
+        "tok_appear": tok_appear_counts,
+        "tok_gold": tok_gold_counts,
+    }
 
 
 def compute_mcq_prior_offsets(mcq, option_stats, token_id_map, alpha=8.0, tau=1.0):
     """Leave-One-Out Prior-Neutral Logit Adjustment (Menon et al., ICLR 2021).
 
-    Returns {token_id: tau * log(M * pi_LOO(c_k))} centered at 0 for uniform 1/M chance:
-      - Unique open-ended sentences (DD, DA, OA; appear == 1) -> exact 0.000000 (zero self-leakage).
+    Combines exact-phrase LOO prior with short-label (<= 4 words) token-concept LOO prior:
+      - Open-ended multi-word sentences (DD, DA, OA; > 4 words, appear == 1) -> exact 0.000000.
       - Balanced options (DL, OC) -> ~0.000.
-      - Binary AD (Yes/No) -> exact 50:50 prior calibration.
-      - Skewed recurring taxonomy nouns (DC) -> cancels frequency bonus & distractor penalty.
+      - Binary AD (Yes/No) -> exact symmetric 50:50 prior calibration.
+      - Skewed taxonomy nouns & slash-synonyms (e.g. 'Discoloration' + 'Discoloration / tint shift',
+        'Deformation' + 'Deformation / warp', 'Missing material/part') -> cancels corpus skew.
     """
     if not option_stats or tau <= 0.0 or not token_id_map:
         return None
@@ -126,7 +174,11 @@ def compute_mcq_prior_offsets(mcq, option_stats, token_id_map, alpha=8.0, tau=1.
     ans = str(mcq.get("answer") or "").strip().upper()
     appear_counts = option_stats["appear"]
     gold_counts = option_stats["gold"]
+    tok_appear_counts = option_stats.get("tok_appear")
+    tok_gold_counts = option_stats.get("tok_gold")
+    is_short = _is_short_label_mcq(opts) and (tok_appear_counts is not None) and (tok_gold_counts is not None)
     alpha = max(1e-3, float(alpha))
+    tok_alpha = 2.0 * alpha
     tau = float(tau)
     offsets = {}
     any_nonzero = False
@@ -141,8 +193,22 @@ def compute_mcq_prior_offsets(mcq, option_stats, token_id_map, alpha=8.0, tau=1.
         is_gold = 1 if let_u == ans else 0
         n_app_loo = max(0, int(appear_counts.get(key, 0)) - 1)
         n_gold_loo = max(0, int(gold_counts.get(key, 0)) - is_gold)
-        pi_loo = (n_gold_loo + alpha / float(m_choices)) / (n_app_loo + alpha)
-        val = tau * math.log(max(1e-6, float(m_choices) * pi_loo))
+        pi_phrase = (n_gold_loo + alpha / float(m_choices)) / (n_app_loo + alpha)
+        log_prior = math.log(max(1e-6, float(m_choices) * pi_phrase))
+
+        if is_short:
+            toks = _extract_short_label_tokens(key)
+            if toks:
+                tok_logs = []
+                for tok in toks:
+                    t_app_loo = max(0, int(tok_appear_counts.get(tok, 0)) - 1)
+                    t_gold_loo = max(0, int(tok_gold_counts.get(tok, 0)) - is_gold)
+                    pi_tok = (t_gold_loo + tok_alpha / float(m_choices)) / (t_app_loo + tok_alpha)
+                    tok_logs.append(math.log(max(1e-6, float(m_choices) * pi_tok)))
+                log_tok_mean = sum(tok_logs) / float(len(tok_logs))
+                log_prior = 0.5 * log_prior + 0.5 * log_tok_mean
+
+        val = tau * log_prior
         if abs(val) > 1e-7:
             any_nonzero = True
             offsets[int(tok_id)] = float(val)
@@ -642,7 +708,8 @@ def options():
     parser.add_argument("--ode-steps", type=int, default=4)
     parser.add_argument("--solver", choices=SOLVERS, default="euler")
     parser.add_argument("--flow-source", choices=SOURCES, default="bridge")
-    parser.add_argument("--noise-sigma", type=float, default=0.05)
+    parser.add_argument("--noise-sigma", type=float, default=0.35,
+                        help="Bridge source noise scale (0.35 prevents x_t shortcut attenuation under NullEqFM)")
     parser.add_argument("--teacher-mode", choices=("visual_semantic", "visual_only"), default="visual_semantic")
 
     # Universal task-agnostic & class-agnostic FlowReg architecture switches
@@ -690,15 +757,15 @@ def options():
     parser.add_argument("--lora-start-layer", type=int, default=5)
     parser.add_argument("--lora-lr", type=float, default=3e-5)
 
-    # Pure 1-Token Direct training by default (optional --think-prob > 0 for rationale ablation)
-    parser.add_argument("--think-prob", type=float, default=0.0,
-                        help="Optional <think> evidence supervision prob (default 0.0 = pure 1-token Direct)")
+    # Training-only auxiliary evidence readout (0.35 recovers dense 70-token DD/OA representation; 100% 1-token Direct eval!)
+    parser.add_argument("--think-prob", type=float, default=0.35,
+                        help="Training-only auxiliary <think> evidence readout prob (eval stays 1-token Direct)")
     parser.add_argument("--lambda-ev", type=float, default=0.35,
                         help="Weight on <think> rationale CE when think-prob > 0")
     parser.add_argument("--val-think-images", type=int, default=0,
                         help="Stratified val images for Thinking evaluation (0 = skip slow Thinking val)")
 
-    # Pure 3-Term Objective: Prior-Neutral LA-CE + Null-Equilibrium FM + Universal Multimodal Trust-Region KL
+    # Principled Objective: Phrase+Concept LOO LA-CE + Null-Equilibrium FM + Universal Multimodal Trust-Region KL
     parser.add_argument("--uniform-loss", dest="uniform_loss", action="store_true", default=True,
                         help="Identical unit task weight (1.0) across all 7 tasks")
     parser.add_argument("--no-uniform-loss", dest="uniform_loss", action="store_false")
@@ -717,8 +784,8 @@ def options():
     parser.add_argument("--lambda-align", type=float, default=1.0)
     parser.add_argument("--lambda-prior-kl", type=float, default=0.0,
                         help="Optional Null-Visual text-only KL (default 0.0; covered cleanly by universal-kl)")
-    parser.add_argument("--lambda-kl", type=float, default=0.25,
-                        help="Unified multimodal trust-region KL weight across all 7 tasks (prevents OOD taxonomy regressions)")
+    parser.add_argument("--lambda-kl", type=float, default=0.18,
+                        help="Unified multimodal trust-region KL weight across all 7 tasks (calibrated ObjKL ~0.11)")
     parser.add_argument("--lambda-gate", type=float, default=0.0)
     parser.add_argument("--lambda-null", type=float, default=0.0)
     parser.add_argument("--lambda-ortho", type=float, default=0.0)
@@ -756,6 +823,7 @@ def options():
     args = parser.parse_args()
 
     if args.v1_compat:
+        args.noise_sigma = 0.05
         args.use_l0_comparison = False
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
@@ -785,6 +853,7 @@ def options():
         args.lambda_disp = 0.0
         args.preserve_prob = 0.0
     elif args.v2_compat:
+        args.noise_sigma = 0.05
         args.use_l0_comparison = False
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
@@ -814,6 +883,7 @@ def options():
         args.lambda_disp = 0.25
         args.preserve_prob = 0.5
     elif args.v3_compat:
+        args.noise_sigma = 0.05
         args.use_l0_comparison = True
         args.robust_snr_l0 = False
         args.max_transport_ratio = 0.0
@@ -854,10 +924,14 @@ def options():
                 tag += "-L0C"
         if args.null_eq_flow:
             tag += "-NullFM"
+        if abs(args.noise_sigma - 0.05) > 1e-6:
+            tag += f"-S{int(round(100 * args.noise_sigma))}"
         if args.max_transport_ratio > 0.0:
             tag += f"-TB{int(round(100 * args.max_transport_ratio))}"
         if args.logit_adjust_tau > 0.0:
             tag += "-LA"
+        if args.think_prob > 0.0 and not args.v3_compat:
+            tag += f"-Th{int(round(100 * args.think_prob))}"
         if args.query_readout:
             tag += "-QRead"
         if args.prompt_cross_attn:
