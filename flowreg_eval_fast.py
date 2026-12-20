@@ -1,6 +1,9 @@
 """High-throughput, fairness-verified MMAD evaluator optimized for NVIDIA B300 (275 GB VRAM).
 
-Preserves 100% of the official `scripts/mmad/evaluate_full_qwen.py` evaluation contract:
+Matches the standard ~1MP dynamic-resolution budget (`max_pixels = 1280 * 28 * 28 = 1,003,520`,
+used across Qwen2.5-VL / EMIT / EGVLR / AD-Copilot) by default so `GoodsAD` (3000x3000) does not
+inflate to 18k tokens/QA (cutting full 39,670-QA evaluation from ~9h to ~35-40m, and 320-image
+mini-eval from 23m to ~3.5m; pass `--max-pixels 0` for legacy unresized 16.7MP mode).
   - Exact same MMAD annotation file (SHA-256 verified, 8,366 images / 39,670 questions)
   - Exact same 1-shot normal reference (`random_templates[0]`) and native full image resolution
   - Exact same prompt wording, greedy decoding (`do_sample=False, num_beams=1`), and answer regex
@@ -850,9 +853,9 @@ def main():
     parser.add_argument("--ode-steps", type=int, default=None)
     parser.add_argument("--solver", choices=("euler", "heun"), default=None)
     parser.add_argument("--thinking", action="store_true",
-                        help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EGVLR)")
-    parser.add_argument("--max-pixels", type=int, default=0,
-                        help="Max image pixel budget (0 = native Qwen3-VL 16.7MP; 1003520 = Qwen2.5-VL ~1MP default; 1048576 = 1024x1024)")
+                        help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EMIT / EGVLR)")
+    parser.add_argument("--max-pixels", type=int, default=1003520,
+                        help="Max image pixel budget (default 1003520 = 1280*28*28 ~1MP EMIT/EGVLR/AD-Copilot standard; 0 = unresized 16.7MP)")
     parser.add_argument("--template", choices=("random", "similar"), default="random",
                         help="1-shot reference key from mmad.json ('random' = random_templates[0], 'similar' = similar_templates[0])")
     parser.add_argument("--max-batch-qas", type=int, default=24, help="Max QAs per B300 forward batch (default 24)")
