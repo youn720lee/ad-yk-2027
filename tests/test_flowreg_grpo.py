@@ -1,0 +1,285 @@
+"""CPU unit tests for Coupled Bilevel Flow-GRPO (`flowreg_grpo.py`) and Flow-SDE rollouts."""
+import copy
+from types import SimpleNamespace
+import unittest
+
+import torch
+import torch.nn as nn
+
+import flowreg_grpo as fg
+from flowreg_model import FlowRegModule, FlowRegWrapper
+from tests.test_flowreg_eval_fast import _MaskAwareMockQwen3VL
+
+
+class _MockSamplingQwen3VL(_MaskAwareMockQwen3VL):
+    """Extends mock Qwen3-VL with stochastic sampling support in generate()."""
+
+    def generate(self, input_ids, attention_mask=None, max_new_tokens=6, do_sample=False, temperature=1.0, **kwargs):
+        cur_ids = input_ids
+        cur_mask = attention_mask
+        out0 = self.forward(input_ids=cur_ids, attention_mask=cur_mask)
+        logits = out0.logits[:, -1, :].float()
+        if do_sample:
+            probs = torch.softmax(logits / max(1e-3, float(temperature)), dim=-1)
+            next_tok = torch.multinomial(probs, num_samples=1)
+        else:
+            next_tok = logits.argmax(dim=-1, keepdim=True)
+        chunks = [input_ids, next_tok]
+        for _ in range(max(0, int(max_new_tokens) - 1)):
+            step_out = self.forward(input_ids=next_tok)
+            s_logits = step_out.logits[:, -1, :].float()
+            if do_sample:
+                probs = torch.softmax(s_logits / max(1e-3, float(temperature)), dim=-1)
+                next_tok = torch.multinomial(probs, num_samples=1)
+            else:
+                next_tok = s_logits.argmax(dim=-1, keepdim=True)
+            chunks.append(next_tok)
+        return torch.cat(chunks, dim=1)
+
+
+class FlowRegGRPOTests(unittest.TestCase):
+    def test_flow_sde_logprob_exactness_analytical_kl_and_l0_gradients(self):
+        torch.manual_seed(123)
+        mod = FlowRegModule(
+            hidden_size=32,
+            num_registers=6,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=16,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=4,
+            solver="euler",
+            condition_on_question=True,
+            use_l0_comparison=True,
+            robust_snr_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        # Break exact zero-init symmetry on out_proj so gradients flow into L0 comparison at step 0
+        with torch.no_grad():
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.05)
+
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+
+        bsz_g = 5
+        x_init = torch.randn(bsz_g, 6, 32) * 0.4
+        h_vis = torch.randn(1, 8, 32)
+        h_vis_l0 = torch.randn(1, 8, 32)
+        vis_roles = torch.tensor([[1, 1, 1, 1, 2, 2, 2, 2]], dtype=torch.long)
+        vis_mask = torch.ones((1, 8), dtype=torch.bool)
+        q_summary = torch.randn(1, 32)
+
+        with torch.no_grad():
+            x_end, old_lp, traj, _ = mod.velocity_net.rollout_sde(
+                x_init,
+                h_vis=h_vis,
+                vis_roles=vis_roles,
+                vis_mask=vis_mask,
+                q_summary=q_summary,
+                h_vis_l0=h_vis_l0,
+                steps=4,
+                solver="euler",
+                sde_eta=0.20,
+                sde_decay=0.70,
+                branch_steps=(0, 1),
+            )
+        self.assertEqual(x_end.shape, (bsz_g, 6, 32))
+        self.assertEqual(len(traj), 2)
+
+        new_lp, kl_zero = mod.velocity_net.evaluate_sde_logprob(
+            traj,
+            h_vis=h_vis,
+            vis_roles=vis_roles,
+            vis_mask=vis_mask,
+            q_summary=q_summary,
+            h_vis_l0=h_vis_l0,
+            steps=4,
+            solver="euler",
+            ref_velocity_net=ref_mod.velocity_net,
+        )
+        self.assertTrue(torch.allclose(new_lp, old_lp, atol=1e-5))
+        self.assertTrue(torch.allclose(kl_zero, torch.zeros_like(kl_zero), atol=1e-7))
+
+        adv = torch.tensor([1.2, -0.8, 0.4, -0.5, -0.3], dtype=torch.float32)
+        loss = -(new_lp * adv).mean()
+        loss.backward()
+
+        self.assertIsNotNone(mod.velocity_net.out_proj.weight.grad)
+        self.assertGreater(mod.velocity_net.out_proj.weight.grad.abs().sum().item(), 0.0)
+        self.assertIsNotNone(mod.velocity_net.l0_compare.q_proj.weight.grad)
+        self.assertGreater(mod.velocity_net.l0_compare.q_proj.weight.grad.abs().sum().item(), 0.0)
+
+        # Perturb velocity_net and verify analytical KL becomes strictly positive
+        with torch.no_grad():
+            mod.velocity_net.out_proj.weight.add_(0.05)
+        _, kl_pos = mod.velocity_net.evaluate_sde_logprob(
+            traj,
+            h_vis=h_vis,
+            vis_roles=vis_roles,
+            vis_mask=vis_mask,
+            q_summary=q_summary,
+            h_vis_l0=h_vis_l0,
+            steps=4,
+            solver="euler",
+            ref_velocity_net=ref_mod.velocity_net,
+        )
+        self.assertTrue(torch.all(kl_pos > 0.0))
+
+    def test_counterfactual_reward_margin_format_and_ref_lora_swap(self):
+        logits = torch.zeros(32)
+        logits[5] = 3.0  # gold 'B'
+        logits[4] = 1.0  # rival 'A'
+        m_hi = fg.compute_option_gold_margin(logits, [4, 5], gold_id=5)
+        self.assertAlmostEqual(m_hi, 2.0, places=5)
+
+        r_grounded = fg.compute_counterfactual_reward(True, margin_transported=2.5, margin_null=0.5, alpha_cf=0.35)
+        r_blind = fg.compute_counterfactual_reward(True, margin_transported=0.5, margin_null=0.5, alpha_cf=0.35)
+        r_degraded = fg.compute_counterfactual_reward(False, margin_transported=-1.0, margin_null=0.8, alpha_cf=0.35)
+        self.assertGreater(r_grounded, r_blind)
+        self.assertAlmostEqual(r_blind, 1.0, places=6)
+        self.assertLess(r_degraded, 0.0)
+
+        self.assertTrue(
+            fg.check_clean_thinking_format(
+                "<think> Reference has two intact pins while query left pin is bent outward. </think>\nAnswer: C"
+            )
+        )
+        self.assertFalse(fg.check_clean_thinking_format("<think> too short </think>\nAnswer: C"))
+        self.assertFalse(fg.check_clean_thinking_format("No think tags at all\nAnswer: A"))
+
+        # Test zero-copy reference weight pointer swap restoration
+        lin = nn.Linear(4, 4, bias=False)
+        orig_copy = lin.weight.detach().clone()
+        ref_map = {"weight": torch.full_like(lin.weight, 7.0)}
+        with fg.use_reference_lora_weights(lin, ref_map):
+            self.assertTrue(torch.all(lin.weight == 7.0))
+        self.assertTrue(torch.equal(lin.weight, orig_copy))
+
+    def test_coupled_bilevel_grpo_direct_and_think_end_to_end_update(self):
+        torch.manual_seed(99)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        for p in base.parameters():
+            p.requires_grad_(False)
+        # Simulate Upper-LoRA: only decoder layers >= 3 are trainable; layers 0..2 stay frozen!
+        for layer_i in (3, 4):
+            for p in base.decoder_layers[layer_i].parameters():
+                p.requires_grad_(True)
+
+        mod = FlowRegModule(
+            hidden_size=24,
+            num_registers=4,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=16,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=4,
+            condition_on_question=True,
+            use_l0_comparison=True,
+            robust_snr_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.04)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.04)
+        mod.register_embeds.requires_grad_(False)
+        r0_before = mod.register_embeds.detach().clone()
+        l1_before = base.decoder_layers[1].q_proj.weight.detach().clone()
+        l4_before = base.decoder_layers[4].o_proj.weight.detach().clone()
+        vnet_before = mod.velocity_net.out_proj.weight.detach().clone()
+
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        ref_lora = {n: p.detach().clone() for n, p in base.named_parameters() if p.requires_grad}
+
+        wrapper = FlowRegWrapper(base, mod)
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+        mcq = {
+            "task": "Defect Classification",
+            "question": "What is the anomaly class?",
+            "options": {"A": "Scratch", "B": "Missing wire", "C": "Dent", "D": "Stain"},
+            "answer": "B",
+        }
+        seq_dir = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31]])
+        seq_th = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31, 35, 36]])
+        dir_inp = {"input_ids": seq_dir, "attention_mask": torch.ones_like(seq_dir)}
+        th_inp = {"input_ids": seq_th, "attention_mask": torch.ones_like(seq_th)}
+
+        class _MockDecodeProc:
+            def batch_decode(self, gen_ids, skip_special_tokens=True):
+                outs = []
+                for idx in range(gen_ids.shape[0]):
+                    ans_ch = "B" if (idx % 2 == 0) else "A"
+                    outs.append(
+                        f"<think> Comparing left connector pins against normal reference reveals missing wire. </think>\nAnswer: {ans_ch}"
+                    )
+                return outs
+
+        ro_dir = fg.rollout_direct_group(
+            wrapper,
+            dir_inp,
+            mcq,
+            letter_ids,
+            prior_offsets=None,
+            group_size=6,
+            sde_eta=0.22,
+            branch_steps=(0, 1),
+        )
+        ro_th = fg.rollout_think_group(
+            wrapper,
+            _MockDecodeProc(),
+            dir_inp,
+            th_inp,
+            mcq,
+            letter_ids,
+            prior_offsets=None,
+            group_size=4,
+            pad_token_id=0,
+            eos_token_id=2,
+            max_new_tokens=5,
+            sde_eta=0.22,
+            branch_steps=(0, 1),
+        )
+
+        flow_params = [p for p in mod.parameters() if p.requires_grad]
+        lora_params = [p for p in base.parameters() if p.requires_grad]
+        trainable = flow_params + lora_params
+        opt = torch.optim.AdamW(
+            [{"params": flow_params, "lr": 1e-3}, {"params": lora_params, "lr": 1e-3}]
+        )
+        args = SimpleNamespace(
+            ppo_epochs=2,
+            clip_eps=0.20,
+            beta_flow=0.04,
+            beta_tok=0.02,
+            token_micro_batch=8,
+        )
+        upd = fg.update_bilevel_policy(
+            wrapper=wrapper,
+            flowreg_ref=ref_mod,
+            ref_lora_tensors=ref_lora,
+            rollouts=[ro_dir, ro_th],
+            optimizer=opt,
+            trainable_params=trainable,
+            pad_token_id=0,
+            args=args,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd["updated"], 1)
+        self.assertGreater(upd["grad_norm"], 0.0)
+        self.assertIsNone(mod.register_embeds.grad)
+        self.assertTrue(torch.equal(mod.register_embeds, r0_before))
+        self.assertTrue(torch.equal(base.decoder_layers[1].q_proj.weight, l1_before))
+        self.assertFalse(torch.equal(base.decoder_layers[4].o_proj.weight, l4_before))
+        self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, vnet_before))
+
+
+if __name__ == "__main__":
+    unittest.main()

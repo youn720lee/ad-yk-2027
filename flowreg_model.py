@@ -787,6 +787,275 @@ class RegisterVelocityNet(nn.Module):
             return_gate=return_gate,
         )
 
+    def _expand_encoded_context(
+        self,
+        target_bsz,
+        vis_encoded,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        prompt_encoded=None,
+        prompt_mask=None,
+        vis_saliency=None,
+        gate=None,
+    ):
+        """Broadcast B=1 pre-encoded visual/prompt context across G trajectories without copying ViT/L0 work."""
+        def _exp(t):
+            if t is None or t.shape[0] == target_bsz:
+                return t
+            if t.shape[0] == 1:
+                return t.expand(target_bsz, *t.shape[1:])
+            raise ValueError(f"Cannot broadcast batch {t.shape[0]} to {target_bsz}")
+
+        return (
+            _exp(vis_encoded),
+            _exp(vis_roles),
+            _exp(vis_mask),
+            _exp(q_summary),
+            _exp(prompt_encoded),
+            _exp(prompt_mask),
+            _exp(vis_saliency),
+            _exp(gate),
+        )
+
+    def _drift_step_encoded(
+        self,
+        x_cur,
+        step_idx,
+        dt,
+        vis_encoded,
+        eff_vis_mask=None,
+        q_summary=None,
+        gate=None,
+        prompt_encoded=None,
+        prompt_mask=None,
+        solver="euler",
+    ):
+        """Compute deterministic single-step ODE drift endpoint mu_theta(x_s, t_s)."""
+        bsz = x_cur.shape[0]
+        t0 = torch.full((bsz,), step_idx * dt, device=x_cur.device, dtype=torch.float32)
+        v0 = self.forward_encoded(
+            x_cur, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+            prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+        )
+        if solver == "heun":
+            x_pred = x_cur + dt * v0
+            t1 = torch.full((bsz,), (step_idx + 1) * dt, device=x_cur.device, dtype=torch.float32)
+            v1 = self.forward_encoded(
+                x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+            )
+            return x_cur + 0.5 * dt * (v0 + v1)
+        return x_cur + dt * v0
+
+    def rollout_sde_encoded(
+        self,
+        x_init,
+        vis_encoded,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        prompt_encoded=None,
+        prompt_mask=None,
+        vis_saliency=None,
+        steps=4,
+        solver="euler",
+        sde_eta=0.18,
+        sde_decay=0.70,
+        branch_steps=(0, 1),
+        generator=None,
+    ):
+        """Sample G early-branching Flow-SDE register trajectories with exact Gaussian log-probabilities."""
+        if steps < 1:
+            raise ValueError("SDE integration steps must be >= 1")
+        if solver not in SOLVERS:
+            raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
+        x = x_init.float()
+        bsz, k_len, _ = x.shape
+        gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+        (
+            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+        ) = self._expand_encoded_context(
+            bsz, vis_encoded, vis_roles, vis_mask, q_summary, prompt_encoded, prompt_mask, vis_saliency, gate
+        )
+        eff_vis_mask = (
+            build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
+            if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
+            else mask_e
+        )
+        rms_0 = x.detach().pow(2).mean(dim=(1, 2), keepdim=True).clamp_min(1e-8).sqrt()
+        branch_tuple = tuple(sorted(set(int(s) for s in branch_steps if 0 <= int(s) < int(steps))))
+        if not branch_tuple or float(sde_eta) <= 0.0:
+            pred = self.integrate_encoded(
+                x, vis_e, vis_roles=None, vis_mask=mask_e, q_summary=q_sum_e,
+                prompt_encoded=prompt_e, prompt_mask=p_mask_e, vis_saliency=vis_sal_e,
+                steps=steps, solver=solver, return_gate=False,
+            )
+            zero_lp = torch.zeros((bsz,), device=x.device, dtype=torch.float32)
+            return pred, zero_lp, [], gate_e
+
+        dt = 1.0 / float(steps)
+        sqrt_dt = math.sqrt(dt)
+        branch_rank = {s: idx for idx, s in enumerate(branch_tuple)}
+        trajectory = []
+        step_logps = []
+        for step in range(steps):
+            mu = self._drift_step_encoded(
+                x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+            )
+            if step in branch_rank:
+                rk = branch_rank[step]
+                sigma = float(sde_eta) * (float(sde_decay) ** rk) * rms_0  # [B, 1, 1]
+                eps = torch.randn(x.shape, dtype=torch.float32, device=x.device, generator=generator)
+                x_next = mu + sigma * sqrt_dt * eps
+                var = (sigma.pow(2) * dt).clamp_min(1e-12)
+                lp_step = -0.5 * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
+                step_logps.append(lp_step)
+                trajectory.append({
+                    "step": int(step),
+                    "x_cur": x.detach(),
+                    "x_next": x_next.detach(),
+                    "sigma": sigma.detach(),
+                })
+                x = x_next
+            else:
+                x = mu
+
+        total_logp = torch.stack(step_logps, dim=0).mean(dim=0)
+        return x, total_logp, trajectory, gate_e
+
+    def rollout_sde(
+        self,
+        x_init,
+        h_vis,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        h_vis_l0=None,
+        span_grids=None,
+        q_tokens=None,
+        q_mask=None,
+        steps=4,
+        solver="euler",
+        sde_eta=0.18,
+        sde_decay=0.70,
+        branch_steps=(0, 1),
+        generator=None,
+    ):
+        """Encode Layer-0/4 visual & prompt features once (B=1) and branch G Flow-SDE trajectories."""
+        vis_encoded, vis_sal = self.encode_visual_with_saliency(
+            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+        )
+        prompt_encoded = self.encode_question_tokens(q_tokens)
+        return self.rollout_sde_encoded(
+            x_init,
+            vis_encoded,
+            vis_roles=vis_roles,
+            vis_mask=vis_mask,
+            q_summary=q_summary,
+            prompt_encoded=prompt_encoded,
+            prompt_mask=q_mask,
+            vis_saliency=vis_sal,
+            steps=steps,
+            solver=solver,
+            sde_eta=sde_eta,
+            sde_decay=sde_decay,
+            branch_steps=branch_steps,
+            generator=generator,
+        )
+
+    def evaluate_sde_logprob(
+        self,
+        trajectory,
+        h_vis,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        h_vis_l0=None,
+        span_grids=None,
+        q_tokens=None,
+        q_mask=None,
+        steps=4,
+        solver="euler",
+        ref_velocity_net=None,
+    ):
+        """Differentiably score recorded Flow-SDE transitions (+ exact closed-form Gaussian KL to ref)."""
+        if not trajectory:
+            device = h_vis.device if h_vis is not None else next(self.parameters()).device
+            z = torch.zeros((1,), device=device, dtype=torch.float32)
+            return z, z
+
+        bsz = trajectory[0]["x_cur"].shape[0]
+        k_len = trajectory[0]["x_cur"].shape[1]
+        dt = 1.0 / float(steps)
+
+        vis_enc, vis_sal = self.encode_visual_with_saliency(
+            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+        )
+        prompt_enc = self.encode_question_tokens(q_tokens)
+        gate = self.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+        (
+            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+        ) = self._expand_encoded_context(
+            bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
+        )
+        eff_vis_mask = (
+            build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
+            if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
+            else mask_e
+        )
+
+        ref_ctx = None
+        if ref_velocity_net is not None:
+            with torch.no_grad():
+                r_vis, r_sal = ref_velocity_net.encode_visual_with_saliency(
+                    h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+                )
+                r_prompt = ref_velocity_net.encode_question_tokens(q_tokens)
+                r_gate = ref_velocity_net.compute_gate(r_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+                (
+                    r_vis_e, _, r_mask_e, r_qsum_e, r_prompt_e, r_pmask_e, r_sal_e, r_gate_e
+                ) = ref_velocity_net._expand_encoded_context(
+                    bsz, r_vis, vis_roles, vis_mask, q_summary, r_prompt, q_mask, r_sal, r_gate
+                )
+                r_eff_mask = (
+                    build_dual_focus_visual_mask(r_mask_e, r_sal_e, k_len, ref_velocity_net.saliency_topk)
+                    if (ref_velocity_net.saliency_topk > 0 and r_sal_e is not None and r_mask_e is not None and r_mask_e.ndim == 2)
+                    else r_mask_e
+                )
+                ref_ctx = (r_vis_e, r_eff_mask, r_qsum_e, r_gate_e, r_prompt_e, r_pmask_e)
+
+        step_logps = []
+        step_kls = []
+        for tr in trajectory:
+            s_idx = int(tr["step"])
+            x_cur = tr["x_cur"].float()
+            x_next = tr["x_next"].float()
+            sigma = tr["sigma"].float()
+            var = (sigma.pow(2) * dt).clamp_min(1e-12)
+            mu = self._drift_step_encoded(
+                x_cur, s_idx, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+            )
+            lp = -0.5 * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
+            step_logps.append(lp)
+            if ref_ctx is not None:
+                with torch.no_grad():
+                    mu_ref = ref_velocity_net._drift_step_encoded(
+                        x_cur, s_idx, dt, ref_ctx[0], eff_vis_mask=ref_ctx[1], q_summary=ref_ctx[2],
+                        gate=ref_ctx[3], prompt_encoded=ref_ctx[4], prompt_mask=ref_ctx[5], solver=solver,
+                    )
+                kl = 0.5 * ((mu - mu_ref).pow(2) / var).mean(dim=(1, 2))
+                step_kls.append(kl)
+
+        mean_logp = torch.stack(step_logps, dim=0).mean(dim=0)
+        if step_kls:
+            mean_kl = torch.stack(step_kls, dim=0).mean(dim=0)
+        else:
+            mean_kl = torch.zeros_like(mean_logp)
+        return mean_logp, mean_kl
+
 
 class LatentQueryReadout(nn.Module):
     """Post-ODE conflict-free latent readout: transported registers verify prompt options against visual cues.
@@ -1612,7 +1881,7 @@ class FlowRegWrapper(nn.Module):
 
     def _embed_hook(self, _module, _args, output):
         ctx = self._active_ctx
-        if ctx is None or output.shape[1] <= 1:
+        if ctx is None or ctx.get("_prefill_done", False) or output.shape[1] <= 1:
             return output
         if ctx.get("use_trainable_embeds", True) is False:
             return output
@@ -1624,7 +1893,7 @@ class FlowRegWrapper(nn.Module):
 
     def _l0_pre_hook(self, _module, args, kwargs):
         ctx = self._active_ctx
-        if ctx is None or ctx.get("capture_last_k"):
+        if ctx is None or ctx.get("_prefill_done", False) or ctx.get("capture_last_k"):
             return
         h0 = args[0] if args else kwargs.get("hidden_states")
         if h0 is None or h0.shape[1] <= 1:
@@ -1634,7 +1903,7 @@ class FlowRegWrapper(nn.Module):
 
     def _layer_hook(self, _module, _args, output):
         ctx = self._active_ctx
-        if ctx is None:
+        if ctx is None or ctx.get("_prefill_done", False):
             return output
         is_tuple = isinstance(output, tuple)
         hidden = output[0] if is_tuple else output
@@ -1666,9 +1935,33 @@ class FlowRegWrapper(nn.Module):
                 target_lengths=ctx.get("target_lengths"),
             )
 
+        if ctx.get("capture_l4_context", False):
+            ctx["l4_context"] = dict(
+                h_r=h_r.detach().float(),
+                h_vis=h_vis.detach(),
+                vis_roles=vis_roles.detach() if vis_roles is not None else None,
+                vis_mask=vis_mask.detach() if vis_mask is not None else None,
+                h_vis_l0=h_vis_l0.detach() if h_vis_l0 is not None else None,
+                span_grids=span_grids,
+                q_tokens=q_tokens.detach() if q_tokens is not None else None,
+                q_mask=q_mask.detach() if q_mask is not None else None,
+                q_summary=q_summary.detach() if q_summary is not None else None,
+            )
+            if ctx.get("stop_at_l4", False):
+                raise _StopAfterLayer()
+
         mode = ctx.get("mode", self.flowreg.config["mode"])
         gate_tensor = None
-        if mode == "oracle":
+        if ctx.get("override_registers") is not None:
+            ovr = ctx["override_registers"].to(device=hidden.device)
+            injected = ovr.to(dtype=hidden.dtype)
+            delta_tensor = ovr.float() - h_r.float()
+            transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
+        elif ctx.get("skip_velocity", False):
+            delta_tensor = torch.zeros_like(h_r.float())
+            injected = h_r
+            transport_norm = 0.0
+        elif mode == "oracle":
             injected = ctx["oracle_target"].to(device=hidden.device, dtype=hidden.dtype)
             delta_tensor = injected.float() - h_r.float()
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
@@ -1810,6 +2103,8 @@ class FlowRegWrapper(nn.Module):
         ctx["gate_mean"] = float(gate_tensor.detach().mean().item()) if gate_tensor is not None else 1.0
         ctx["captured_reg_before"] = h_r.detach().float()
         ctx["captured_reg_after"] = injected.detach().float()
+        if ctx.get("track_prefill_once", False):
+            ctx["_prefill_done"] = True
 
         pieces = []
         for b, (start, end) in enumerate(reg_slices):
@@ -1871,6 +2166,9 @@ class FlowRegWrapper(nn.Module):
         solver=None,
         use_trainable_embeds=None,
         skip_velocity=False,
+        override_registers=None,
+        capture_l4_context=False,
+        stop_at_l4=False,
         **forward_kwargs,
     ):
         """Insert K registers, run forward with mid-layer hook, and return (outputs, diagnostics)."""
@@ -1898,13 +2196,21 @@ class FlowRegWrapper(nn.Module):
             oracle_target=oracle_target,
             use_trainable_embeds=use_trainable_embeds,
             skip_velocity=skip_velocity,
+            override_registers=override_registers,
+            capture_l4_context=bool(capture_l4_context),
+            stop_at_l4=bool(stop_at_l4),
         )
         if ode_steps is not None:
             ctx["ode_steps"] = ode_steps
         if solver is not None:
             ctx["solver"] = solver
+        outputs = None
         with self._hooks(ctx):
-            outputs = self.base_model(**new_inputs, **forward_kwargs)
+            try:
+                outputs = self.base_model(**new_inputs, **forward_kwargs)
+            except _StopAfterLayer:
+                if not stop_at_l4:
+                    raise
         return outputs, ctx, meta
 
     def forward(self, **inputs):
@@ -1912,8 +2218,8 @@ class FlowRegWrapper(nn.Module):
         return outputs
 
     @torch.inference_mode()
-    def generate(self, **inputs):
-        """Drop-in replacement for Qwen3VLForConditionalGeneration.generate()."""
+    def generate(self, override_registers=None, skip_velocity=False, **inputs):
+        """Drop-in replacement for Qwen3VLForConditionalGeneration.generate() (speculative-decoding safe)."""
         new_inputs, meta = insert_register_tokens(
             inputs,
             self._placeholder_ids(),
@@ -1928,6 +2234,9 @@ class FlowRegWrapper(nn.Module):
             attention_mask=new_inputs["attention_mask"],
             mode=self.flowreg.config["mode"],
             use_trainable_embeds=self.flowreg.config["mode"] != "oracle",
+            override_registers=override_registers,
+            skip_velocity=bool(skip_velocity),
+            track_prefill_once=True,
         )
         with self._hooks(ctx):
             sequences = self.base_model.generate(**new_inputs)

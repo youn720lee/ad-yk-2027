@@ -147,6 +147,7 @@ def preprocess_image_questions(
     tok_lock=None,
     thinking=False,
     template="random",
+    include_think_inputs=False,
 ):
     """Build exact per-question input dicts for one image, decoding/resizing images only ONCE."""
     ref_rel = resolve_reference_rel(row, template=template)
@@ -166,24 +167,16 @@ def preprocess_image_questions(
         return fn()
 
     prompts = _run_tok(lambda: build_official_prompts(processor, ref_path, query_path, conv, thinking=thinking))
+    think_prompts = (
+        _run_tok(lambda: build_official_prompts(processor, ref_path, query_path, conv, thinking=True))
+        if (include_think_inputs and not thinking)
+        else None
+    )
     # Run official processor ONCE on Q0 to get exact pixel_values, image_grid_thw, and expanded vision prefix
     enc0 = _run_tok(lambda: processor(text=[prompts[0]], images=[ref_pil, query_pil], return_tensors="pt"))
     items = []
     q0 = conv[0]
-    items.append({
-        "image": image_rel,
-        "idx": 0,
-        "ref": ref_rel,
-        "task": q0["type"],
-        "gold": q0["Answer"],
-        "options": q0["Options"],
-        "inputs": {k: v for k, v in enc0.items()},
-    })
 
-    if len(conv) == 1:
-        return items
-
-    # Fast bit-exact prefix reuse for Q1..Qn-1 of the exact same (ref, query) image pair
     prefix0_str, _ = _split_after_last_vision_end(prompts[0])
     ve_id = _run_tok(lambda: processor.tokenizer.convert_tokens_to_ids("<|vision_end|>"))
     ids0 = enc0["input_ids"][0]
@@ -193,25 +186,21 @@ def preprocess_image_questions(
         and prefix0_str is not None
         and ve_positions.numel() >= 2
     )
+    cut_tok = (int(ve_positions[-1].item()) + 1) if can_reuse else 0
+    prefix_ids = ids0[:cut_tok] if can_reuse else None
+    extra_seq_keys = [k for k in ("mm_token_type_ids", "token_type_ids") if k in enc0]
+    prefix_extras = {k: enc0[k][0, :cut_tok] for k in extra_seq_keys} if can_reuse else {}
+    pv = enc0["pixel_values"]
+    grid = enc0["image_grid_thw"]
 
-    if can_reuse:
-        cut_tok = int(ve_positions[-1].item()) + 1
-        prefix_ids = ids0[:cut_tok]
-        extra_seq_keys = [k for k in ("mm_token_type_ids", "token_type_ids") if k in enc0]
-        prefix_extras = {k: enc0[k][0, :cut_tok] for k in extra_seq_keys}
-        pv = enc0["pixel_values"]
-        grid = enc0["image_grid_thw"]
-
-        for idx in range(1, len(conv)):
-            p_str, suf_str = _split_after_last_vision_end(prompts[idx])
-            if p_str != prefix0_str or suf_str is None:
-                enc_i = _run_tok(lambda s=prompts[idx]: processor(text=[s], images=[ref_pil, query_pil], return_tensors="pt"))
-                inp_i = {k: v for k, v in enc_i.items()}
-            else:
+    def _encode_from_cached_prefix(prompt_s):
+        if can_reuse:
+            p_str, suf_str = _split_after_last_vision_end(prompt_s)
+            if p_str == prefix0_str and suf_str is not None:
                 suf_ids = _run_tok(lambda s=suf_str: processor.tokenizer.encode(s, add_special_tokens=False))
                 suf_t = torch.tensor(suf_ids, dtype=prefix_ids.dtype)
                 full_ids = torch.cat([prefix_ids, suf_t], dim=0).unsqueeze(0)
-                inp_i = {
+                inp_d = {
                     "input_ids": full_ids,
                     "attention_mask": torch.ones_like(full_ids),
                     "pixel_values": pv,
@@ -219,30 +208,38 @@ def preprocess_image_questions(
                 }
                 for k in extra_seq_keys:
                     pe = prefix_extras[k]
-                    inp_i[k] = torch.cat([pe, pe.new_zeros(suf_t.shape)], dim=0).unsqueeze(0)
-            q = conv[idx]
-            items.append({
-                "image": image_rel,
-                "idx": idx,
-                "ref": ref_rel,
-                "task": q["type"],
-                "gold": q["Answer"],
-                "options": q["Options"],
-                "inputs": inp_i,
-            })
-    else:
-        for idx in range(1, len(conv)):
-            enc_i = _run_tok(lambda s=prompts[idx]: processor(text=[s], images=[ref_pil, query_pil], return_tensors="pt"))
-            q = conv[idx]
-            items.append({
-                "image": image_rel,
-                "idx": idx,
-                "ref": ref_rel,
-                "task": q["type"],
-                "gold": q["Answer"],
-                "options": q["Options"],
-                "inputs": {k: v for k, v in enc_i.items()},
-            })
+                    inp_d[k] = torch.cat([pe, pe.new_zeros(suf_t.shape)], dim=0).unsqueeze(0)
+                return inp_d
+        enc_d = _run_tok(lambda s=prompt_s: processor(text=[s], images=[ref_pil, query_pil], return_tensors="pt"))
+        return {k: v for k, v in enc_d.items()}
+
+    item0 = {
+        "image": image_rel,
+        "idx": 0,
+        "ref": ref_rel,
+        "task": q0["type"],
+        "gold": q0["Answer"],
+        "options": q0["Options"],
+        "inputs": {k: v for k, v in enc0.items()},
+    }
+    if think_prompts is not None:
+        item0["think_inputs"] = _encode_from_cached_prefix(think_prompts[0])
+    items.append(item0)
+
+    for idx in range(1, len(conv)):
+        q = conv[idx]
+        item_i = {
+            "image": image_rel,
+            "idx": idx,
+            "ref": ref_rel,
+            "task": q["type"],
+            "gold": q["Answer"],
+            "options": q["Options"],
+            "inputs": _encode_from_cached_prefix(prompts[idx]),
+        }
+        if think_prompts is not None:
+            item_i["think_inputs"] = _encode_from_cached_prefix(think_prompts[idx])
+        items.append(item_i)
     return items
 
 
@@ -354,10 +351,25 @@ def _strided_pick(seq, k):
 def generate_batch_with_oom_fallback(
     model, processor, items, pad_token_id, max_new_tokens,
     max_batch_tokens=98304, adaptive_state=None, thinking=False,
+    prompt_lookup_num_tokens=0, routing_stats=None,
 ):
-    """Run greedy generate() respecting a dynamic token budget; remembers OOM reductions."""
+    """Run greedy generate() respecting dynamic token budget (+ optional lossless prompt-lookup speculative decoding)."""
     if adaptive_state is None:
         adaptive_state = {"token_cap": int(max_batch_tokens)}
+
+    # HuggingFace prompt_lookup_num_tokens lossless speculative decoding operates on batch_size == 1
+    if int(prompt_lookup_num_tokens) > 0 and len(items) > 1:
+        sub_rows = []
+        for single_it in items:
+            sub_rows.extend(
+                generate_batch_with_oom_fallback(
+                    model, processor, [single_it], pad_token_id, max_new_tokens,
+                    max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+                    thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+                    routing_stats=routing_stats,
+                )
+            )
+        return sub_rows
 
     # Pre-split items into sub-batches that fit within adaptive token_cap so high-res GoodsAD
     # images never trigger repeated OOM thrashing!
@@ -375,7 +387,8 @@ def generate_batch_with_oom_fallback(
                         generate_batch_with_oom_fallback(
                             model, processor, cur, pad_token_id, max_new_tokens,
                             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
-                            thinking=thinking,
+                            thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+                            routing_stats=routing_stats,
                         )
                     )
                     cur, cur_max = [], 0
@@ -386,7 +399,8 @@ def generate_batch_with_oom_fallback(
                     generate_batch_with_oom_fallback(
                         model, processor, cur, pad_token_id, max_new_tokens,
                         max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
-                        thinking=thinking,
+                        thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+                        routing_stats=routing_stats,
                     )
                 )
             return sub_rows
@@ -397,14 +411,22 @@ def generate_batch_with_oom_fallback(
     prompt_len = batch_gpu["input_ids"].shape[1]
     ids = None
     oom_hit = False
+    gen_kwargs = dict(
+        do_sample=False,
+        num_beams=1,
+        max_new_tokens=int(max_new_tokens),
+        pad_token_id=pad_token_id,
+    )
+    if int(prompt_lookup_num_tokens) > 0 and len(items) == 1:
+        gen_kwargs["prompt_lookup_num_tokens"] = int(prompt_lookup_num_tokens)
     try:
-        ids = model.generate(
-            **batch_gpu,
-            do_sample=False,
-            num_beams=1,
-            max_new_tokens=int(max_new_tokens),
-            pad_token_id=pad_token_id,
-        )
+        try:
+            ids = model.generate(**batch_gpu, **gen_kwargs)
+        except (TypeError, ValueError):
+            if "prompt_lookup_num_tokens" not in gen_kwargs:
+                raise
+            gen_kwargs.pop("prompt_lookup_num_tokens", None)
+            ids = model.generate(**batch_gpu, **gen_kwargs)
     except torch.cuda.OutOfMemoryError:
         if len(items) == 1:
             raise
@@ -429,14 +451,27 @@ def generate_batch_with_oom_fallback(
         left = generate_batch_with_oom_fallback(
             model, processor, items[:mid], pad_token_id, max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
+            prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
         )
         right = generate_batch_with_oom_fallback(
             model, processor, items[mid:], pad_token_id, max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
+            prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
         )
         return left + right
 
     gen_ids = ids[:, prompt_len:]
+    if routing_stats is not None:
+        eos_id = getattr(processor.tokenizer, "eos_token_id", None)
+        for row_t in gen_ids:
+            toks = row_t.tolist()
+            if eos_id is not None and int(eos_id) in toks:
+                n_gen = toks.index(int(eos_id)) + 1
+            else:
+                n_gen = len(toks)
+                while n_gen > 1 and toks[n_gen - 1] == int(pad_token_id):
+                    n_gen -= 1
+            routing_stats["gen_tokens"] += max(1, int(n_gen))
     decoded = processor.batch_decode(gen_ids, skip_special_tokens=True)
     rows = []
     parser_fn = parse_thinking_prediction if thinking else parse_prediction
@@ -444,6 +479,171 @@ def generate_batch_with_oom_fallback(
         pred, raw_clean = parser_fn(raw_txt, it["options"])
         rows.append((it["image"], it["idx"], it["ref"], it["task"], it["gold"], pred, raw_clean))
     return rows
+
+
+def resolve_option_letter_ids(tokenizer, letters=("A", "B", "C", "D", "E")):
+    """Map single-character MCQ option letters A..E to their exact token IDs."""
+    out = {}
+    for ch in letters:
+        toks = tokenizer.encode(ch, add_special_tokens=False)
+        if len(toks) == 1:
+            out[ch] = int(toks[0])
+    return out
+
+
+def compute_direct_draft_decision(logits_1d, options_dict, letter_ids):
+    """Compute 1-Token Direct top-1 prediction and top-1 minus top-2 probability margin in [0, 1]."""
+    valid_letters = [ch for ch in sorted(options_dict.keys()) if ch in letter_ids]
+    if not valid_letters:
+        return "", 0.0
+    if len(valid_letters) == 1:
+        return valid_letters[0], 1.0
+    cand_logits = torch.stack([logits_1d[letter_ids[ch]].float() for ch in valid_letters], dim=0)
+    probs = torch.softmax(cand_logits, dim=0)
+    top_vals, top_idx = torch.topk(probs, k=2)
+    best_letter = valid_letters[int(top_idx[0].item())]
+    margin = float((top_vals[0] - top_vals[1]).item())
+    return best_letter, margin
+
+
+@torch.inference_mode()
+def evaluate_direct_as_draft_batch(
+    model,
+    processor,
+    items,
+    pad_token_id,
+    letter_ids,
+    adaptive_think_margin,
+    max_new_tokens,
+    max_batch_tokens=98304,
+    adaptive_state=None,
+    prompt_lookup_num_tokens=0,
+    routing_stats=None,
+):
+    """Direct-as-Draft Fast-Slow Self-Speculative Inference.
+
+    Runs 1-Token Direct forward (`logits_to_keep=1`, 0 generate loop) across the full batch:
+      - High-confidence items (`p_top1 - p_top2 >= adaptive_think_margin`) accept the 1-token draft immediately.
+      - Ambiguous boundary items (`margin < adaptive_think_margin`) expand full `<think>...</think>\\nAnswer: X`.
+    """
+    if adaptive_state is None:
+        adaptive_state = {"token_cap": int(max_batch_tokens)}
+    token_cap = max(1, int(adaptive_state["token_cap"]))
+    if len(items) > 1:
+        max_len = max(it["inputs"]["input_ids"].shape[1] for it in items)
+        if len(items) * max_len > token_cap:
+            sub_rows = []
+            cur, cur_max = [], 0
+            for it in items:
+                l = it["inputs"]["input_ids"].shape[1]
+                new_max = max(cur_max, l)
+                if cur and (len(cur) + 1) * new_max > token_cap:
+                    sub_rows.extend(
+                        evaluate_direct_as_draft_batch(
+                            model, processor, cur, pad_token_id, letter_ids,
+                            adaptive_think_margin=adaptive_think_margin,
+                            max_new_tokens=max_new_tokens,
+                            max_batch_tokens=max_batch_tokens,
+                            adaptive_state=adaptive_state,
+                            prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+                            routing_stats=routing_stats,
+                        )
+                    )
+                    cur, cur_max = [], 0
+                cur.append(it)
+                cur_max = max(cur_max, l)
+            if cur:
+                sub_rows.extend(
+                    evaluate_direct_as_draft_batch(
+                        model, processor, cur, pad_token_id, letter_ids,
+                        adaptive_think_margin=adaptive_think_margin,
+                        max_new_tokens=max_new_tokens,
+                        max_batch_tokens=max_batch_tokens,
+                        adaptive_state=adaptive_state,
+                        prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+                        routing_stats=routing_stats,
+                    )
+                )
+            return sub_rows
+
+    batch = collate_left_padded(items, pad_token_id)
+    device = model.device
+    batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+    prompt_len = batch_gpu["input_ids"].shape[1]
+    out = None
+    oom_hit = False
+    try:
+        out = model(**batch_gpu, use_cache=False, logits_to_keep=1)
+    except torch.cuda.OutOfMemoryError:
+        if len(items) == 1:
+            raise
+        oom_hit = True
+
+    if oom_hit:
+        out = batch_gpu = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        new_cap = max(prompt_len, int(len(items) * prompt_len * 0.5))
+        if new_cap < adaptive_state["token_cap"]:
+            adaptive_state["token_cap"] = new_cap
+        mid = len(items) // 2
+        left = evaluate_direct_as_draft_batch(
+            model, processor, items[:mid], pad_token_id, letter_ids,
+            adaptive_think_margin=adaptive_think_margin, max_new_tokens=max_new_tokens,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+            prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+        )
+        right = evaluate_direct_as_draft_batch(
+            model, processor, items[mid:], pad_token_id, letter_ids,
+            adaptive_think_margin=adaptive_think_margin, max_new_tokens=max_new_tokens,
+            max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
+            prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+        )
+        return left + right
+
+    last_logits = out.logits[:, -1, :].float()
+    results = [None] * len(items)
+    slow_indices = []
+    slow_think_items = []
+
+    for i, it in enumerate(items):
+        draft_pred, margin = compute_direct_draft_decision(last_logits[i], it["options"], letter_ids)
+        if draft_pred and margin >= float(adaptive_think_margin):
+            results[i] = (
+                it["image"], it["idx"], it["ref"], it["task"], it["gold"],
+                draft_pred, f"[DirectDraft margin={margin:.3f}] {draft_pred}",
+            )
+            if routing_stats is not None:
+                routing_stats["total"] += 1
+                routing_stats["draft_accepted"] += 1
+                routing_stats["gen_tokens"] += 1
+        else:
+            th_it = dict(it)
+            if "think_inputs" in it:
+                th_it["inputs"] = it["think_inputs"]
+            slow_indices.append(i)
+            slow_think_items.append(th_it)
+            if routing_stats is not None:
+                routing_stats["total"] += 1
+                routing_stats["routed_think"] += 1
+
+    if slow_think_items:
+        slow_rows = generate_batch_with_oom_fallback(
+            model,
+            processor,
+            slow_think_items,
+            pad_token_id,
+            max_new_tokens=max_new_tokens,
+            max_batch_tokens=max_batch_tokens,
+            adaptive_state=adaptive_state,
+            thinking=True,
+            prompt_lookup_num_tokens=prompt_lookup_num_tokens,
+            routing_stats=routing_stats,
+        )
+        for orig_i, row_val in zip(slow_indices, slow_rows):
+            results[orig_i] = row_val
+    return results
 
 
 def compute_scores_table(df):
@@ -572,16 +772,18 @@ def run_eval(args):
             "ode_steps": args.ode_steps if args.ode_steps is not None else cfg["ode_steps"],
             "solver": args.solver if args.solver is not None else cfg["solver"],
         })
-    if args.thinking and args.max_new_tokens < 128:
+    use_adaptive = float(args.adaptive_think_margin) > 0.0
+    if (args.thinking or use_adaptive) and args.max_new_tokens < 128:
         args.max_new_tokens = 144
 
     def _semantic_settings(cfg_dict):
-        # Ignore purely runtime/code-hash keys so resuming after speed tuning stays seamless.
-        ignore = {"evaluator_sha256", "max_batch_qas", "max_batch_tokens"}
+        # Ignore purely runtime/lossless-acceleration keys so resuming after speed tuning stays seamless.
+        ignore = {"evaluator_sha256", "max_batch_qas", "max_batch_tokens", "prompt_lookup_tokens"}
         d = {k: v for k, v in cfg_dict.items() if k not in ignore}
         d.setdefault("thinking", False)
         d.setdefault("max_pixels", 0)
         d.setdefault("template", "random")
+        d.setdefault("adaptive_think_margin", 0.0)
         return d
 
     settings_dict = {
@@ -591,6 +793,8 @@ def run_eval(args):
         "images": str(images_root),
         "per_source": int(args.per_source),
         "thinking": bool(args.thinking),
+        "adaptive_think_margin": float(args.adaptive_think_margin),
+        "prompt_lookup_tokens": int(args.prompt_lookup_tokens),
         "max_pixels": int(args.max_pixels),
         "template": str(args.template),
         "max_batch_qas": int(args.max_batch_qas),
@@ -615,7 +819,12 @@ def run_eval(args):
     pending_images = [im for im in target_images if im not in done_counts]
     already_qas = sum(len(data[im]["conversation"]) for im in target_images if im in done_counts)
 
-    proto_tag = "THINKING (<think> + Answer)" if args.thinking else "DIRECT (1-token official)"
+    if use_adaptive:
+        proto_tag = f"DIRECT-AS-DRAFT ADAPTIVE (margin>={args.adaptive_think_margin:.2f} -> 1-tok, else <think>)"
+    elif args.thinking:
+        proto_tag = "THINKING (<think> + Answer)"
+    else:
+        proto_tag = "DIRECT (1-token official)"
     print("=" * 94, flush=True)
     print(f"  FlowReg Fast B300 MMAD Evaluator | mode={model_info['mode'].upper()} | proto={proto_tag}", flush=True)
     if args.flowreg is not None:
@@ -638,9 +847,10 @@ def run_eval(args):
         if args.max_pixels > 0
         else "native resolution (unresized)"
     )
+    spec_desc = f" | spec_lookup={args.prompt_lookup_tokens}" if args.prompt_lookup_tokens > 0 else ""
     print(
         f"  Config : max_batch_qas={args.max_batch_qas} | workers={args.workers} | "
-        f"max_new_tokens={args.max_new_tokens} | template={args.template} | {res_desc}",
+        f"max_new_tokens={args.max_new_tokens} | template={args.template} | {res_desc}{spec_desc}",
         flush=True,
     )
     print(f"  Output : {out_dir}", flush=True)
@@ -729,8 +939,9 @@ def run_eval(args):
                 data[im],
                 allow_prefix_cache=allow_prefix_cache,
                 tok_lock=None,
-                thinking=args.thinking,
+                thinking=(args.thinking and not use_adaptive),
                 template=args.template,
+                include_think_inputs=use_adaptive,
             )
 
         def _producer():
@@ -785,6 +996,8 @@ def run_eval(args):
         since_report = 0
         session_qas = 0
         adaptive_state = {"token_cap": int(args.max_batch_tokens)}
+        letter_ids = resolve_option_letter_ids(processor.tokenizer) if use_adaptive else {}
+        routing_stats = {"total": 0, "draft_accepted": 0, "routed_think": 0, "gen_tokens": 0}
 
         with tqdm(total=total_qas, initial=already_qas, unit="QA", dynamic_ncols=True) as bar:
             try:
@@ -793,13 +1006,30 @@ def run_eval(args):
                     if packet is None:
                         break
                     im_list, batch_items = packet
-                    rows = generate_batch_with_oom_fallback(
-                        model, processor, batch_items, pad_id,
-                        max_new_tokens=args.max_new_tokens,
-                        max_batch_tokens=args.max_batch_tokens,
-                        adaptive_state=adaptive_state,
-                        thinking=args.thinking,
-                    )
+                    if use_adaptive:
+                        rows = evaluate_direct_as_draft_batch(
+                            model,
+                            processor,
+                            batch_items,
+                            pad_id,
+                            letter_ids,
+                            adaptive_think_margin=args.adaptive_think_margin,
+                            max_new_tokens=args.max_new_tokens,
+                            max_batch_tokens=args.max_batch_tokens,
+                            adaptive_state=adaptive_state,
+                            prompt_lookup_num_tokens=args.prompt_lookup_tokens,
+                            routing_stats=routing_stats,
+                        )
+                    else:
+                        rows = generate_batch_with_oom_fallback(
+                            model, processor, batch_items, pad_id,
+                            max_new_tokens=args.max_new_tokens,
+                            max_batch_tokens=args.max_batch_tokens,
+                            adaptive_state=adaptive_state,
+                            thinking=args.thinking,
+                            prompt_lookup_num_tokens=args.prompt_lookup_tokens,
+                            routing_stats=routing_stats,
+                        )
                     with db:
                         db.executemany("INSERT INTO answers VALUES (?,?,?,?,?,?,?)", rows)
                     if args.verify_against is not None:
@@ -816,6 +1046,16 @@ def run_eval(args):
                 t_prod.join(timeout=5.0)
         if err_holder:
             raise err_holder[0]
+        if use_adaptive and routing_stats["total"] > 0:
+            tot_r = routing_stats["total"]
+            print(
+                f"  Adaptive Routing Summary : 1-tok Draft={100.0 * routing_stats['draft_accepted'] / tot_r:.1f}% "
+                f"({routing_stats['draft_accepted']:,}/{tot_r:,}) | "
+                f"<think> Verified={100.0 * routing_stats['routed_think'] / tot_r:.1f}% "
+                f"({routing_stats['routed_think']:,}/{tot_r:,}) | "
+                f"Avg Gen Tokens/QA={routing_stats['gen_tokens'] / tot_r:.2f}",
+                flush=True,
+            )
 
     if args.verify_against is not None:
         if not verified_rows:
@@ -854,6 +1094,10 @@ def main():
     parser.add_argument("--solver", choices=("euler", "heun"), default=None)
     parser.add_argument("--thinking", action="store_true",
                         help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EMIT / EGVLR)")
+    parser.add_argument("--adaptive-think-margin", type=float, default=0.0,
+                        help="Direct-as-Draft threshold in (0, 1]: accept 1-token Direct if (p_top1 - p_top2) >= tau, else run <think>")
+    parser.add_argument("--prompt-lookup-tokens", type=int, default=0,
+                        help="Lossless N-gram Prompt-Lookup speculative decoding draft length (e.g. 4 for single-stream speedup; 0=off)")
     parser.add_argument("--max-pixels", type=int, default=1003520,
                         help="Max image pixel budget (default 1003520 = 1280*28*28 ~1MP EMIT/EGVLR/AD-Copilot standard; 0 = unresized 16.7MP)")
     parser.add_argument("--template", choices=("random", "similar"), default="random",

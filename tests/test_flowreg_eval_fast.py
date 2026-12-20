@@ -203,6 +203,110 @@ class FlowRegEvalFastTests(unittest.TestCase):
         self.assertEqual(p.image_processor.size["longest_edge"], 1003520)
         self.assertEqual(p.image_processor.max_pixels, 1003520)
 
+    def test_speculative_multitoken_verification_guard_and_direct_as_draft_routing(self):
+        """Verify multi-token speculative verification steps skip prefill hooks and Direct-as-Draft routes cleanly."""
+        class _SpeculativeMockQwen(_MaskAwareMockQwen3VL):
+            def generate(self, input_ids, attention_mask=None, max_new_tokens=4, **kwargs):
+                # Step 1: full prompt prefill
+                out0 = self.forward(input_ids=input_ids, attention_mask=attention_mask)
+                tok1 = out0.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                # Step 2: simulate a 5-token speculative verification pass (seq_len=5 > 1 after prefill!)
+                draft_chunk = tok1.repeat(1, 5)
+                out_verify = self.forward(input_ids=draft_chunk)
+                accepted = out_verify.logits[:, :max_new_tokens, :].argmax(dim=-1)
+                return torch.cat([input_ids, accepted], dim=1)
+
+        torch.manual_seed(7)
+        base = _SpeculativeMockQwen(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        mod = FlowRegModule(
+            hidden_size=32, num_registers=6, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=4,
+            use_l0_comparison=True, robust_snr_l0=True, max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        ).eval()
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        seq = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 20, 21]])
+        inp = {"input_ids": seq, "attention_mask": torch.ones_like(seq)}
+        gen = wrapper.generate(**inp, max_new_tokens=4, prompt_lookup_num_tokens=4)
+        self.assertEqual(gen.shape, (1, seq.shape[1] + 4))
+
+        # Test Direct-as-Draft confidence margin routing
+        letter_ids = {"A": 31, "B": 32, "C": 33, "D": 34}
+        confident_logits = torch.zeros(64)
+        confident_logits[32] = 8.0  # 'B' has ~0.999 probability -> margin >> 0.55
+        pred_hi, margin_hi = fef.compute_direct_draft_decision(
+            confident_logits, {"A": "No", "B": "Yes"}, letter_ids
+        )
+        self.assertEqual(pred_hi, "B")
+        self.assertGreater(margin_hi, 0.90)
+
+        ambiguous_logits = torch.zeros(64)
+        ambiguous_logits[31] = 1.05
+        ambiguous_logits[32] = 1.00  # margin ~0.025 < 0.55 -> routes to <think>
+        pred_lo, margin_lo = fef.compute_direct_draft_decision(
+            ambiguous_logits, {"A": "Scratch", "B": "Dent", "C": "Stain", "D": "Crack"}, letter_ids
+        )
+        self.assertEqual(pred_lo, "A")
+        self.assertLess(margin_lo, 0.15)
+
+        class _RoutingMockModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            @property
+            def device(self):
+                return self.dummy.device
+
+            def forward(self, input_ids, **kwargs):
+                bsz, slen = input_ids.shape
+                logits = torch.zeros((bsz, slen, 64))
+                for b in range(bsz):
+                    if int(input_ids[b, -1].item()) == 21:
+                        logits[b, -1, 32] = 9.0  # High confidence 'B'
+                    else:
+                        logits[b, -1, 31] = 1.02  # Low margin -> routes to <think>
+                        logits[b, -1, 33] = 1.00
+                return SimpleNamespace(logits=logits)
+
+            def generate(self, input_ids, max_new_tokens=16, **kwargs):
+                gen_toks = torch.tensor([[40, 41, 2]] * input_ids.shape[0], dtype=input_ids.dtype)
+                return torch.cat([input_ids, gen_toks], dim=1)
+
+        class _DummyTok:
+            eos_token_id = 2
+            def batch_decode(self, gen_ids, skip_special_tokens=True):
+                return ["<think> wire count mismatch on left terminal </think>\nAnswer: C" for _ in range(gen_ids.shape[0])]
+
+        dummy_proc = SimpleNamespace(tokenizer=_DummyTok(), batch_decode=_DummyTok().batch_decode)
+        items = [
+            {
+                "image": "MVTec-AD/a.png", "idx": 0, "ref": "r.png", "task": "Anomaly Detection",
+                "gold": "B", "options": {"A": "No", "B": "Yes"},
+                "inputs": {"input_ids": torch.tensor([[1, 21]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)},
+                "think_inputs": {"input_ids": torch.tensor([[1, 21, 50]]), "attention_mask": torch.ones((1, 3), dtype=torch.long)},
+            },
+            {
+                "image": "MVTec-LOCO/b.png", "idx": 1, "ref": "r.png", "task": "Defect Classification",
+                "gold": "C", "options": {"A": "Scratch", "B": "Dent", "C": "Missing wire", "D": "Stain"},
+                "inputs": {"input_ids": torch.tensor([[1, 22]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)},
+                "think_inputs": {"input_ids": torch.tensor([[1, 22, 50]]), "attention_mask": torch.ones((1, 3), dtype=torch.long)},
+            },
+        ]
+        stats = {"total": 0, "draft_accepted": 0, "routed_think": 0, "gen_tokens": 0}
+        rows = fef.evaluate_direct_as_draft_batch(
+            _RoutingMockModel(), dummy_proc, items, pad_token_id=0, letter_ids=letter_ids,
+            adaptive_think_margin=0.55, max_new_tokens=32, routing_stats=stats,
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][5], "B")
+        self.assertIn("DirectDraft", rows[0][6])
+        self.assertEqual(rows[1][5], "C")
+        self.assertEqual(stats["draft_accepted"], 1)
+        self.assertEqual(stats["routed_think"], 1)
+        self.assertEqual(stats["gen_tokens"], 4)  # 1 draft token + 3 generated <think> tokens
+
 
 if __name__ == "__main__":
     unittest.main()

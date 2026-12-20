@@ -1,0 +1,1298 @@
+"""Stage-2 Coupled Bilevel Flow-GRPO (`CF-FlowGRPO`) for FlowReg on NVIDIA B300 (275 GB VRAM).
+
+Unifies mid-layer continuous visual evidence transport and upper-layer discrete decision/reasoning
+under a single bilevel trajectory policy:
+    Pi_theta(tau_reg, y | I, Q) = pi_theta^flow(tau_reg | C_vis) * pi_theta^tok(y | R_1, H_<=4, Q)
+
+Key Mechanisms (Domain-General, Zero Task/Class Heuristics, Zero Extra BBox/GPT Supervision):
+  1. Early-Branching Trust-Ball Flow-SDE (TempFlow-GRPO, ICLR 2026):
+     Converts the deterministic 4-step Layer-4 Euler ODE into a scale-calibrated early-branching SDE
+     on steps s in B={0, 1}, yielding exact closed-form Gaussian log-likelihoods and zero-variance
+     analytical velocity KL against the Stage-1 FlowReg reference policy (sending RL gradients
+     directly into Layer-4 RegisterVelocityNet and Layer-0 CrossImageComparisonBlock).
+  2. Coupled Dual-Mode Bilevel Optimization (Option 2):
+     Simultaneously optimizes 1-Token Direct rollouts (`FlowReg`, zero test-time CoT latency) and
+     concise `<think>...</think>\\nAnswer: X` rollouts (`FlowReg+`) with Dr.GRPO length-unbiased
+     token normalization and logits_to_keep=L_c+1 memory efficiency.
+  3. Counterfactual Visual-Gain Reward (VGS / IC-VCO, ICML 2026):
+     Contrasts the ground-truth decision log-margin under transported registers R_1^(g) against the
+     untransported null-register baseline R_0 (skip_velocity=True), eliminating blind language-prior
+     reward hacking without any task-specific branching or bounding-box annotations.
+
+Example (run directly from project root on B300):
+    python -u scripts/ad-yk-2027/flowreg_grpo.py \
+      --init-ckpt runs/flowreg-v3/flow-L4-K24-SNRL0-NullFM-S35-TB115-LA-Th35-LoRA16/best_direct \
+      --data-dir runs/flowreg-v3/data \
+      --out runs/flowreg-v3/flow-L4-K24-CF-FlowGRPO
+"""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+import copy
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import time
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import torch
+import torch.nn.functional as F
+
+from evaluate_adapter import file_hash
+from flowreg_eval_fast import collate_left_padded, parse_thinking_prediction
+from flowreg_model import (
+    FlowRegModule,
+    FlowRegWrapper,
+     apply_trust_ball_bound,
+)
+from flowreg_oracle_check import TASKS, option_token_ids, select_eval_subset
+from flowreg_train import (
+    _make_pbar,
+    build_corpus_option_stats,
+    compute_mcq_prior_offsets,
+    evaluate_thinking_validation,
+    evaluate_validation,
+    format_duration,
+    format_val_block,
+    lr_multiplier,
+    preprocess_record_mcqs,
+    save_checkpoint,
+    verify_train_prefix_bit_exact,
+    write_json,
+)
+
+
+_THINK_FORMAT_RE = re.compile(
+    r"^\s*<think>(?P<think>.+?)</think>\s*Answer\s*:\s*\(?\s*(?P<ans>[A-E])\s*\)?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_branch_steps(spec_str, ode_steps):
+    """Parse comma-separated SDE branching step indices (e.g. '0,1') clamped to [0, ode_steps)."""
+    if not str(spec_str).strip():
+        return ()
+    out = []
+    for part in str(spec_str).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        idx = int(part)
+        if idx < 0 or idx >= int(ode_steps):
+            raise ValueError(f"Branch step {idx} out of range for ode_steps={ode_steps}")
+        if idx not in out:
+            out.append(idx)
+    return tuple(sorted(out))
+
+
+def check_clean_thinking_format(raw_text, min_words=6, max_words=110):
+    """Verify concise, closed `<think>...</think>\\nAnswer: <letter>` output format."""
+    m = _THINK_FORMAT_RE.match(str(raw_text or ""))
+    if not m:
+        return False
+    body = m.group("think").strip()
+    if "<think>" in body.lower() or "</think>" in body.lower():
+        return False
+    n_words = len(body.split())
+    return int(min_words) <= n_words <= int(max_words)
+
+
+def compute_option_gold_margin(logits_1d, valid_option_ids, gold_id, prior_offsets=None):
+    """Compute prior-calibrated gold log-margin m(a*) = l(a*) - logsumexp_{c != a*} l(c)."""
+    if len(valid_option_ids) < 2 or int(gold_id) not in valid_option_ids:
+        return 0.0
+    adj = []
+    gold_pos = -1
+    for idx, tok_id in enumerate(valid_option_ids):
+        val = float(logits_1d[int(tok_id)].item())
+        if prior_offsets and int(tok_id) in prior_offsets:
+            val -= float(prior_offsets[int(tok_id)])
+        adj.append(val)
+        if int(tok_id) == int(gold_id):
+            gold_pos = idx
+    if gold_pos < 0:
+        return 0.0
+    gold_val = adj[gold_pos]
+    rival_t = torch.tensor([v for i, v in enumerate(adj) if i != gold_pos], dtype=torch.float32)
+    return float(gold_val - float(torch.logsumexp(rival_t, dim=0).item()))
+
+
+def compute_counterfactual_reward(is_correct, margin_transported, margin_null, alpha_cf=0.35, tau_margin=1.5, format_bonus=0.0):
+    """Domain-general Counterfactual Visual-Gain Reward (zero task/class rules or bbox labels)."""
+    acc = 1.0 if bool(is_correct) else 0.0
+    gain = 0.0
+    if float(alpha_cf) > 0.0:
+        tau = max(1e-4, float(tau_margin))
+        gain = float(alpha_cf) * math.tanh((float(margin_transported) - float(margin_null)) / tau)
+    return acc + float(format_bonus) + gain
+
+
+def standardize_group_advantages(rewards_list, eps=1e-6, flat_tol=1e-5):
+    """Compute zero-mean unit-std group-relative advantages; returns (advantages_tensor, is_flat)."""
+    r = torch.tensor(rewards_list, dtype=torch.float32)
+    if r.numel() < 2:
+        return torch.zeros_like(r), True
+    std = float(r.std(unbiased=False).item())
+    if std < float(flat_tol):
+        return torch.zeros_like(r), True
+    adv = (r - r.mean()) / (std + float(eps))
+    return adv, False
+
+
+def repeat_single_input(inp_dict, repeats):
+    """Replicate a B=1 model input dict across `repeats` trajectories along batch dim 0."""
+    repeats = int(repeats)
+    if repeats == 1:
+        return dict(inp_dict)
+    out = {}
+    for k, v in inp_dict.items():
+        if not torch.is_tensor(v):
+            out[k] = v
+        elif k in ("pixel_values", "image_grid_thw"):
+            out[k] = v.repeat(repeats, *([1] * (v.ndim - 1)))
+        elif v.ndim >= 1 and v.shape[0] == 1:
+            out[k] = v.expand(repeats, *v.shape[1:]).contiguous()
+        else:
+            out[k] = v
+    return out
+
+
+def trim_generated_completion(gen_row_1d, pad_token_id, eos_token_id):
+    """Strip trailing pad tokens while keeping up to and including the first EOS token."""
+    toks = gen_row_1d.tolist()
+    if eos_token_id is not None and int(eos_token_id) in toks:
+        first_eos = toks.index(int(eos_token_id))
+        return gen_row_1d[: first_eos + 1]
+    end = len(toks)
+    if pad_token_id is not None:
+        while end > 1 and toks[end - 1] == int(pad_token_id):
+            end -= 1
+    return gen_row_1d[: max(1, end)]
+
+
+def append_completion_to_prompt(prompt_inp, comp_1d):
+    """Append generated 1D token tensor `comp_1d` onto a B=1 prompt dict for logprob scoring."""
+    comp_clean = comp_1d.detach().clone()
+    comp_2d = comp_clean.view(1, -1).to(device=prompt_inp["input_ids"].device, dtype=prompt_inp["input_ids"].dtype)
+    out = dict(prompt_inp)
+    out["input_ids"] = torch.cat([prompt_inp["input_ids"], comp_2d], dim=1)
+    out["attention_mask"] = torch.cat(
+        [prompt_inp["attention_mask"], torch.ones_like(comp_2d, dtype=prompt_inp["attention_mask"].dtype)],
+        dim=1,
+    )
+    for key in ("mm_token_type_ids", "token_type_ids"):
+        if key in prompt_inp and torch.is_tensor(prompt_inp[key]):
+            out[key] = torch.cat([prompt_inp[key], prompt_inp[key].new_zeros(comp_2d.shape)], dim=1)
+    out.pop("position_ids", None)
+    return out
+
+
+@contextmanager
+def use_reference_lora_weights(base_model, ref_lora_tensors):
+    """Zero-copy pointer swap to evaluate the frozen Stage-1 LoRA reference policy in O(1)."""
+    if not ref_lora_tensors:
+        yield
+        return
+    saved = []
+    param_map = dict(base_model.named_parameters())
+    try:
+        for name, ref_t in ref_lora_tensors.items():
+            p = param_map.get(name)
+            if p is not None:
+                saved.append((p, p.data))
+                p.data = ref_t
+        yield
+    finally:
+        for p, orig_data in saved:
+            p.data = orig_data
+
+
+def extract_sequence_logprobs(logits_3d, target_1d):
+    """Extract per-token log-probabilities for the final `len(target_1d)` target tokens."""
+    idx_clean = target_1d.detach().clone().long()
+    n_tok = int(idx_clean.numel())
+    # When called with logits_to_keep = n_tok + 1 (or full logits), slice [-n_tok - 1 : -1] predicts target_1d
+    pred_logits = logits_3d[0, -n_tok - 1 : -1, :].float()
+    log_probs = F.log_softmax(pred_logits, dim=-1)
+    return log_probs.gather(1, idx_clean.view(-1, 1)).squeeze(1)
+
+
+@torch.no_grad()
+def rollout_direct_group(
+    wrapper,
+    direct_inp_gpu,
+    mcq,
+    letter_ids,
+    prior_offsets,
+    group_size,
+    sde_eta=0.18,
+    sde_decay=0.70,
+    branch_steps=(0, 1),
+    alpha_cf=0.35,
+    tau_margin=1.5,
+    action_temp=1.0,
+):
+    """Roll out 1 Null baseline + G Flow-SDE trajectories for a 1-Token Direct VQA prompt."""
+    wrapper.flowreg.eval()
+    wrapper.base_model.eval()
+    cfg = wrapper.flowreg.config
+    vnet = wrapper.flowreg.velocity_net
+    q_readout = wrapper.flowreg.query_readout
+    ode_steps = int(cfg["ode_steps"])
+    solver = str(cfg["solver"])
+    max_ratio = float(cfg.get("max_transport_ratio", 0.0))
+
+    opts = mcq["options"]
+    gold_letter = str(mcq["answer"]).strip().upper()
+    gold_id = int(letter_ids[gold_letter])
+    valid_letters = [ch for ch in sorted(opts.keys()) if ch in letter_ids]
+    valid_ids = [int(letter_ids[ch]) for ch in valid_letters]
+
+    # 1. Single-pass Null-Transport Baseline + Layer-4 frozen context capture
+    null_out, null_ctx, _ = wrapper.forward_with_registers(
+        direct_inp_gpu,
+        skip_velocity=True,
+        capture_l4_context=True,
+        use_cache=False,
+        logits_to_keep=1,
+    )
+    l4_ctx = null_ctx["l4_context"]
+    null_logits = null_out.logits[0, -1].float()
+    m_null = compute_option_gold_margin(null_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
+
+    # 2. Vectorized Early-Branching Flow-SDE rollout at Layer 4 (B=1 visual encode -> G branches)
+    h_r0 = l4_ctx["h_r"].expand(int(group_size), -1, -1).contiguous()
+    x_sde, old_flow_logp, sde_traj, _ = vnet.rollout_sde(
+        h_r0,
+        h_vis=l4_ctx["h_vis"],
+        vis_roles=l4_ctx["vis_roles"],
+        vis_mask=l4_ctx["vis_mask"],
+        q_summary=l4_ctx["q_summary"],
+        h_vis_l0=l4_ctx["h_vis_l0"],
+        span_grids=l4_ctx["span_grids"],
+        q_tokens=l4_ctx["q_tokens"],
+        q_mask=l4_ctx["q_mask"],
+        steps=ode_steps,
+        solver=solver,
+        sde_eta=sde_eta,
+        sde_decay=sde_decay,
+        branch_steps=branch_steps,
+    )
+    if q_readout is not None and l4_ctx["q_tokens"] is not None:
+        vis_enc_1, _ = vnet.encode_visual_with_saliency(
+            l4_ctx["h_vis"],
+            vis_roles=l4_ctx["vis_roles"],
+            h_vis_l0=l4_ctx["h_vis_l0"],
+            vis_mask=l4_ctx["vis_mask"],
+            span_grids=l4_ctx["span_grids"],
+        )
+        q_tok_g = l4_ctx["q_tokens"].expand(int(group_size), -1, -1)
+        q_msk_g = l4_ctx["q_mask"].expand(int(group_size), -1) if l4_ctx["q_mask"] is not None else None
+        vis_g = vis_enc_1.expand(int(group_size), -1, -1) if vis_enc_1 is not None else None
+        vm_g = l4_ctx["vis_mask"].expand(int(group_size), -1) if l4_ctx["vis_mask"] is not None else None
+        x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
+
+    r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
+    tnorm = float(delta_group.pow(2).mean().sqrt().item())
+
+    # 3. Batched 1-Token Direct readout across G trajectories
+    batch_g = repeat_single_input(direct_inp_gpu, int(group_size))
+    grp_out, _, _ = wrapper.forward_with_registers(
+        batch_g,
+        override_registers=r1_group,
+        use_cache=False,
+        logits_to_keep=1,
+    )
+    logits_g = grp_out.logits[:, -1, :].float()  # [G, V]
+
+    rewards = []
+    action_ids = []
+    correct_flags = []
+    cf_gains = []
+    temp = max(1e-3, float(action_temp))
+    for g in range(int(group_size)):
+        row_logits = logits_g[g]
+        # Prior-neutral candidate logits for training-time action exploration & margin credit
+        cand_vals = []
+        for tok_id in valid_ids:
+            v = float(row_logits[tok_id].item())
+            if prior_offsets and tok_id in prior_offsets:
+                v -= float(prior_offsets[tok_id])
+            cand_vals.append(v / temp)
+        probs_cand = F.softmax(torch.tensor(cand_vals, dtype=torch.float32), dim=0)
+        pick_idx = int(torch.multinomial(probs_cand, num_samples=1).item())
+        act_id = valid_ids[pick_idx]
+        is_ok = (act_id == gold_id)
+        m_g = compute_option_gold_margin(row_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
+        rew = compute_counterfactual_reward(
+            is_ok, m_g, m_null, alpha_cf=alpha_cf, tau_margin=tau_margin, format_bonus=0.0
+        )
+        rewards.append(rew)
+        action_ids.append(act_id)
+        correct_flags.append(int(is_ok))
+        cf_gains.append(m_g - m_null)
+
+    advantages, is_flat = standardize_group_advantages(rewards)
+    return {
+        "kind": "direct",
+        "task": mcq["task"],
+        "l4_context": l4_ctx,
+        "sde_traj": sde_traj,
+        "old_flow_logp": old_flow_logp.detach(),
+        "r1_group": r1_group.detach(),
+        "action_ids": torch.tensor(action_ids, device=logits_g.device, dtype=torch.long),
+        "direct_inp_cpu": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in direct_inp_gpu.items()},
+        "rewards": rewards,
+        "advantages": advantages.to(logits_g.device),
+        "is_flat": is_flat,
+        "correct_mean": sum(correct_flags) / float(len(correct_flags)),
+        "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
+        "transport_norm": tnorm,
+    }
+
+
+@torch.no_grad()
+def rollout_think_group(
+    wrapper,
+    processor,
+    direct_inp_gpu,
+    think_inp_gpu,
+    mcq,
+    letter_ids,
+    prior_offsets,
+    group_size,
+    pad_token_id,
+    eos_token_id,
+    max_new_tokens=96,
+    think_temp=0.85,
+    sde_eta=0.18,
+    sde_decay=0.70,
+    branch_steps=(0, 1),
+    alpha_cf=0.35,
+    tau_margin=1.5,
+    format_bonus_weight=0.15,
+):
+    """Roll out G coupled (Flow-SDE register + `<think>` token sequence) trajectories."""
+    wrapper.flowreg.eval()
+    wrapper.base_model.eval()
+    cfg = wrapper.flowreg.config
+    vnet = wrapper.flowreg.velocity_net
+    q_readout = wrapper.flowreg.query_readout
+    ode_steps = int(cfg["ode_steps"])
+    solver = str(cfg["solver"])
+    max_ratio = float(cfg.get("max_transport_ratio", 0.0))
+
+    opts = mcq["options"]
+    gold_letter = str(mcq["answer"]).strip().upper()
+    gold_id = int(letter_ids[gold_letter])
+    valid_letters = [ch for ch in sorted(opts.keys()) if ch in letter_ids]
+    valid_ids = [int(letter_ids[ch]) for ch in valid_letters]
+
+    # 1. Null-Transport baseline margin on Direct prompt + Layer-4 context capture on Think prompt
+    null_out, _, _ = wrapper.forward_with_registers(
+        direct_inp_gpu, skip_velocity=True, use_cache=False, logits_to_keep=1
+    )
+    m_null = compute_option_gold_margin(
+        null_out.logits[0, -1].float(), valid_ids, gold_id, prior_offsets=prior_offsets
+    )
+    _, think_ctx, _ = wrapper.forward_with_registers(
+        think_inp_gpu, capture_l4_context=True, stop_at_l4=True, use_cache=False
+    )
+    l4_ctx = think_ctx["l4_context"]
+
+    # 2. Sample G Flow-SDE register trajectories at Layer 4
+    h_r0 = l4_ctx["h_r"].expand(int(group_size), -1, -1).contiguous()
+    x_sde, old_flow_logp, sde_traj, _ = vnet.rollout_sde(
+        h_r0,
+        h_vis=l4_ctx["h_vis"],
+        vis_roles=l4_ctx["vis_roles"],
+        vis_mask=l4_ctx["vis_mask"],
+        q_summary=l4_ctx["q_summary"],
+        h_vis_l0=l4_ctx["h_vis_l0"],
+        span_grids=l4_ctx["span_grids"],
+        q_tokens=l4_ctx["q_tokens"],
+        q_mask=l4_ctx["q_mask"],
+        steps=ode_steps,
+        solver=solver,
+        sde_eta=sde_eta,
+        sde_decay=sde_decay,
+        branch_steps=branch_steps,
+    )
+    if q_readout is not None and l4_ctx["q_tokens"] is not None:
+        vis_enc_1, _ = vnet.encode_visual_with_saliency(
+            l4_ctx["h_vis"],
+            vis_roles=l4_ctx["vis_roles"],
+            h_vis_l0=l4_ctx["h_vis_l0"],
+            vis_mask=l4_ctx["vis_mask"],
+            span_grids=l4_ctx["span_grids"],
+        )
+        q_tok_g = l4_ctx["q_tokens"].expand(int(group_size), -1, -1)
+        q_msk_g = l4_ctx["q_mask"].expand(int(group_size), -1) if l4_ctx["q_mask"] is not None else None
+        vis_g = vis_enc_1.expand(int(group_size), -1, -1) if vis_enc_1 is not None else None
+        vm_g = l4_ctx["vis_mask"].expand(int(group_size), -1) if l4_ctx["vis_mask"] is not None else None
+        x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
+
+    r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
+    tnorm = float(delta_group.pow(2).mean().sqrt().item())
+
+    # Ground-truth visual-evidence margin gain of the sampled registers (immune to text gaming!)
+    dir_batch_g = repeat_single_input(direct_inp_gpu, int(group_size))
+    dir_out_g, _, _ = wrapper.forward_with_registers(
+        dir_batch_g, override_registers=r1_group, use_cache=False, logits_to_keep=1
+    )
+    dir_logits_g = dir_out_g.logits[:, -1, :].float()
+
+    # 3. Batched `<think>` autoregressive rollout conditioned on r1_group
+    think_batch_g = repeat_single_input(think_inp_gpu, int(group_size))
+    prompt_len = int(think_batch_g["input_ids"].shape[1])
+    gen_ids = wrapper.generate(
+        override_registers=r1_group,
+        **think_batch_g,
+        do_sample=True,
+        temperature=float(think_temp),
+        top_p=0.95,
+        top_k=0,
+        num_beams=1,
+        max_new_tokens=int(max_new_tokens),
+        pad_token_id=pad_token_id,
+    )
+    raw_comps = gen_ids[:, prompt_len:]
+    decoded = processor.batch_decode(raw_comps, skip_special_tokens=True)
+
+    rewards = []
+    comp_tensors = []
+    correct_flags = []
+    fmt_flags = []
+    cf_gains = []
+    gen_tok_count = 0
+    for g in range(int(group_size)):
+        comp_1d = trim_generated_completion(raw_comps[g], pad_token_id, eos_token_id)
+        comp_tensors.append(comp_1d.detach().cpu().clone())
+        gen_tok_count += int(comp_1d.numel())
+
+        raw_txt = decoded[g]
+        pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
+        is_ok = (pred_letter == gold_letter)
+        fmt_ok = check_clean_thinking_format(raw_txt)
+        m_g = compute_option_gold_margin(dir_logits_g[g], valid_ids, gold_id, prior_offsets=prior_offsets)
+        rew = compute_counterfactual_reward(
+            is_ok,
+            m_g,
+            m_null,
+            alpha_cf=alpha_cf,
+            tau_margin=tau_margin,
+            format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
+        )
+        rewards.append(rew)
+        correct_flags.append(int(is_ok))
+        fmt_flags.append(int(fmt_ok))
+        cf_gains.append(m_g - m_null)
+
+    advantages, is_flat = standardize_group_advantages(rewards)
+    return {
+        "kind": "think",
+        "task": mcq["task"],
+        "l4_context": l4_ctx,
+        "sde_traj": sde_traj,
+        "old_flow_logp": old_flow_logp.detach(),
+        "r1_group": r1_group.detach(),
+        "completions_cpu": comp_tensors,
+        "think_inp_cpu": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in think_inp_gpu.items()},
+        "rewards": rewards,
+        "advantages": advantages.to(dir_logits_g.device),
+        "is_flat": is_flat,
+        "correct_mean": sum(correct_flags) / float(len(correct_flags)),
+        "fmt_mean": sum(fmt_flags) / float(len(fmt_flags)),
+        "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
+        "gen_tokens": gen_tok_count,
+        "transport_norm": tnorm,
+    }
+
+
+def update_bilevel_policy(
+    wrapper,
+    flowreg_ref,
+    ref_lora_tensors,
+    rollouts,
+    optimizer,
+    trainable_params,
+    pad_token_id,
+    args,
+    device,
+):
+    """Run `ppo_epochs` of Coupled Bilevel GRPO updates across collected Direct & `<think>` groups."""
+    active_groups = [r for r in rollouts if not r["is_flat"]]
+    if not active_groups:
+        return {
+            "updated": 0,
+            "loss_flow": 0.0,
+            "loss_tok": 0.0,
+            "flow_kl": 0.0,
+            "tok_kl": 0.0,
+            "grad_norm": 0.0,
+        }
+
+    cfg = wrapper.flowreg.config
+    ode_steps = int(cfg["ode_steps"])
+    solver = str(cfg["solver"])
+    vnet = wrapper.flowreg.velocity_net
+    ref_vnet = flowreg_ref.velocity_net
+    eps_clip = float(args.clip_eps)
+    beta_flow = float(args.beta_flow)
+    beta_tok = float(args.beta_tok)
+
+    # Collect active individual token-level trajectories (`|adv| > 1e-7`)
+    direct_samples = []
+    think_samples = []
+    for grp in active_groups:
+        adv_vec = grp["advantages"]
+        r1_grp = grp["r1_group"]
+        if grp["kind"] == "direct":
+            for g in range(int(adv_vec.numel())):
+                adv_val = float(adv_vec[g].item())
+                if abs(adv_val) <= 1e-7:
+                    continue
+                direct_samples.append({
+                    "inputs": grp["direct_inp_cpu"],
+                    "r1": r1_grp[g : g + 1],
+                    "act_id": int(grp["action_ids"][g].item()),
+                    "adv": adv_val,
+                })
+        else:
+            for g in range(int(adv_vec.numel())):
+                adv_val = float(adv_vec[g].item())
+                if abs(adv_val) <= 1e-7:
+                    continue
+                think_samples.append({
+                    "prompt_inputs": grp["think_inp_cpu"],
+                    "comp_1d": grp["completions_cpu"][g],
+                    "r1": r1_grp[g : g + 1],
+                    "adv": adv_val,
+                })
+
+    total_active_trajs = max(1, len(direct_samples) + len(think_samples))
+    n_active_groups = float(len(active_groups))
+
+    # Precompute frozen Stage-1 reference token distributions once before PPO inner epochs
+    wrapper.flowreg.eval()
+    wrapper.base_model.eval()
+    with torch.no_grad(), use_reference_lora_weights(wrapper.base_model, ref_lora_tensors):
+        for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
+            chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
+            b_cpu = collate_left_padded(chunk, pad_token_id)
+            b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+            r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+            ref_out, _, _ = wrapper.forward_with_registers(
+                b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
+            )
+            ref_probs_b = F.softmax(ref_out.logits[:, -1, :].float(), dim=-1)
+            for j, it in enumerate(chunk):
+                it["ref_probs"] = ref_probs_b[j].detach()
+
+        for it in think_samples:
+            p_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in it["prompt_inputs"].items()}
+            c_gpu = it["comp_1d"].to(device, non_blocking=True)
+            full_gpu = append_completion_to_prompt(p_gpu, c_gpu)
+            n_c = int(c_gpu.numel())
+            ref_out, _, _ = wrapper.forward_with_registers(
+                full_gpu, override_registers=it["r1"].to(device), use_cache=False, logits_to_keep=n_c + 1
+            )
+            it["ref_seq_logp"] = extract_sequence_logprobs(ref_out.logits, c_gpu).detach()
+
+    last_grad_norm = 0.0
+    mean_loss_flow = 0.0
+    mean_loss_tok = 0.0
+    mean_flow_kl = 0.0
+    mean_tok_kl = 0.0
+
+    for ppo_ep in range(int(args.ppo_epochs)):
+        wrapper.flowreg.train()
+        if ref_lora_tensors:
+            wrapper.base_model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        ep_loss_flow = 0.0
+        ep_loss_tok = 0.0
+        ep_flow_kl = 0.0
+        ep_tok_kl = 0.0
+        ep_tok_cnt = 0
+
+        # 1. Layer-0/4 Flow-SDE Policy Gradient + Exact Closed-Form Gaussian Velocity KL
+        for grp in active_groups:
+            l4 = grp["l4_context"]
+            new_lp, f_kl = vnet.evaluate_sde_logprob(
+                grp["sde_traj"],
+                h_vis=l4["h_vis"],
+                vis_roles=l4["vis_roles"],
+                vis_mask=l4["vis_mask"],
+                q_summary=l4["q_summary"],
+                h_vis_l0=l4["h_vis_l0"],
+                span_grids=l4["span_grids"],
+                q_tokens=l4["q_tokens"],
+                q_mask=l4["q_mask"],
+                steps=ode_steps,
+                solver=solver,
+                ref_velocity_net=ref_vnet,
+            )
+            adv = grp["advantages"]
+            ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
+            surr_f = torch.minimum(ratio_f * adv, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv)
+            grp_flow_loss = (-surr_f + beta_flow * f_kl).mean() / n_active_groups
+            grp_flow_loss.backward()
+            ep_loss_flow += float(grp_flow_loss.detach().item())
+            ep_flow_kl += float(f_kl.detach().mean().item()) / n_active_groups
+
+        # 2a. Upper-LoRA Direct 1-Token Policy Gradient + Exact Full-Vocab KL
+        if ref_lora_tensors and direct_samples:
+            for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
+                chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
+                b_cpu = collate_left_padded(chunk, pad_token_id)
+                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                act_b = torch.tensor([it["act_id"] for it in chunk], device=device, dtype=torch.long)
+                adv_b = torch.tensor([it["adv"] for it in chunk], device=device, dtype=torch.float32)
+                ref_p_b = torch.stack([it["ref_probs"] for it in chunk], dim=0)
+
+                out_b, _, _ = wrapper.forward_with_registers(
+                    b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
+                )
+                logp_vocab = F.log_softmax(out_b.logits[:, -1, :].float(), dim=-1)
+                new_tok_lp = logp_vocab.gather(1, act_b.unsqueeze(1)).squeeze(1)
+                if ppo_ep == 0:
+                    for j, it in enumerate(chunk):
+                        it["old_tok_lp"] = new_tok_lp[j].detach()
+                old_tok_lp = torch.stack([it["old_tok_lp"] for it in chunk], dim=0)
+
+                ratio_t = torch.exp((new_tok_lp - old_tok_lp).clamp(-10.0, 10.0))
+                surr_t = torch.minimum(ratio_t * adv_b, ratio_t.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_b)
+                kl_t = F.kl_div(logp_vocab, ref_p_b, reduction="none").sum(dim=-1)
+                chunk_loss = (-surr_t + beta_tok * kl_t).sum() / float(total_active_trajs)
+                chunk_loss.backward()
+
+                ep_loss_tok += float(chunk_loss.detach().item())
+                ep_tok_kl += float(kl_t.detach().sum().item())
+                ep_tok_cnt += len(chunk)
+
+        # 2b. Upper-LoRA Coupled `<think>` Sequence Policy Gradient (Dr.GRPO length-unbiased + logits_to_keep)
+        if ref_lora_tensors and think_samples:
+            for it in think_samples:
+                p_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in it["prompt_inputs"].items()}
+                c_gpu = it["comp_1d"].to(device, non_blocking=True)
+                full_gpu = append_completion_to_prompt(p_gpu, c_gpu)
+                n_c = int(c_gpu.numel())
+                out_s, _, _ = wrapper.forward_with_registers(
+                    full_gpu, override_registers=it["r1"].to(device), use_cache=False, logits_to_keep=n_c + 1
+                )
+                new_seq_lp = extract_sequence_logprobs(out_s.logits, c_gpu)
+                if ppo_ep == 0:
+                    it["old_seq_lp"] = new_seq_lp.detach()
+                old_seq_lp = it["old_seq_lp"]
+                ref_seq_lp = it["ref_seq_logp"]
+
+                adv_s = float(it["adv"])
+                ratio_s = torch.exp((new_seq_lp - old_seq_lp).clamp(-10.0, 10.0))
+                surr_s = torch.minimum(ratio_s * adv_s, ratio_s.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_s)
+                log_diff = (ref_seq_lp - new_seq_lp).clamp(-10.0, 10.0)
+                kl_s = torch.exp(log_diff) - log_diff - 1.0
+                seq_loss = (-surr_s + beta_tok * kl_s).mean() / float(total_active_trajs)
+                seq_loss.backward()
+
+                ep_loss_tok += float(seq_loss.detach().item())
+                ep_tok_kl += float(kl_s.detach().mean().item())
+                ep_tok_cnt += 1
+
+        last_grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0, error_if_nonfinite=True).item())
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        mean_loss_flow = ep_loss_flow
+        mean_loss_tok = ep_loss_tok
+        mean_flow_kl = ep_flow_kl
+        mean_tok_kl = ep_tok_kl / max(1, ep_tok_cnt)
+
+    return {
+        "updated": 1,
+        "active_groups": len(active_groups),
+        "loss_flow": mean_loss_flow,
+        "loss_tok": mean_loss_tok,
+        "flow_kl": mean_flow_kl,
+        "tok_kl": mean_tok_kl,
+        "grad_norm": last_grad_norm,
+    }
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
+    p.add_argument("--init-ckpt", type=Path, required=True, help="Stage-1 FlowReg checkpoint dir (e.g. best_direct)")
+    p.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v3/data"))
+    p.add_argument("--out", type=Path, default=None)
+
+    # Coupled Bilevel Rollout Budget
+    p.add_argument("--steps", type=int, default=240)
+    p.add_argument("--direct-prompts-per-step", type=int, default=4)
+    p.add_argument("--group-size-direct", type=int, default=8)
+    p.add_argument("--think-prompts-per-step", type=int, default=2)
+    p.add_argument("--group-size-think", type=int, default=4)
+    p.add_argument("--max-new-tokens", type=int, default=96)
+    p.add_argument("--think-temp", type=float, default=0.85)
+    p.add_argument("--action-temp", type=float, default=1.0)
+    p.add_argument("--token-micro-batch", type=int, default=12)
+
+    # Early-Branching Trust-Ball Flow-SDE & Counterfactual Reward
+    p.add_argument("--sde-eta", type=float, default=0.18)
+    p.add_argument("--sde-decay", type=float, default=0.70)
+    p.add_argument("--branch-steps", type=str, default="0,1")
+    p.add_argument("--alpha-cf", type=float, default=0.35)
+    p.add_argument("--tau-margin", type=float, default=1.5)
+    p.add_argument("--format-bonus", type=float, default=0.15)
+    p.add_argument("--prior-tau", type=float, default=1.0, help="Training-time LOO prior neutrality tau (0 disables)")
+    p.add_argument("--prior-alpha", type=float, default=8.0)
+
+    # PPO / KL Trust Region & Optimization
+    p.add_argument("--ppo-epochs", type=int, default=2)
+    p.add_argument("--clip-eps", type=float, default=0.20)
+    p.add_argument("--beta-flow", type=float, default=0.04)
+    p.add_argument("--beta-tok", type=float, default=0.02)
+    p.add_argument("--flow-lr", type=float, default=1.5e-5)
+    p.add_argument("--lora-lr", type=float, default=5.0e-6)
+    p.add_argument("--warmup-steps", type=int, default=15)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+
+    # Validation & Runtime
+    p.add_argument("--max-pixels", type=int, default=1003520, help="~1MP standard matching EMIT/EGVLR/AD-Copilot")
+    p.add_argument("--eval-every", type=int, default=60)
+    p.add_argument("--val-max-images", type=int, default=200)
+    p.add_argument("--val-think-images", type=int, default=72)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--log-every", type=int, default=5)
+    p.add_argument("--seed", type=int, default=17)
+    args = p.parse_args()
+
+    args.init_ckpt = args.init_ckpt.resolve()
+    if not (args.init_ckpt / "flowreg_weights.pt").is_file():
+        p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
+    if args.out is None:
+        args.out = args.init_ckpt.parent.parent / f"{args.init_ckpt.parent.name}-CF-FlowGRPO"
+    args.out = args.out.resolve()
+    if args.out == args.init_ckpt or args.out in args.init_ckpt.parents:
+        p.error("Choose a separate --out directory distinct from --init-ckpt")
+    if args.steps < 1 or (args.direct_prompts_per_step + args.think_prompts_per_step) < 1:
+        p.error("Require --steps >= 1 and at least 1 prompt per step")
+    if args.direct_prompts_per_step > 0 and args.group_size_direct < 2:
+        p.error("--group-size-direct must be >= 2")
+    if args.think_prompts_per_step > 0 and args.group_size_think < 2:
+        p.error("--group-size-think must be >= 2")
+    return args
+
+
+def build_stratified_prompt_pool(train_rows, seed=17):
+    """Flatten `(record, mcq_idx)` pairs shuffled evenly across all 7 tasks for balanced RL updates."""
+    by_task = defaultdict(list)
+    for r_idx, rec in enumerate(train_rows):
+        for m_idx, mcq in enumerate(rec.get("mcqs", ())):
+            by_task[mcq["task"]].append((r_idx, m_idx))
+    rng = random.Random(seed)
+    for lst in by_task.values():
+        rng.shuffle(lst)
+    tasks_sorted = sorted(by_task.keys())
+    cursors = {t: 0 for t in tasks_sorted}
+    pool = []
+    total_pairs = sum(len(v) for v in by_task.values())
+    while len(pool) < total_pairs:
+        progressed = False
+        task_ring = list(tasks_sorted)
+        rng.shuffle(task_ring)
+        for t in task_ring:
+            c = cursors[t]
+            if c < len(by_task[t]):
+                pool.append(by_task[t][c])
+                cursors[t] = c + 1
+                progressed = True
+        if not progressed:
+            break
+    return pool
+
+
+def run(args):
+    import transformers
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration, set_seed
+
+    data_dir = args.data_dir.resolve()
+    train_path = data_dir / "train.jsonl"
+    val_path = data_dir / "val.jsonl"
+    counts = json.loads((data_dir / "counts.json").read_text(encoding="utf-8"))
+    if file_hash(train_path) != counts["manifest_sha256"]["train"]:
+        raise ValueError("train.jsonl hash does not match counts.json")
+    if file_hash(val_path) != counts["manifest_sha256"]["val"]:
+        raise ValueError("val.jsonl hash does not match counts.json")
+
+    train_rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    val_subset = select_eval_subset(val_rows, args.val_max_images)
+    think_val_subset = (
+        select_eval_subset(val_rows, args.val_think_images)
+        if (args.val_think_images > 0 and args.think_prompts_per_step > 0)
+        else []
+    )
+
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise ValueError("Requires one CUDA GPU with bfloat16 support")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    final_dir = args.out / "final"
+    if (final_dir / "flowreg_weights.pt").is_file():
+        print(f"Already complete: {final_dir}", flush=True)
+        return
+
+    code_dir = Path(__file__).resolve().parent
+    prov_args = {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in vars(args).items()
+        if not k.startswith("_") and k not in ("log_every", "workers", "token_micro_batch")
+    }
+    settings = dict(
+        stage="CF-FlowGRPO",
+        args=prov_args,
+        init_weights_sha256=file_hash(args.init_ckpt / "flowreg_weights.pt"),
+        train_sha256=counts["manifest_sha256"]["train"],
+        val_sha256=counts["manifest_sha256"]["val"],
+        versions=[str(torch.__version__), transformers.__version__],
+        code={name: file_hash(code_dir / name) for name in ("flowreg_model.py", "flowreg_grpo.py", "flowreg_train.py")},
+    )
+    checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
+    run_file = args.out / "run.json"
+    if run_file.is_file():
+        prev = json.loads(run_file.read_text(encoding="utf-8"))
+        if prev != settings:
+            if not checkpoints:
+                write_json(run_file, settings)
+            else:
+                raise ValueError(f"Settings changed; choose a fresh --out directory: {args.out}")
+    else:
+        write_json(run_file, settings)
+
+    set_seed(args.seed)
+    processor = AutoProcessor.from_pretrained(args.base, local_files_only=True)
+    if args.max_pixels > 0:
+        img_proc = getattr(processor, "image_processor", None)
+        if img_proc is not None:
+            if hasattr(img_proc, "max_pixels"):
+                img_proc.max_pixels = int(args.max_pixels)
+            if hasattr(img_proc, "size") and isinstance(img_proc.size, dict) and "longest_edge" in img_proc.size:
+                img_proc.size = dict(img_proc.size, longest_edge=int(args.max_pixels))
+
+    base_model = Qwen3VLForConditionalGeneration.from_pretrained(
+        args.base, dtype=torch.bfloat16, attn_implementation="sdpa",
+        device_map={"": 0}, local_files_only=True,
+    ).eval()
+    for p in base_model.parameters():
+        p.requires_grad_(False)
+
+    last_ckpt = checkpoints[-1] if checkpoints else None
+    active_load_dir = last_ckpt if last_ckpt is not None else args.init_ckpt
+    init_lora_dir = args.init_ckpt / "lora_adapter"
+    active_lora_dir = active_load_dir / "lora_adapter"
+    if active_lora_dir.is_dir():
+        from peft import PeftModel
+        base_model = PeftModel.from_pretrained(base_model, active_lora_dir, is_trainable=True)
+
+    # Snapshot Stage-1 reference LoRA weights (`~26 MB` on GPU) for exact Pi_ref token KL
+    ref_lora_tensors = {}
+    if init_lora_dir.is_dir():
+        if active_load_dir == args.init_ckpt:
+            ref_lora_tensors = {
+                n: p.detach().clone() for n, p in base_model.named_parameters() if p.requires_grad
+            }
+        else:
+            from peft import PeftModel
+            ref_tmp = Qwen3VLForConditionalGeneration.from_pretrained(
+                args.base, dtype=torch.bfloat16, attn_implementation="sdpa",
+                device_map="cpu", local_files_only=True,
+            ).eval()
+            ref_tmp = PeftModel.from_pretrained(ref_tmp, init_lora_dir, is_trainable=False)
+            dev0 = next(base_model.parameters()).device
+            live_names = {n for n, p in base_model.named_parameters() if p.requires_grad}
+            ref_lora_tensors = {
+                n: p.detach().to(dev0).clone()
+                for n, p in ref_tmp.named_parameters()
+                if n in live_names
+            }
+            del ref_tmp
+            gc.collect()
+
+    device = next(base_model.parameters()).device
+    flowreg = FlowRegModule.from_pretrained(active_load_dir, map_location=device).to(device)
+    flowreg_ref = FlowRegModule.from_pretrained(args.init_ckpt, map_location=device).to(device).eval()
+    for p in flowreg_ref.parameters():
+        p.requires_grad_(False)
+
+    # Anchor Stage-1 register_embeds R_0 so Layer-0..4 context and Null-Equilibrium origin stay stationary!
+    flowreg.register_embeds.requires_grad_(False)
+
+    branch_steps = parse_branch_steps(args.branch_steps, flowreg.config["ode_steps"])
+    if not branch_steps:
+        raise ValueError("Require at least one valid SDE branching step in --branch-steps")
+
+    wrapper = FlowRegWrapper(base_model, flowreg, tokenizer=processor.tokenizer)
+    flow_params = [p for p in flowreg.parameters() if p.requires_grad]
+    lora_params = [p for p in base_model.parameters() if p.requires_grad]
+    trainable = flow_params + lora_params
+    param_groups = [{"params": flow_params, "lr": args.flow_lr, "base_lr": args.flow_lr}]
+    if lora_params:
+        param_groups.append({"params": lora_params, "lr": args.lora_lr, "base_lr": args.lora_lr})
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
+
+    letter_ids = option_token_ids(processor.tokenizer, letters=("A", "B", "C", "D", "E"))
+    pad_token_id = processor.tokenizer.pad_token_id
+    if pad_token_id is None:
+        pad_token_id = processor.tokenizer.eos_token_id
+    eos_token_id = processor.tokenizer.eos_token_id
+    allow_prefix_cache = verify_train_prefix_bit_exact(processor, train_rows[:8], letter_ids)
+    option_stats = build_corpus_option_stats(train_rows) if args.prior_tau > 0.0 else None
+
+    start_step = 0
+    prompt_cursor = 0
+    best_val = -1.0
+    if last_ckpt is not None:
+        st = torch.load(last_ckpt / "trainer.pt", map_location="cpu", weights_only=True)
+        optimizer.load_state_dict(st["optimizer"])
+        start_step = int(st["step"])
+        prompt_cursor = int(st.get("image_cursor", 0))
+        best_val = float(st.get("best_val", -1.0))
+        torch.set_rng_state(st["cpu_rng"])
+        if st.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(st["cuda_rng"])
+        random.setstate(st["python_rng"])
+        print(f"[Resume] Resuming CF-FlowGRPO from step {start_step}/{args.steps}", flush=True)
+
+    metrics_dir = args.out / "metrics"
+    metrics_dir.mkdir(exist_ok=True)
+    prompt_pool = build_stratified_prompt_pool(train_rows, seed=args.seed)
+
+    def _atomic_save_named(tag_name):
+        save_checkpoint(args.out / tag_name, flowreg, base_model=base_model)
+
+    print("=" * 112, flush=True)
+    print(f"  Coupled Bilevel Flow-GRPO (CF-FlowGRPO) | GPU={torch.cuda.get_device_name(0)}", flush=True)
+    print(
+        f"  Init   : {args.init_ckpt} (L={flowreg.config['layer_idx']}, K={flowreg.config['num_registers']}, "
+        f"S={flowreg.config['ode_steps']}/{flowreg.config['solver']}, trust_r={flowreg.config.get('max_transport_ratio', 0.0)})",
+        flush=True,
+    )
+    print(
+        f"  Policy : branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "
+        f"Direct={args.direct_prompts_per_step}xG{args.group_size_direct} + "
+        f"Think={args.think_prompts_per_step}xG{args.group_size_think} (max_tok={args.max_new_tokens})",
+        flush=True,
+    )
+    print(
+        f"  Reward : Counterfactual Visual-Gain (alpha_cf={args.alpha_cf}, tau_m={args.tau_margin}, fmt={args.format_bonus}) | "
+        f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | LOO_prior_tau={args.prior_tau}",
+        flush=True,
+    )
+    print(
+        f"  Params : flow={sum(p.numel() for p in flow_params):,} (lr={args.flow_lr:.1e}) + "
+        f"LoRA={sum(p.numel() for p in lora_params):,} (lr={args.lora_lr:.1e}) | R_0=anchored",
+        flush=True,
+    )
+    print(f"  Budget : {args.steps} steps (ppo_epochs={args.ppo_epochs}, eval_every={args.eval_every}) -> {args.out}", flush=True)
+    print("=" * 112, flush=True)
+
+    # Step-0 Baseline Validation Snapshot (Stage-1 Pre-RL Reference)
+    val0_path = metrics_dir / "val-0000000.json"
+    if val0_path.is_file():
+        base_val_sc = json.loads(val0_path.read_text(encoding="utf-8"))
+        print(format_val_block(0, args.steps, base_val_sc, None, base_val_sc["Macro Avg"], True, 0.0, label="PRE-RL DIRECT VAL (cached)"), flush=True)
+    else:
+        t0 = time.monotonic()
+        base_val_sc = evaluate_validation(
+            wrapper, processor, val_subset, letter_ids, device,
+            desc="Val-Direct @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+        )
+        v0_sec = time.monotonic() - t0
+        write_json(val0_path, dict(step=0, **base_val_sc))
+        print(format_val_block(0, args.steps, base_val_sc, None, base_val_sc["Macro Avg"], True, v0_sec, label="PRE-RL DIRECT VAL"), flush=True)
+
+    best_direct_val = float(base_val_sc["Macro Avg"])
+    if not (args.out / "best_direct" / "flowreg_weights.pt").is_file():
+        _atomic_save_named("best_direct")
+
+    base_think_sc = None
+    best_think_val = -1.0
+    if think_val_subset:
+        tval0_path = metrics_dir / "val-think-0000000.json"
+        if tval0_path.is_file():
+            base_think_sc = json.loads(tval0_path.read_text(encoding="utf-8"))
+            print(format_val_block(0, args.steps, base_think_sc, None, base_think_sc["Macro Avg"], True, 0.0, label="PRE-RL THINK VAL (cached)"), flush=True)
+        else:
+            t0 = time.monotonic()
+            base_think_sc = evaluate_thinking_validation(
+                wrapper, processor, think_val_subset, device,
+                max_new_tokens=max(128, int(args.max_new_tokens)),
+                desc="Val-Think @ 0", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+            )
+            tv0_sec = time.monotonic() - t0
+            write_json(tval0_path, dict(step=0, **base_think_sc))
+            print(format_val_block(0, args.steps, base_think_sc, None, base_think_sc["Macro Avg"], True, tv0_sec, label="PRE-RL THINK VAL"), flush=True)
+        best_think_val = float(base_think_sc["Macro Avg"])
+        if not (args.out / "best_think" / "flowreg_weights.pt").is_file():
+            _atomic_save_named("best_think")
+
+    if best_val < 0.0:
+        best_val = 0.5 * (best_direct_val + best_think_val) if think_val_subset else best_direct_val
+        if not (args.out / "best" / "flowreg_weights.pt").is_file():
+            _atomic_save_named("best")
+
+    t_run_start = time.monotonic()
+    steps_this_session = 0
+    win_acc = defaultdict(list)
+    pbar = _make_pbar(args.steps, initial=start_step, desc="CF-FlowGRPO", unit="step")
+
+    try:
+        for step in range(start_step + 1, args.steps + 1):
+            t_step = time.monotonic()
+            n_dir = int(args.direct_prompts_per_step)
+            n_th = int(args.think_prompts_per_step)
+            picked = []
+            for i in range(n_dir + n_th):
+                r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
+                prompt_cursor += 1
+                is_th = (i >= n_dir)
+                picked.append((train_rows[r_idx], m_idx, is_th))
+
+            rollouts = []
+            for rec, m_idx, is_th in picked:
+                mcq = rec["mcqs"][m_idx]
+                sub_rec = dict(rec, mcqs=[mcq])
+                dir_item = preprocess_record_mcqs(
+                    processor, sub_rec, letter_ids=letter_ids,
+                    use_think_flags=[False], allow_prefix_cache=False, for_generation=False,
+                )[0]
+                dir_gpu = {
+                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+                    for k, v in dir_item["inputs"].items()
+                }
+                prior_off = (
+                    compute_mcq_prior_offsets(
+                        mcq, option_stats, letter_ids, alpha=args.prior_alpha, tau=args.prior_tau
+                    )
+                    if option_stats is not None
+                    else None
+                )
+                if not is_th:
+                    ro = rollout_direct_group(
+                        wrapper,
+                        dir_gpu,
+                        mcq,
+                        letter_ids,
+                        prior_off,
+                        group_size=args.group_size_direct,
+                        sde_eta=args.sde_eta,
+                        sde_decay=args.sde_decay,
+                        branch_steps=branch_steps,
+                        alpha_cf=args.alpha_cf,
+                        tau_margin=args.tau_margin,
+                        action_temp=args.action_temp,
+                    )
+                else:
+                    th_item = preprocess_record_mcqs(
+                        processor, sub_rec, letter_ids=letter_ids,
+                        use_think_flags=[True], allow_prefix_cache=False, for_generation=True,
+                    )[0]
+                    th_gpu = {
+                        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+                        for k, v in th_item["inputs"].items()
+                    }
+                    ro = rollout_think_group(
+                        wrapper,
+                        processor,
+                        dir_gpu,
+                        th_gpu,
+                        mcq,
+                        letter_ids,
+                        prior_off,
+                        group_size=args.group_size_think,
+                        pad_token_id=pad_token_id,
+                        eos_token_id=eos_token_id,
+                        max_new_tokens=args.max_new_tokens,
+                        think_temp=args.think_temp,
+                        sde_eta=args.sde_eta,
+                        sde_decay=args.sde_decay,
+                        branch_steps=branch_steps,
+                        alpha_cf=args.alpha_cf,
+                        tau_margin=args.tau_margin,
+                        format_bonus_weight=args.format_bonus,
+                    )
+                rollouts.append(ro)
+                win_acc[ro["task"]].append(ro["correct_mean"])
+
+            mult = lr_multiplier(step - 1, args.steps, args.warmup_steps)
+            for group in optimizer.param_groups:
+                group["lr"] = group["base_lr"] * mult
+
+            upd = update_bilevel_policy(
+                wrapper=wrapper,
+                flowreg_ref=flowreg_ref,
+                ref_lora_tensors=ref_lora_tensors,
+                rollouts=rollouts,
+                optimizer=optimizer,
+                trainable_params=trainable,
+                pad_token_id=pad_token_id,
+                args=args,
+                device=device,
+            )
+            steps_this_session += 1
+            step_sec = time.monotonic() - t_step
+
+            all_rews = [rw for ro in rollouts for rw in ro["rewards"]]
+            cf_gains = [ro["cf_gain_mean"] for ro in rollouts]
+            tnorms = [ro["transport_norm"] for ro in rollouts]
+            th_rolls = [ro for ro in rollouts if ro["kind"] == "think"]
+            fmt_rate = (sum(ro["fmt_mean"] for ro in th_rolls) / len(th_rolls)) if th_rolls else 1.0
+            gen_toks = sum(ro.get("gen_tokens", 0) for ro in th_rolls)
+
+            log_row = dict(
+                step=step,
+                flow_lr=optimizer.param_groups[0]["lr"],
+                reward_mean=sum(all_rews) / max(1, len(all_rews)),
+                cf_gain=sum(cf_gains) / max(1, len(cf_gains)),
+                fmt_rate=fmt_rate,
+                active_groups=int(upd.get("active_groups", 0)),
+                total_groups=len(rollouts),
+                loss_flow=upd["loss_flow"],
+                loss_tok=upd["loss_tok"],
+                flow_kl=upd["flow_kl"],
+                tok_kl=upd["tok_kl"],
+                transport_norm=sum(tnorms) / max(1, len(tnorms)),
+                grad_norm=upd["grad_norm"],
+                gen_tokens=gen_toks,
+                seconds=round(step_sec, 2),
+            )
+            write_json(metrics_dir / f"step-{step:07d}.json", log_row)
+
+            if pbar is not None:
+                pbar.update(1)
+                pbar.set_postfix(
+                    rew=f"{log_row['reward_mean']:.3f}",
+                    cf=f"{log_row['cf_gain']:+.2f}",
+                    act=f"{log_row['active_groups']}/{log_row['total_groups']}",
+                    fkl=f"{log_row['flow_kl']:.3f}",
+                    best=f"{best_val:.1f}%",
+                    refresh=False,
+                )
+
+            if step == 1 or step % args.log_every == 0 or step == args.steps:
+                elapsed = time.monotonic() - t_run_start
+                eta = (elapsed / max(1, steps_this_session)) * max(0, args.steps - step)
+                short_map = (
+                    ("AD", "Anomaly Detection"), ("DL", "Defect Localization"),
+                    ("DC", "Defect Classification"), ("DD", "Defect Description"),
+                    ("DA", "Defect Analysis"), ("OA", "Object Analysis"), ("OC", "Object Classification"),
+                )
+                acc_str = " ".join(
+                    f"{sh}:{100.0 * sum(win_acc[full]) / len(win_acc[full]):3.0f}%"
+                    for sh, full in short_map if win_acc.get(full)
+                )
+                msg = (
+                    f"[GRPO {step:3d}/{args.steps}] rew={log_row['reward_mean']:.3f} "
+                    f"(cf={log_row['cf_gain']:+.2f}, fmt={100.0 * fmt_rate:3.0f}%, "
+                    f"act={log_row['active_groups']}/{log_row['total_groups']}) | "
+                    f"fkl={log_row['flow_kl']:.4f} tkl={log_row['tok_kl']:.4f} | "
+                    f"rl {acc_str} | norm={log_row['transport_norm']:.3f} | "
+                    f"grad={log_row['grad_norm']:.2f} | {step_sec:.1f}s/st | ETA {format_duration(eta)}"
+                )
+                if pbar is not None:
+                    pbar.write(msg)
+                else:
+                    print(msg, flush=True)
+                win_acc.clear()
+
+            if step % args.eval_every == 0 or step == args.steps:
+                tv = time.monotonic()
+                val_sc = evaluate_validation(
+                    wrapper, processor, val_subset, letter_ids, device,
+                    desc=f"Val-Direct @ {step}", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+                )
+                v_sec = time.monotonic() - tv
+                write_json(metrics_dir / f"val-{step:07d}.json", dict(step=step, **val_sc))
+                is_new_dir = val_sc["Macro Avg"] > best_direct_val
+                if is_new_dir:
+                    best_direct_val = float(val_sc["Macro Avg"])
+                    _atomic_save_named("best_direct")
+                blk = format_val_block(step, args.steps, val_sc, base_val_sc, best_direct_val, is_new_dir, v_sec, label="DIRECT VAL")
+                if pbar is not None:
+                    pbar.write(blk)
+                else:
+                    print(blk, flush=True)
+
+                if think_val_subset:
+                    tt = time.monotonic()
+                    tval_sc = evaluate_thinking_validation(
+                        wrapper, processor, think_val_subset, device,
+                        max_new_tokens=max(128, int(args.max_new_tokens)),
+                        desc=f"Val-Think @ {step}", workers=args.workers, allow_prefix_cache=allow_prefix_cache,
+                    )
+                    tv_sec = time.monotonic() - tt
+                    write_json(metrics_dir / f"val-think-{step:07d}.json", dict(step=step, **tval_sc))
+                    is_new_th = tval_sc["Macro Avg"] > best_think_val
+                    if is_new_th:
+                        best_think_val = float(tval_sc["Macro Avg"])
+                        _atomic_save_named("best_think")
+                    tblk = format_val_block(step, args.steps, tval_sc, base_think_sc, best_think_val, is_new_th, tv_sec, label="THINKING VAL")
+                    if pbar is not None:
+                        pbar.write(tblk)
+                    else:
+                        print(tblk, flush=True)
+                    joint_now = 0.5 * (float(val_sc["Macro Avg"]) + float(tval_sc["Macro Avg"]))
+                else:
+                    joint_now = float(val_sc["Macro Avg"])
+
+                if joint_now > best_val:
+                    best_val = joint_now
+                    _atomic_save_named("best")
+
+                ckpt_dir = args.out / f"checkpoint-{step:07d}"
+                if not ckpt_dir.exists():
+                    save_checkpoint(ckpt_dir, flowreg, optimizer, step, 0, prompt_cursor, best_val, base_model=base_model)
+    finally:
+        if pbar is not None:
+            pbar.close()
+
+    save_checkpoint(final_dir, flowreg, base_model=base_model)
+    tot_sec = time.monotonic() - t_run_start
+    print("=" * 112, flush=True)
+    print(
+        f"  CF-FlowGRPO DONE ({format_duration(tot_sec)}) | Best Direct={best_direct_val:.2f}% | "
+        f"Best Think={best_think_val:.2f}% | Joint={best_val:.2f}%",
+        flush=True,
+    )
+    print(f"  Best Direct : {args.out / 'best_direct'}", flush=True)
+    if think_val_subset:
+        print(f"  Best Think  : {args.out / 'best_think'}", flush=True)
+    print(f"  Best Joint  : {args.out / 'best'}", flush=True)
+    print(f"  Final ckpt  : {final_dir}", flush=True)
+    print("=" * 112, flush=True)
+
+
+def main():
+    args = options()
+    args.out.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:
+        run(args)
+        return
+    with (args.out / "train.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args)
+
+
+if __name__ == "__main__":
+    main()
