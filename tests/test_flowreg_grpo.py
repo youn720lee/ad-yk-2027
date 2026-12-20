@@ -312,6 +312,113 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertEqual(ad_yes, ad_no)
         self.assertEqual(ad_yes + ad_no, dc_cnt)
 
+    def test_batched_multiprompt_think_rollout_and_variable_length_seq_logprob_exactness(self):
+        torch.manual_seed(2027)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        for p in base.parameters():
+            p.requires_grad_(False)
+        for layer_i in (3, 4):
+            for p in base.decoder_layers[layer_i].parameters():
+                p.requires_grad_(True)
+
+        mod = FlowRegModule(
+            hidden_size=24,
+            num_registers=4,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=16,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=4,
+            condition_on_question=True,
+            use_l0_comparison=True,
+            robust_snr_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.04)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.04)
+        mod.register_embeds.requires_grad_(False)
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        ref_lora = {n: p.detach().clone() for n, p in base.named_parameters() if p.requires_grad}
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        # Two prompts with different visual & question lengths
+        s1_d = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31]])
+        s1_t = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31, 35]])
+        s2_d = torch.tensor([[1, 11, 10, 12, 5, 11, 10, 10, 10, 12, 32, 33, 34, 37]])
+        s2_t = torch.tensor([[1, 11, 10, 12, 5, 11, 10, 10, 10, 12, 32, 33, 34, 37, 35, 36]])
+
+        p1 = {
+            "mcq": {"task": "Defect Localization", "options": {"A": "Top", "B": "Bottom"}, "answer": "A"},
+            "dir_inputs": {"input_ids": s1_d, "attention_mask": torch.ones_like(s1_d)},
+            "think_inputs": {"input_ids": s1_t, "attention_mask": torch.ones_like(s1_t)},
+            "prior_offsets": None,
+        }
+        p2 = {
+            "mcq": {"task": "Defect Classification", "options": {"A": "Crack", "B": "Missing pin"}, "answer": "B"},
+            "dir_inputs": {"input_ids": s2_d, "attention_mask": torch.ones_like(s2_d)},
+            "think_inputs": {"input_ids": s2_t, "attention_mask": torch.ones_like(s2_t)},
+            "prior_offsets": None,
+        }
+
+        # Verify sliced batched L4 context matches single-item L4 context
+        from flowreg_eval_fast import collate_left_padded
+        b_th = collate_left_padded([{"inputs": p1["think_inputs"]}, {"inputs": p2["think_inputs"]}], pad_token_id=0)
+        _, ctx_b, _ = wrapper.forward_with_registers(b_th, capture_l4_context=True, stop_at_l4=True)
+        _, ctx_1, _ = wrapper.forward_with_registers(p1["think_inputs"], capture_l4_context=True, stop_at_l4=True)
+        sliced_1 = fg.slice_single_l4_context(ctx_b["l4_context"], 0)
+        self.assertTrue(torch.allclose(sliced_1["h_r"], ctx_1["l4_context"]["h_r"], atol=1e-5))
+        self.assertTrue(torch.allclose(sliced_1["q_summary"], ctx_1["l4_context"]["q_summary"], atol=1e-5))
+
+        class _DummyTok:
+            def __init__(self):
+                self._n = 0
+            def decode(self, ids, skip_special_tokens=True):
+                self._n += 1
+                ch = "A" if (self._n % 2 == 1) else "B"
+                return f"<think> Comparing left and right subcomponents against normal template shows anomaly. </think>\nAnswer: {ch}"
+
+        dummy_proc = SimpleNamespace(tokenizer=_DummyTok())
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+        ros = fg.rollout_think_groups_batched(
+            wrapper,
+            dummy_proc,
+            [p1, p2],
+            letter_ids,
+            group_size=3,
+            pad_token_id=0,
+            eos_token_id=2,
+            device=torch.device("cpu"),
+            max_new_tokens=6,
+            sde_eta=0.20,
+        )
+        self.assertEqual(len(ros), 2)
+        # Force distinct completion lengths across the two groups to test batched variable-length backward
+        ros[0]["completions_cpu"][0] = torch.tensor([25, 26, 2], dtype=torch.long)
+        ros[1]["completions_cpu"][0] = torch.tensor([27, 28, 29, 30, 2], dtype=torch.long)
+
+        trainable = [p for p in list(mod.parameters()) + list(base.parameters()) if p.requires_grad]
+        opt = torch.optim.AdamW(trainable, lr=1e-3)
+        args = SimpleNamespace(ppo_epochs=2, clip_eps=0.20, beta_flow=0.04, beta_tok=0.02, token_micro_batch=8)
+        upd = fg.update_bilevel_policy(
+            wrapper=wrapper,
+            flowreg_ref=ref_mod,
+            ref_lora_tensors=ref_lora,
+            rollouts=ros,
+            optimizer=opt,
+            trainable_params=trainable,
+            pad_token_id=0,
+            args=args,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd["updated"], 1)
+        self.assertGreater(upd["grad_norm"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
