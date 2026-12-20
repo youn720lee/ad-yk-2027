@@ -280,6 +280,38 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertFalse(torch.equal(base.decoder_layers[4].o_proj.weight, l4_before))
         self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, vnet_before))
 
+    def test_stratified_prompt_pool_balances_tasks_and_binary_classes(self):
+        rows = []
+        # Skewed corpus: 80% 'Yes.' (anomalous) vs 20% 'No.' (normal)
+        for i in range(20):
+            is_def = (i < 16)
+            mcqs = [{
+                "task": "Anomaly Detection",
+                "options": {"A": "No.", "B": "Yes."},
+                "answer": "B" if is_def else "A",
+            }]
+            if is_def:
+                mcqs.append({
+                    "task": "Defect Classification",
+                    "options": {"A": "Scratch", "B": "Dent", "C": "Crack", "D": "Stain"},
+                    "answer": "A",
+                })
+            rows.append({"defective": is_def, "mcqs": mcqs})
+
+        pool = fg.build_stratified_prompt_pool(rows, seed=7)
+        ad_yes = ad_no = dc_cnt = 0
+        for r_idx, m_idx in pool[:40]:
+            m = rows[r_idx]["mcqs"][m_idx]
+            if m["task"] == "Anomaly Detection":
+                if m["answer"] == "B":
+                    ad_yes += 1
+                else:
+                    ad_no += 1
+            elif m["task"] == "Defect Classification":
+                dc_cnt += 1
+        self.assertEqual(ad_yes, ad_no)
+        self.assertEqual(ad_yes + ad_no, dc_cnt)
+
 
 if __name__ == "__main__":
     unittest.main()

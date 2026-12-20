@@ -61,6 +61,7 @@ from flowreg_train import (
     format_duration,
     format_val_block,
     lr_multiplier,
+    normalize_option_concept,
     preprocess_record_mcqs,
     save_checkpoint,
     verify_train_prefix_bit_exact,
@@ -792,31 +793,63 @@ def options():
     return args
 
 
+def _interleave_binary_bucket(items, train_rows, rng):
+    """Balance any 2-choice binary VQA bucket 1:1 across gold concept classes (zero domain rules)."""
+    by_concept = defaultdict(list)
+    non_binary = []
+    for pair in items:
+        r_idx, m_idx = pair
+        mcq = train_rows[r_idx]["mcqs"][m_idx]
+        opts = mcq.get("options") or {}
+        ans = str(mcq.get("answer") or "").strip().upper()
+        if len(opts) == 2 and ans in opts:
+            concept = normalize_option_concept(opts[ans]) or ans
+            by_concept[concept].append(pair)
+        else:
+            non_binary.append(pair)
+    if len(by_concept) != 2:
+        out = list(items)
+        rng.shuffle(out)
+        return out
+
+    cls_lists = list(by_concept.values())
+    for lst in cls_lists:
+        rng.shuffle(lst)
+    max_len = max(len(cls_lists[0]), len(cls_lists[1]))
+    balanced = []
+    for i in range(max_len):
+        pair_step = [cls_lists[0][i % len(cls_lists[0])], cls_lists[1][i % len(cls_lists[1])]]
+        if i % 2 == 1:
+            pair_step.reverse()
+        balanced.extend(pair_step)
+    if non_binary:
+        rng.shuffle(non_binary)
+        balanced.extend(non_binary)
+    return balanced
+
+
 def build_stratified_prompt_pool(train_rows, seed=17):
-    """Flatten `(record, mcq_idx)` pairs shuffled evenly across all 7 tasks for balanced RL updates."""
-    by_task = defaultdict(list)
+    """Build an equal-task, binary-class-balanced `(record_idx, mcq_idx)` schedule across all tasks."""
+    raw_by_task = defaultdict(list)
     for r_idx, rec in enumerate(train_rows):
         for m_idx, mcq in enumerate(rec.get("mcqs", ())):
-            by_task[mcq["task"]].append((r_idx, m_idx))
+            raw_by_task[mcq["task"]].append((r_idx, m_idx))
+    if not raw_by_task:
+        return []
     rng = random.Random(seed)
-    for lst in by_task.values():
-        rng.shuffle(lst)
+    by_task = {
+        t: _interleave_binary_bucket(lst, train_rows, rng)
+        for t, lst in raw_by_task.items()
+    }
     tasks_sorted = sorted(by_task.keys())
-    cursors = {t: 0 for t in tasks_sorted}
+    max_bucket = max(len(v) for v in by_task.values())
     pool = []
-    total_pairs = sum(len(v) for v in by_task.values())
-    while len(pool) < total_pairs:
-        progressed = False
+    for step_i in range(max_bucket):
         task_ring = list(tasks_sorted)
         rng.shuffle(task_ring)
         for t in task_ring:
-            c = cursors[t]
-            if c < len(by_task[t]):
-                pool.append(by_task[t][c])
-                cursors[t] = c + 1
-                progressed = True
-        if not progressed:
-            break
+            bucket = by_task[t]
+            pool.append(bucket[step_i % len(bucket)])
     return pool
 
 
