@@ -108,9 +108,45 @@ def _split_after_last_vision_end(prompt_str, vision_end_token="<|vision_end|>"):
     return prompt_str[:cut], prompt_str[cut:]
 
 
-def preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True, tok_lock=None, thinking=False):
+def resolve_reference_rel(row, template="random"):
+    """Select 1-shot reference relative path from mmad.json ('random' or 'similar' with fallback)."""
+    if template == "similar":
+        sim = row.get("similar_templates") or ()
+        if sim:
+            return sim[0]
+    rnd = row.get("random_templates") or ()
+    if rnd:
+        return rnd[0]
+    sim = row.get("similar_templates") or ()
+    return sim[0] if sim else ""
+
+
+def apply_max_pixels_to_processor(processor, max_pixels):
+    """Apply ~1MP pixel budget (e.g. 1003520 or 1048576) to Qwen-VL image processor when max_pixels > 0."""
+    mp = int(max_pixels or 0)
+    if mp <= 0:
+        return
+    ip = getattr(processor, "image_processor", None)
+    if ip is None:
+        return
+    if hasattr(ip, "size") and isinstance(ip.size, dict):
+        ip.size = dict(ip.size, longest_edge=mp)
+    if hasattr(ip, "max_pixels"):
+        ip.max_pixels = mp
+
+
+def preprocess_image_questions(
+    processor,
+    images_root,
+    image_rel,
+    row,
+    allow_prefix_cache=True,
+    tok_lock=None,
+    thinking=False,
+    template="random",
+):
     """Build exact per-question input dicts for one image, decoding/resizing images only ONCE."""
-    ref_rel = row["random_templates"][0]
+    ref_rel = resolve_reference_rel(row, template=template)
     ref_path = images_root / ref_rel
     query_path = images_root / image_rel
     conv = row["conversation"]
@@ -207,13 +243,15 @@ def preprocess_image_questions(processor, images_root, image_rel, row, allow_pre
     return items
 
 
-def verify_prefix_cache_bit_exact(processor, images_root, image_rel, row, thinking=False):
+def verify_prefix_cache_bit_exact(processor, images_root, image_rel, row, thinking=False, template="random"):
     """Startup self-check: confirm fast prefix reuse is 100% bit-identical to official apply_chat_template."""
     conv = row["conversation"]
     if len(conv) < 2:
         return True
-    fast_items = preprocess_image_questions(processor, images_root, image_rel, row, allow_prefix_cache=True, thinking=thinking)
-    ref_path = images_root / row["random_templates"][0]
+    fast_items = preprocess_image_questions(
+        processor, images_root, image_rel, row, allow_prefix_cache=True, thinking=thinking, template=template
+    )
+    ref_path = images_root / resolve_reference_rel(row, template=template)
     query_path = images_root / image_rel
     content1 = build_official_content(ref_path, query_path, conv[1], thinking=thinking)
     slow1 = processor.apply_chat_template(
@@ -539,6 +577,8 @@ def run_eval(args):
         ignore = {"evaluator_sha256", "max_batch_qas", "max_batch_tokens"}
         d = {k: v for k, v in cfg_dict.items() if k not in ignore}
         d.setdefault("thinking", False)
+        d.setdefault("max_pixels", 0)
+        d.setdefault("template", "random")
         return d
 
     settings_dict = {
@@ -548,6 +588,8 @@ def run_eval(args):
         "images": str(images_root),
         "per_source": int(args.per_source),
         "thinking": bool(args.thinking),
+        "max_pixels": int(args.max_pixels),
+        "template": str(args.template),
         "max_batch_qas": int(args.max_batch_qas),
         "max_batch_tokens": int(args.max_batch_tokens),
         "max_new_tokens": int(args.max_new_tokens),
@@ -588,9 +630,14 @@ def run_eval(args):
         f"(already saved: {already_qas:,}, remaining: {total_qas - already_qas:,})",
         flush=True,
     )
+    res_desc = (
+        f"max_pixels={args.max_pixels:,} (~{int(round(args.max_pixels ** 0.5))}px cap)"
+        if args.max_pixels > 0
+        else "native resolution (unresized)"
+    )
     print(
         f"  Config : max_batch_qas={args.max_batch_qas} | workers={args.workers} | "
-        f"max_new_tokens={args.max_new_tokens} | native resolution (unresized)",
+        f"max_new_tokens={args.max_new_tokens} | template={args.template} | {res_desc}",
         flush=True,
     )
     print(f"  Output : {out_dir}", flush=True)
@@ -599,6 +646,7 @@ def run_eval(args):
     verified_rows = []
     if pending_images:
         processor = AutoProcessor.from_pretrained(base_dir, local_files_only=True)
+        apply_max_pixels_to_processor(processor, args.max_pixels)
         processor.tokenizer.padding_side = "left"
         pad_id = processor.tokenizer.pad_token_id
         if pad_id is None:
@@ -606,7 +654,12 @@ def run_eval(args):
 
         # Startup bit-exactness verification of single-pass per-image prefix caching
         allow_prefix_cache = verify_prefix_cache_bit_exact(
-            processor, images_root, pending_images[0], data[pending_images[0]], thinking=args.thinking
+            processor,
+            images_root,
+            pending_images[0],
+            data[pending_images[0]],
+            thinking=args.thinking,
+            template=args.template,
         )
         print(
             f"  Prefix Cache Self-Check: {'PASSED (100% bit-identical to evaluate_full_qwen.py)' if allow_prefix_cache else 'FALLBACK (using full processor per QA)'}",
@@ -637,12 +690,13 @@ def run_eval(args):
 
         print(f"  GPU    : {torch.cuda.get_device_name(0)}", flush=True)
 
-        # Group pending images into whole-image batches; allow 2 GoodsAD images (up to 12 QAs) per batch
+        # Group pending images into whole-image batches; only throttle GoodsAD when unresized (>2MP)
         image_groups = []
         cur_group, cur_qas = [], 0
+        unresized_highres = (args.max_pixels <= 0) or (args.max_pixels > 2097152)
         for im in pending_images:
             nq = len(data[im]["conversation"])
-            is_highres = im.startswith("GoodsAD/")
+            is_highres = unresized_highres and im.startswith("GoodsAD/")
             group_qa_cap = min(args.max_batch_qas, 12) if is_highres else args.max_batch_qas
             if cur_group and (cur_qas + nq > group_qa_cap or (is_highres and len(cur_group) >= 2)):
                 image_groups.append(cur_group)
@@ -666,8 +720,14 @@ def run_eval(args):
                 proc_local = copy.deepcopy(processor)
                 tls.proc = proc_local
             return preprocess_image_questions(
-                proc_local, images_root, im, data[im],
-                allow_prefix_cache=allow_prefix_cache, tok_lock=None, thinking=args.thinking,
+                proc_local,
+                images_root,
+                im,
+                data[im],
+                allow_prefix_cache=allow_prefix_cache,
+                tok_lock=None,
+                thinking=args.thinking,
+                template=args.template,
             )
 
         def _producer():
@@ -791,6 +851,10 @@ def main():
     parser.add_argument("--solver", choices=("euler", "heun"), default=None)
     parser.add_argument("--thinking", action="store_true",
                         help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EGVLR)")
+    parser.add_argument("--max-pixels", type=int, default=0,
+                        help="Max image pixel budget (0 = native Qwen3-VL 16.7MP; 1003520 = Qwen2.5-VL ~1MP default; 1048576 = 1024x1024)")
+    parser.add_argument("--template", choices=("random", "similar"), default="random",
+                        help="1-shot reference key from mmad.json ('random' = random_templates[0], 'similar' = similar_templates[0])")
     parser.add_argument("--max-batch-qas", type=int, default=24, help="Max QAs per B300 forward batch (default 24)")
     parser.add_argument("--max-batch-tokens", type=int, default=98304, help="Dynamic token cap per forward batch on 275GB B300")
     parser.add_argument("--max-new-tokens", type=int, default=16, help="Greedy generation cap (official regex reads leading letter)")

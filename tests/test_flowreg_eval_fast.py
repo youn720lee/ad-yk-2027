@@ -175,6 +175,34 @@ class FlowRegEvalFastTests(unittest.TestCase):
             con.close()
             fef.verify_against_official_db(rows, dbp)
 
+    def test_max_pixels_and_template_resolution_helpers(self):
+        row = {
+            "random_templates": ["GoodsAD/box/train/good/rnd_01.jpg"],
+            "similar_templates": ["GoodsAD/box/train/good/sim_07.jpg"],
+        }
+        self.assertEqual(fef.resolve_reference_rel(row, template="random"), "GoodsAD/box/train/good/rnd_01.jpg")
+        self.assertEqual(fef.resolve_reference_rel(row, template="similar"), "GoodsAD/box/train/good/sim_07.jpg")
+        self.assertEqual(
+            fef.resolve_reference_rel({"random_templates": ["r.png"]}, template="similar"),
+            "r.png",
+        )
+
+        class _DummyImgProc:
+            def __init__(self):
+                self.size = {"shortest_edge": 65536, "longest_edge": 16777216}
+                self.max_pixels = 16777216
+
+        class _DummyProc:
+            def __init__(self):
+                self.image_processor = _DummyImgProc()
+
+        p = _DummyProc()
+        fef.apply_max_pixels_to_processor(p, 0)
+        self.assertEqual(p.image_processor.size["longest_edge"], 16777216)
+        fef.apply_max_pixels_to_processor(p, 1003520)
+        self.assertEqual(p.image_processor.size["longest_edge"], 1003520)
+        self.assertEqual(p.image_processor.max_pixels, 1003520)
+
 
 if __name__ == "__main__":
     unittest.main()
