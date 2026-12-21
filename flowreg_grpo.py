@@ -266,6 +266,7 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
         sde_eta=sde_eta,
         sde_decay=sde_decay,
         branch_steps=branch_steps,
+        antithetic=True,
     )
     if q_readout is not None and l4_ctx["q_tokens"] is not None:
         vis_enc_1, _ = vnet.encode_visual_with_saliency(
@@ -473,6 +474,211 @@ def rollout_think_groups_batched(
     return results
 
 
+def _score_direct_trajectory_group(
+    logits_g,
+    valid_ids,
+    gold_id,
+    m_null,
+    prior_offsets=None,
+    alpha_cf=0.35,
+    tau_margin=1.5,
+    action_temp=1.0,
+):
+    """Compute zero-variance Rao-Blackwellized Flow rewards + unbiased discrete Token rewards."""
+    g_sz = int(logits_g.shape[0])
+    gold_pos = valid_ids.index(int(gold_id))
+    temp = max(1e-3, float(action_temp))
+    tau_m = max(1e-4, float(tau_margin))
+    a_cf = float(alpha_cf)
+
+    rewards_flow = []
+    rewards_tok = []
+    action_ids = []
+    greedy_flags = []
+    cf_gains = []
+
+    for g in range(g_sz):
+        row_logits = logits_g[g]
+        cand_raw = []
+        for tok_id in valid_ids:
+            v = float(row_logits[tok_id].item())
+            if prior_offsets and tok_id in prior_offsets:
+                v -= float(prior_offsets[tok_id])
+            cand_raw.append(v)
+        cand_t = torch.tensor(cand_raw, dtype=torch.float32)
+        probs_1 = F.softmax(cand_t, dim=0)
+        p_gold = float(probs_1[gold_pos].item())
+        greedy_ok = (int(probs_1.argmax().item()) == gold_pos)
+
+        probs_act = F.softmax(cand_t / temp, dim=0)
+        pick_idx = int(torch.multinomial(probs_act, num_samples=1).item())
+        act_id = valid_ids[pick_idx]
+        act_ok = (act_id == int(gold_id))
+
+        m_g = compute_option_gold_margin(row_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
+        cf_bonus = (a_cf * math.tanh((m_g - float(m_null)) / tau_m)) if a_cf > 0.0 else 0.0
+
+        # Rao-Blackwellized zero-coin-flip reward for continuous Layer-0/4 Flow-SDE velocity update
+        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus
+        # Unbiased discrete sample reward for Upper-LoRA token policy update
+        r_tok = (1.0 if act_ok else 0.0) + cf_bonus
+
+        rewards_flow.append(r_flow)
+        rewards_tok.append(r_tok)
+        action_ids.append(act_id)
+        greedy_flags.append(int(greedy_ok))
+        cf_gains.append(m_g - float(m_null))
+
+    adv_flow, flat_flow = standardize_group_advantages(rewards_flow, flat_tol=1e-6)
+    adv_tok, flat_tok = standardize_group_advantages(rewards_tok, flat_tol=1e-5)
+    return {
+        "rewards": rewards_flow,
+        "rewards_tok": rewards_tok,
+        "advantages_flow": adv_flow.to(logits_g.device),
+        "advantages": adv_tok.to(logits_g.device),
+        "action_ids": torch.tensor(action_ids, device=logits_g.device, dtype=torch.long),
+        "is_flat_flow": flat_flow,
+        "is_flat_tok": flat_tok,
+        "is_flat": bool(flat_flow and flat_tok),
+        "correct_mean": sum(greedy_flags) / float(max(1, len(greedy_flags))),
+        "cf_gain_mean": sum(cf_gains) / float(max(1, len(cf_gains))),
+    }
+
+
+@torch.no_grad()
+def rollout_direct_groups_batched(
+    wrapper,
+    prepared_direct_prompts,
+    letter_ids,
+    group_size,
+    pad_token_id,
+    device,
+    sde_eta=0.16,
+    sde_decay=0.70,
+    branch_steps=(0, 1),
+    alpha_cf=0.35,
+    tau_margin=1.5,
+    action_temp=1.0,
+    readout_chunk_size=24,
+):
+    """Batched multi-prompt 1-Token Direct Flow-SDE rollout across M*G trajectories on B300."""
+    if not prepared_direct_prompts:
+        return []
+    if len(prepared_direct_prompts) == 1:
+        p0 = prepared_direct_prompts[0]
+        d_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in p0["dir_inputs"].items()}
+        return [
+            rollout_direct_group(
+                wrapper, d_gpu, p0["mcq"], letter_ids, p0["prior_offsets"],
+                group_size=group_size, sde_eta=sde_eta, sde_decay=sde_decay,
+                branch_steps=branch_steps, alpha_cf=alpha_cf, tau_margin=tau_margin,
+                action_temp=action_temp,
+            )
+        ]
+
+    wrapper.flowreg.eval()
+    wrapper.base_model.eval()
+    g_sz = int(group_size)
+
+    # 1. Single batched Null-Transport + Layer-4 frozen context capture across all M prompts
+    dir_batch_cpu = collate_left_padded([{"inputs": p["dir_inputs"]} for p in prepared_direct_prompts], pad_token_id)
+    dir_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in dir_batch_cpu.items()}
+    null_out, null_ctx_m, _ = wrapper.forward_with_registers(
+        dir_batch_gpu, skip_velocity=True, capture_l4_context=True, use_cache=False, logits_to_keep=1
+    )
+    null_logits_m = null_out.logits[:, -1, :].float()
+    l4_m = null_ctx_m["l4_context"]
+
+    # 2. Antithetic Flow-SDE branching at Layer 4 per prompt
+    per_meta = []
+    rep_items = []
+    r1_chunks = []
+    for i, p in enumerate(prepared_direct_prompts):
+        mcq = p["mcq"]
+        opts = mcq["options"]
+        gold_letter = str(mcq["answer"]).strip().upper()
+        gold_id = int(letter_ids[gold_letter])
+        valid_ids = [int(letter_ids[ch]) for ch in sorted(opts.keys()) if ch in letter_ids]
+        m_null = compute_option_gold_margin(null_logits_m[i], valid_ids, gold_id, prior_offsets=p["prior_offsets"])
+
+        l4_i = slice_single_l4_context(l4_m, i)
+        r1_i, old_lp_i, traj_i, tnorm_i = _sample_sde_registers_from_l4(
+            wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps
+        )
+        per_meta.append({
+            "mcq": mcq,
+            "prior_offsets": p["prior_offsets"],
+            "gold_id": gold_id,
+            "valid_ids": valid_ids,
+            "m_null": m_null,
+            "l4_ctx": l4_i,
+            "r1_group": r1_i,
+            "old_flow_logp": old_lp_i,
+            "sde_traj": traj_i,
+            "tnorm": tnorm_i,
+            "direct_inp_cpu": p["dir_inputs"],
+        })
+        r1_chunks.append(r1_i)
+        for _ in range(g_sz):
+            rep_items.append({"inputs": p["dir_inputs"]})
+
+    r1_all = torch.cat(r1_chunks, dim=0)  # [M * G, K, D]
+
+    # 3. Batched 1-Token Direct readout in bounded chunks (with OOM half-split safety)
+    def _eval_direct_slice(items_sl, r1_sl):
+        b_cpu = collate_left_padded(items_sl, pad_token_id)
+        b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+        try:
+            out_sl, _, _ = wrapper.forward_with_registers(
+                b_gpu, override_registers=r1_sl, use_cache=False, logits_to_keep=1
+            )
+            return out_sl.logits[:, -1, :].float()
+        except torch.cuda.OutOfMemoryError:
+            if len(items_sl) == 1:
+                raise
+            b_gpu = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(items_sl) // 2
+            return torch.cat(
+                [_eval_direct_slice(items_sl[:mid], r1_sl[:mid]), _eval_direct_slice(items_sl[mid:], r1_sl[mid:])],
+                dim=0,
+            )
+
+    c_sz = max(4, int(readout_chunk_size))
+    logit_parts = []
+    for st in range(0, len(rep_items), c_sz):
+        logit_parts.append(_eval_direct_slice(rep_items[st : st + c_sz], r1_all[st : st + c_sz]))
+    logits_all = torch.cat(logit_parts, dim=0)
+
+    results = []
+    for i, meta in enumerate(per_meta):
+        sl_logits = logits_all[i * g_sz : (i + 1) * g_sz]
+        sc = _score_direct_trajectory_group(
+            sl_logits,
+            meta["valid_ids"],
+            meta["gold_id"],
+            meta["m_null"],
+            prior_offsets=meta["prior_offsets"],
+            alpha_cf=alpha_cf,
+            tau_margin=tau_margin,
+            action_temp=action_temp,
+        )
+        results.append({
+            "kind": "direct",
+            "task": meta["mcq"]["task"],
+            "l4_context": meta["l4_ctx"],
+            "sde_traj": meta["sde_traj"],
+            "old_flow_logp": meta["old_flow_logp"].detach(),
+            "r1_group": meta["r1_group"].detach(),
+            "direct_inp_cpu": meta["direct_inp_cpu"],
+            "transport_norm": meta["tnorm"],
+            **sc,
+        })
+    return results
+
+
 @torch.no_grad()
 def rollout_direct_group(
     wrapper,
@@ -488,16 +694,9 @@ def rollout_direct_group(
     tau_margin=1.5,
     action_temp=1.0,
 ):
-    """Roll out 1 Null baseline + G Flow-SDE trajectories for a 1-Token Direct VQA prompt."""
+    """Roll out 1 Null baseline + G Antithetic Flow-SDE trajectories for a 1-Token Direct VQA prompt."""
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
-    cfg = wrapper.flowreg.config
-    vnet = wrapper.flowreg.velocity_net
-    q_readout = wrapper.flowreg.query_readout
-    ode_steps = int(cfg["ode_steps"])
-    solver = str(cfg["solver"])
-    max_ratio = float(cfg.get("max_transport_ratio", 0.0))
-
     opts = mcq["options"]
     gold_letter = str(mcq["answer"]).strip().upper()
     gold_id = int(letter_ids[gold_letter])
@@ -516,40 +715,10 @@ def rollout_direct_group(
     null_logits = null_out.logits[0, -1].float()
     m_null = compute_option_gold_margin(null_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
 
-    # 2. Vectorized Early-Branching Flow-SDE rollout at Layer 4 (B=1 visual encode -> G branches)
-    h_r0 = l4_ctx["h_r"].expand(int(group_size), -1, -1).contiguous()
-    x_sde, old_flow_logp, sde_traj, _ = vnet.rollout_sde(
-        h_r0,
-        h_vis=l4_ctx["h_vis"],
-        vis_roles=l4_ctx["vis_roles"],
-        vis_mask=l4_ctx["vis_mask"],
-        q_summary=l4_ctx["q_summary"],
-        h_vis_l0=l4_ctx["h_vis_l0"],
-        span_grids=l4_ctx["span_grids"],
-        q_tokens=l4_ctx["q_tokens"],
-        q_mask=l4_ctx["q_mask"],
-        steps=ode_steps,
-        solver=solver,
-        sde_eta=sde_eta,
-        sde_decay=sde_decay,
-        branch_steps=branch_steps,
+    # 2. Vectorized Antithetic Early-Branching Flow-SDE rollout at Layer 4
+    r1_group, old_flow_logp, sde_traj, tnorm = _sample_sde_registers_from_l4(
+        wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps
     )
-    if q_readout is not None and l4_ctx["q_tokens"] is not None:
-        vis_enc_1, _ = vnet.encode_visual_with_saliency(
-            l4_ctx["h_vis"],
-            vis_roles=l4_ctx["vis_roles"],
-            h_vis_l0=l4_ctx["h_vis_l0"],
-            vis_mask=l4_ctx["vis_mask"],
-            span_grids=l4_ctx["span_grids"],
-        )
-        q_tok_g = l4_ctx["q_tokens"].expand(int(group_size), -1, -1)
-        q_msk_g = l4_ctx["q_mask"].expand(int(group_size), -1) if l4_ctx["q_mask"] is not None else None
-        vis_g = vis_enc_1.expand(int(group_size), -1, -1) if vis_enc_1 is not None else None
-        vm_g = l4_ctx["vis_mask"].expand(int(group_size), -1) if l4_ctx["vis_mask"] is not None else None
-        x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
-
-    r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
-    tnorm = float(delta_group.pow(2).mean().sqrt().item())
 
     # 3. Batched 1-Token Direct readout across G trajectories
     batch_g = repeat_single_input(direct_inp_gpu, int(group_size))
@@ -561,34 +730,16 @@ def rollout_direct_group(
     )
     logits_g = grp_out.logits[:, -1, :].float()  # [G, V]
 
-    rewards = []
-    action_ids = []
-    correct_flags = []
-    cf_gains = []
-    temp = max(1e-3, float(action_temp))
-    for g in range(int(group_size)):
-        row_logits = logits_g[g]
-        # Prior-neutral candidate logits for training-time action exploration & margin credit
-        cand_vals = []
-        for tok_id in valid_ids:
-            v = float(row_logits[tok_id].item())
-            if prior_offsets and tok_id in prior_offsets:
-                v -= float(prior_offsets[tok_id])
-            cand_vals.append(v / temp)
-        probs_cand = F.softmax(torch.tensor(cand_vals, dtype=torch.float32), dim=0)
-        pick_idx = int(torch.multinomial(probs_cand, num_samples=1).item())
-        act_id = valid_ids[pick_idx]
-        is_ok = (act_id == gold_id)
-        m_g = compute_option_gold_margin(row_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
-        rew = compute_counterfactual_reward(
-            is_ok, m_g, m_null, alpha_cf=alpha_cf, tau_margin=tau_margin, format_bonus=0.0
-        )
-        rewards.append(rew)
-        action_ids.append(act_id)
-        correct_flags.append(int(is_ok))
-        cf_gains.append(m_g - m_null)
-
-    advantages, is_flat = standardize_group_advantages(rewards)
+    sc = _score_direct_trajectory_group(
+        logits_g,
+        valid_ids,
+        gold_id,
+        m_null,
+        prior_offsets=prior_offsets,
+        alpha_cf=alpha_cf,
+        tau_margin=tau_margin,
+        action_temp=action_temp,
+    )
     return {
         "kind": "direct",
         "task": mcq["task"],
@@ -596,14 +747,9 @@ def rollout_direct_group(
         "sde_traj": sde_traj,
         "old_flow_logp": old_flow_logp.detach(),
         "r1_group": r1_group.detach(),
-        "action_ids": torch.tensor(action_ids, device=logits_g.device, dtype=torch.long),
         "direct_inp_cpu": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in direct_inp_gpu.items()},
-        "rewards": rewards,
-        "advantages": advantages.to(logits_g.device),
-        "is_flat": is_flat,
-        "correct_mean": sum(correct_flags) / float(len(correct_flags)),
-        "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
         "transport_norm": tnorm,
+        **sc,
     }
 
 
@@ -673,6 +819,7 @@ def rollout_think_group(
         sde_eta=sde_eta,
         sde_decay=sde_decay,
         branch_steps=branch_steps,
+        antithetic=True,
     )
     if q_readout is not None and l4_ctx["q_tokens"] is not None:
         vis_enc_1, _ = vnet.encode_visual_with_saliency(
@@ -797,71 +944,90 @@ def update_bilevel_policy(
     beta_flow = float(args.beta_flow)
     beta_tok = float(args.beta_tok)
 
+    train_tok_policy = bool(ref_lora_tensors) and any(
+        p.requires_grad for p in wrapper.base_model.parameters()
+    )
+
     # Collect active individual token-level trajectories (`|adv| > 1e-7`)
     direct_samples = []
     think_samples = []
-    for grp in active_groups:
-        adv_vec = grp["advantages"]
-        r1_grp = grp["r1_group"]
-        if grp["kind"] == "direct":
-            for g in range(int(adv_vec.numel())):
-                adv_val = float(adv_vec[g].item())
-                if abs(adv_val) <= 1e-7:
+    if train_tok_policy:
+        for grp in active_groups:
+            adv_vec = grp["advantages"]
+            r1_grp = grp["r1_group"]
+            if grp["kind"] == "direct":
+                if grp.get("is_flat_tok", False):
                     continue
-                direct_samples.append({
-                    "inputs": grp["direct_inp_cpu"],
-                    "r1": r1_grp[g : g + 1],
-                    "act_id": int(grp["action_ids"][g].item()),
-                    "adv": adv_val,
-                })
-        else:
-            for g in range(int(adv_vec.numel())):
-                adv_val = float(adv_vec[g].item())
-                if abs(adv_val) <= 1e-7:
-                    continue
-                think_samples.append({
-                    "prompt_inputs": grp["think_inp_cpu"],
-                    "comp_1d": grp["completions_cpu"][g],
-                    "r1": r1_grp[g : g + 1],
-                    "adv": adv_val,
-                })
+                for g in range(int(adv_vec.numel())):
+                    adv_val = float(adv_vec[g].item())
+                    if abs(adv_val) <= 1e-7:
+                        continue
+                    direct_samples.append({
+                        "inputs": grp["direct_inp_cpu"],
+                        "r1": r1_grp[g : g + 1],
+                        "act_id": int(grp["action_ids"][g].item()),
+                        "adv": adv_val,
+                    })
+            else:
+                for g in range(int(adv_vec.numel())):
+                    adv_val = float(adv_vec[g].item())
+                    if abs(adv_val) <= 1e-7:
+                        continue
+                    think_samples.append({
+                        "prompt_inputs": grp["think_inp_cpu"],
+                        "comp_1d": grp["completions_cpu"][g],
+                        "r1": r1_grp[g : g + 1],
+                        "adv": adv_val,
+                    })
 
     total_active_trajs = max(1, len(direct_samples) + len(think_samples))
-    n_active_groups = float(len(active_groups))
+    flow_active_groups = [g for g in active_groups if not g.get("is_flat_flow", False)]
+    if not flow_active_groups and not direct_samples and not think_samples:
+        return {
+            "updated": 0,
+            "active_groups": 0,
+            "loss_flow": 0.0,
+            "loss_tok": 0.0,
+            "flow_kl": 0.0,
+            "tok_kl": 0.0,
+            "grad_norm": 0.0,
+        }
+    n_active_groups = float(max(1, len(flow_active_groups)))
 
     # Precompute frozen Stage-1 reference token distributions once before PPO inner epochs
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
-    with torch.no_grad(), use_reference_lora_weights(wrapper.base_model, ref_lora_tensors):
-        for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
-            chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
-            b_cpu = collate_left_padded(chunk, pad_token_id)
-            b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
-            r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
-            ref_out, _, _ = wrapper.forward_with_registers(
-                b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
-            )
-            ref_probs_b = F.softmax(ref_out.logits[:, -1, :].float(), dim=-1)
-            for j, it in enumerate(chunk):
-                it["ref_probs"] = ref_probs_b[j].detach()
+    if train_tok_policy and (direct_samples or think_samples):
+        with torch.no_grad(), use_reference_lora_weights(wrapper.base_model, ref_lora_tensors):
+            for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
+                chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
+                b_cpu = collate_left_padded(chunk, pad_token_id)
+                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                ref_out, _, _ = wrapper.forward_with_registers(
+                    b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
+                )
+                ref_probs = F.softmax(ref_out.logits[:, -1, :].float(), dim=-1)
+                for j, it in enumerate(chunk):
+                    it["ref_probs"] = ref_probs[j].detach()
 
-        think_mb = max(1, int(args.token_micro_batch) // 2)
-        for chunk_start in range(0, len(think_samples), think_mb):
-            chunk = think_samples[chunk_start : chunk_start + think_mb]
-            full_items = [
-                {"inputs": append_completion_to_prompt(it["prompt_inputs"], it["comp_1d"])}
-                for it in chunk
-            ]
-            max_c = max(int(it["comp_1d"].numel()) for it in chunk)
-            b_cpu = collate_left_padded(full_items, pad_token_id)
-            b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
-            r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
-            ref_out, _, _ = wrapper.forward_with_registers(
-                b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
-            )
-            for j, it in enumerate(chunk):
-                c_gpu = it["comp_1d"].to(device, non_blocking=True)
-                it["ref_seq_logp"] = extract_sequence_logprobs(ref_out.logits[j : j + 1], c_gpu).detach()
+            think_mb = max(1, int(args.token_micro_batch) // 2)
+            for chunk_start in range(0, len(think_samples), think_mb):
+                chunk = think_samples[chunk_start : chunk_start + think_mb]
+                full_items = [
+                    {"inputs": append_completion_to_prompt(it["prompt_inputs"], it["comp_1d"])}
+                    for it in chunk
+                ]
+                max_c = max(int(it["comp_1d"].numel()) for it in chunk)
+                b_cpu = collate_left_padded(full_items, pad_token_id)
+                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                ref_out, _, _ = wrapper.forward_with_registers(
+                    b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
+                )
+                for j, it in enumerate(chunk):
+                    c_gpu = it["comp_1d"].to(device, non_blocking=True)
+                    it["ref_seq_logp"] = extract_sequence_logprobs(ref_out.logits[j : j + 1], c_gpu).detach()
 
     last_grad_norm = 0.0
     mean_loss_flow = 0.0
@@ -871,7 +1037,7 @@ def update_bilevel_policy(
 
     for ppo_ep in range(int(args.ppo_epochs)):
         wrapper.flowreg.train()
-        if ref_lora_tensors:
+        if train_tok_policy:
             wrapper.base_model.train()
         optimizer.zero_grad(set_to_none=True)
 
@@ -882,7 +1048,7 @@ def update_bilevel_policy(
         ep_tok_cnt = 0
 
         # 1. Layer-0/4 Flow-SDE Policy Gradient + Exact Closed-Form Gaussian Velocity KL
-        for grp in active_groups:
+        for grp in flow_active_groups:
             l4 = grp["l4_context"]
             new_lp, f_kl = vnet.evaluate_sde_logprob(
                 grp["sde_traj"],
@@ -898,7 +1064,7 @@ def update_bilevel_policy(
                 solver=solver,
                 ref_velocity_net=ref_vnet,
             )
-            adv = grp["advantages"]
+            adv = grp.get("advantages_flow", grp["advantages"])
             ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
             surr_f = torch.minimum(ratio_f * adv, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv)
             grp_flow_loss = (-surr_f + beta_flow * f_kl).mean() / n_active_groups
@@ -907,7 +1073,7 @@ def update_bilevel_policy(
             ep_flow_kl += float(f_kl.detach().mean().item()) / n_active_groups
 
         # 2a. Upper-LoRA Direct 1-Token Policy Gradient + Exact Full-Vocab KL
-        if ref_lora_tensors and direct_samples:
+        if train_tok_policy and direct_samples:
             for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
                 chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
                 b_cpu = collate_left_padded(chunk, pad_token_id)
@@ -938,7 +1104,7 @@ def update_bilevel_policy(
                 ep_tok_cnt += len(chunk)
 
         # 2b. Batched Upper-LoRA Coupled `<think>` Sequence Policy Gradient (Dr.GRPO length-unbiased + logits_to_keep)
-        if ref_lora_tensors and think_samples:
+        if train_tok_policy and think_samples:
             think_mb = max(1, int(args.token_micro_batch) // 2)
             for chunk_start in range(0, len(think_samples), think_mb):
                 chunk = think_samples[chunk_start : chunk_start + think_mb]
@@ -986,7 +1152,7 @@ def update_bilevel_policy(
 
     return {
         "updated": 1,
-        "active_groups": len(active_groups),
+        "active_groups": len(flow_active_groups) if not train_tok_policy else len(active_groups),
         "loss_flow": mean_loss_flow,
         "loss_tok": mean_loss_tok,
         "flow_kl": mean_flow_kl,
@@ -1002,12 +1168,13 @@ def options():
     p.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v3/data"))
     p.add_argument("--out", type=Path, default=None)
 
-    # Coupled Bilevel Rollout Budget (B300 High-Throughput Batched Multi-Prompt Rollouts + DAPO Active Fill)
-    p.add_argument("--steps", type=int, default=360)
-    p.add_argument("--direct-prompts-per-step", type=int, default=4)
+    # Tight-KL Latent-First Rollout Budget (B300 Batched Multi-Prompt Direct Rollouts + DAPO Active Fill)
+    p.add_argument("--steps", type=int, default=240)
+    p.add_argument("--direct-prompts-per-step", type=int, default=8)
     p.add_argument("--group-size-direct", type=int, default=8)
-    p.add_argument("--think-prompts-per-step", type=int, default=4)
-    p.add_argument("--group-size-think", type=int, default=6)
+    p.add_argument("--think-prompts-per-step", type=int, default=0,
+                   help="0 = fast Latent-First 1-Token Direct RL (~20m on B300); >0 enables coupled <think> rollouts")
+    p.add_argument("--group-size-think", type=int, default=4)
     p.add_argument("--max-extra-groups", type=int, default=3,
                    help="DAPO task-agnostic dynamic fill: resample up to N extra groups when flat groups occur")
     p.add_argument("--max-new-tokens", type=int, default=96)
@@ -1015,29 +1182,31 @@ def options():
     p.add_argument("--action-temp", type=float, default=1.0)
     p.add_argument("--token-micro-batch", type=int, default=12)
 
-    # Early-Branching Trust-Ball Flow-SDE & Counterfactual Reward
-    p.add_argument("--sde-eta", type=float, default=0.20)
+    # Antithetic Early-Branching Trust-Ball Flow-SDE & Counterfactual Visual-Margin Reward
+    p.add_argument("--sde-eta", type=float, default=0.16)
     p.add_argument("--sde-decay", type=float, default=0.70)
     p.add_argument("--branch-steps", type=str, default="0,1")
     p.add_argument("--alpha-cf", type=float, default=0.35)
     p.add_argument("--tau-margin", type=float, default=1.5)
     p.add_argument("--format-bonus", type=float, default=0.15)
-    p.add_argument("--prior-tau", type=float, default=1.0, help="Training-time LOO prior neutrality tau (0 disables)")
+    p.add_argument("--prior-tau", type=float, default=0.0,
+                   help="LOO prior offset tau (default 0.0: stratified prompt pool already 1:1 balances binary classes)")
     p.add_argument("--prior-alpha", type=float, default=8.0)
 
-    # PPO / KL Trust Region & Optimization
+    # Tight Trust-Region PPO / KL & Optimization (prevents ObjKL drift on OA/OC/DA)
     p.add_argument("--ppo-epochs", type=int, default=2)
     p.add_argument("--clip-eps", type=float, default=0.20)
-    p.add_argument("--beta-flow", type=float, default=0.04)
-    p.add_argument("--beta-tok", type=float, default=0.02)
-    p.add_argument("--flow-lr", type=float, default=2.5e-5)
-    p.add_argument("--lora-lr", type=float, default=1.2e-5)
+    p.add_argument("--beta-flow", type=float, default=0.08)
+    p.add_argument("--beta-tok", type=float, default=0.35)
+    p.add_argument("--flow-lr", type=float, default=1.2e-5)
+    p.add_argument("--lora-lr", type=float, default=1.0e-6,
+                   help="Upper-LoRA LR (1e-6 tight trust-region default; set 0 to freeze LoRA completely)")
     p.add_argument("--warmup-steps", type=int, default=20)
     p.add_argument("--weight-decay", type=float, default=0.0)
 
     # Validation & Runtime
     p.add_argument("--max-pixels", type=int, default=1003520, help="~1MP standard matching EMIT/EGVLR/AD-Copilot")
-    p.add_argument("--eval-every", type=int, default=90)
+    p.add_argument("--eval-every", type=int, default=60)
     p.add_argument("--val-max-images", type=int, default=200)
     p.add_argument("--val-think-images", type=int, default=72)
     p.add_argument("--workers", type=int, default=6)
@@ -1049,12 +1218,15 @@ def options():
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     if args.out is None:
-        args.out = args.init_ckpt.parent.parent / f"{args.init_ckpt.parent.name}-CF-FlowGRPO"
+        suffix = "LatentFlowGRPO" if args.think_prompts_per_step == 0 else "CF-FlowGRPO"
+        args.out = args.init_ckpt.parent.parent / f"{args.init_ckpt.parent.name}-{suffix}"
     args.out = args.out.resolve()
     if args.out == args.init_ckpt or args.out in args.init_ckpt.parents:
         p.error("Choose a separate --out directory distinct from --init-ckpt")
     if args.steps < 1 or (args.direct_prompts_per_step + args.think_prompts_per_step) < 1:
         p.error("Require --steps >= 1 and at least 1 prompt per step")
+    if args.flow_lr <= 0.0 or args.lora_lr < 0.0:
+        p.error("Require --flow-lr > 0 and --lora-lr >= 0")
     if args.direct_prompts_per_step > 0 and args.group_size_direct < 2:
         p.error("--group-size-direct must be >= 2")
     if args.think_prompts_per_step > 0 and args.group_size_think < 2:
@@ -1201,13 +1373,17 @@ def run(args):
     active_load_dir = last_ckpt if last_ckpt is not None else args.init_ckpt
     init_lora_dir = args.init_ckpt / "lora_adapter"
     active_lora_dir = active_load_dir / "lora_adapter"
+    train_lora = float(args.lora_lr) > 0.0
     if active_lora_dir.is_dir():
         from peft import PeftModel
-        base_model = PeftModel.from_pretrained(base_model, active_lora_dir, is_trainable=True)
+        base_model = PeftModel.from_pretrained(base_model, active_lora_dir, is_trainable=train_lora)
+        if not train_lora:
+            for p in base_model.parameters():
+                p.requires_grad_(False)
 
     # Snapshot Stage-1 reference LoRA weights (`~26 MB` on GPU) for exact Pi_ref token KL
     ref_lora_tensors = {}
-    if init_lora_dir.is_dir():
+    if train_lora and init_lora_dir.is_dir():
         if active_load_dir == args.init_ckpt:
             ref_lora_tensors = {
                 n: p.detach().clone() for n, p in base_model.named_parameters() if p.requires_grad
@@ -1425,18 +1601,14 @@ def run(args):
             th_prepped = [p for p in prepped if p["is_think"]]
 
             rollouts = []
-            for p_d in dir_prepped:
-                dir_gpu = {
-                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
-                    for k, v in p_d["dir_inputs"].items()
-                }
-                ro = rollout_direct_group(
+            if dir_prepped:
+                dir_ros = rollout_direct_groups_batched(
                     wrapper,
-                    dir_gpu,
-                    p_d["mcq"],
+                    dir_prepped,
                     letter_ids,
-                    p_d["prior_offsets"],
                     group_size=args.group_size_direct,
+                    pad_token_id=pad_token_id,
+                    device=device,
                     sde_eta=args.sde_eta,
                     sde_decay=args.sde_decay,
                     branch_steps=branch_steps,
@@ -1444,8 +1616,9 @@ def run(args):
                     tau_margin=args.tau_margin,
                     action_temp=args.action_temp,
                 )
-                rollouts.append(ro)
-                win_acc[ro["task"]].append(ro["correct_mean"])
+                for ro in dir_ros:
+                    rollouts.append(ro)
+                    win_acc[ro["task"]].append(ro["correct_mean"])
 
             if th_prepped:
                 th_ros = rollout_think_groups_batched(
@@ -1472,7 +1645,9 @@ def run(args):
 
             # DAPO Task-Agnostic Dynamic Fill: if too many sampled groups were flat (100% solved),
             # draw up to `max_extra_groups` additional Direct boundary prompts so every step trains!
-            n_active_now = sum(1 for r in rollouts if not r["is_flat"])
+            n_active_now = sum(
+                1 for r in rollouts if not (r.get("is_flat_flow", r["is_flat"]) if not train_lora else r["is_flat"])
+            )
             min_want = max(2, target_total // 2)
             extra_budget = max(0, int(getattr(args, "max_extra_groups", 0)))
             if n_active_now < min_want and extra_budget > 0:
@@ -1482,18 +1657,15 @@ def run(args):
                     r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
                     prompt_cursor += 1
                     extra_jobs.append((train_rows[r_idx], m_idx, False))
-                for p_ex in _prep_many(extra_jobs):
-                    dir_gpu = {
-                        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
-                        for k, v in p_ex["dir_inputs"].items()
-                    }
-                    ro_ex = rollout_direct_group(
+                ex_prepped = _prep_many(extra_jobs)
+                if ex_prepped:
+                    ex_ros = rollout_direct_groups_batched(
                         wrapper,
-                        dir_gpu,
-                        p_ex["mcq"],
+                        ex_prepped,
                         letter_ids,
-                        p_ex["prior_offsets"],
                         group_size=args.group_size_direct,
+                        pad_token_id=pad_token_id,
+                        device=device,
                         sde_eta=args.sde_eta,
                         sde_decay=args.sde_decay,
                         branch_steps=branch_steps,
@@ -1501,8 +1673,9 @@ def run(args):
                         tau_margin=args.tau_margin,
                         action_temp=args.action_temp,
                     )
-                    rollouts.append(ro_ex)
-                    win_acc[ro_ex["task"]].append(ro_ex["correct_mean"])
+                    for ro_ex in ex_ros:
+                        rollouts.append(ro_ex)
+                        win_acc[ro_ex["task"]].append(ro_ex["correct_mean"])
 
             mult = lr_multiplier(step - 1, args.steps, args.warmup_steps)
             for group in optimizer.param_groups:

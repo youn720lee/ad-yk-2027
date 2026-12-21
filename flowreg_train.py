@@ -724,8 +724,11 @@ def options():
                         help="Null-Equilibrium Flow Matching: supervise normal images toward R_1* = R_0 (u_target = 0) inside L_FM")
     parser.add_argument("--no-null-eq-flow", dest="null_eq_flow", action="store_false")
     parser.add_argument("--bidirectional-l0", dest="bidirectional_l0", action="store_true", default=False,
-                        help="Optional reverse Ref->Query L0 path (default False to preserve 3D multi-view occlusion invariance)")
+                        help="Symmetric reverse Ref->Query L0 path (now protected by Robust-SNR outlier gate)")
     parser.add_argument("--no-bidirectional-l0", dest="bidirectional_l0", action="store_false")
+    parser.add_argument("--mass-l0", dest="mass_l0", action="store_true", default=False,
+                        help="Viewpoint-invariant L0 attention mass-conservation heads for missing/extra component counts")
+    parser.add_argument("--no-mass-l0", dest="mass_l0", action="store_false")
     parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=False,
                         help="Optional 2D coordinate L0 term (default False to preserve 3D viewpoint rotation invariance)")
     parser.add_argument("--no-spatial-l0", dest="spatial_l0", action="store_false")
@@ -829,6 +832,7 @@ def options():
         args.max_transport_ratio = 0.0
         args.null_eq_flow = False
         args.bidirectional_l0 = False
+        args.mass_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
         args.multi_scale_teacher = False
@@ -859,6 +863,7 @@ def options():
         args.max_transport_ratio = 0.0
         args.null_eq_flow = False
         args.bidirectional_l0 = False
+        args.mass_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
         args.multi_scale_teacher = False
@@ -889,6 +894,7 @@ def options():
         args.max_transport_ratio = 0.0
         args.null_eq_flow = False
         args.bidirectional_l0 = False
+        args.mass_l0 = False
         args.spatial_l0 = False
         args.query_readout = False
         args.multi_scale_teacher = False
@@ -916,12 +922,18 @@ def options():
         if args.use_l0_comparison:
             if args.spatial_l0 and args.bidirectional_l0:
                 tag += "-GeoL0"
+            elif args.bidirectional_l0 and args.robust_snr_l0 and args.mass_l0:
+                tag += "-BiSNRMassL0"
+            elif args.bidirectional_l0 and args.robust_snr_l0:
+                tag += "-BiSNRL0"
             elif args.bidirectional_l0:
                 tag += "-BiL0"
             elif args.robust_snr_l0:
                 tag += "-SNRL0"
             else:
                 tag += "-L0C"
+            if args.mass_l0 and not args.bidirectional_l0:
+                tag += "-MassL0"
         if args.null_eq_flow:
             tag += "-NullFM"
         if abs(args.noise_sigma - 0.05) > 1e-6:
@@ -2037,6 +2049,7 @@ def run(args):
             bidirectional_l0=args.bidirectional_l0,
             spatial_l0=args.spatial_l0,
             robust_snr_l0=args.robust_snr_l0,
+            mass_l0=args.mass_l0,
             max_transport_ratio=args.max_transport_ratio,
             query_readout=args.query_readout,
             prompt_cross_attn=args.prompt_cross_attn,

@@ -419,6 +419,130 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertEqual(upd["updated"], 1)
         self.assertGreater(upd["grad_norm"], 0.0)
 
+    def test_antithetic_sde_batched_direct_rollouts_and_frozen_lora_latent_only_update(self):
+        torch.manual_seed(4096)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        for p in base.parameters():
+            p.requires_grad_(False)  # Simulates --lora-lr 0.0 (100% frozen Upper-LoRA!)
+
+        mod = FlowRegModule(
+            hidden_size=24,
+            num_registers=4,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=16,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=4,
+            condition_on_question=True,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.06)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.05)
+            mod.velocity_net.l0_compare.out_proj_ref.weight.normal_(0.0, 0.05)
+            mod.velocity_net.l0_compare.mass_proj_r[2].weight.normal_(0.0, 0.05)
+        mod.register_embeds.requires_grad_(False)
+
+        # 1. Verify Antithetic Flow-SDE pairs center exactly on deterministic drift (`0.5*(x_+ + x_-) == mu_0`)
+        x0 = (torch.randn(1, 4, 24) * 0.3).expand(6, -1, -1).contiguous()
+        hv = torch.randn(1, 8, 24)
+        vr = torch.tensor([[1, 1, 1, 1, 2, 2, 2, 2]], dtype=torch.long)
+        vm = torch.ones((1, 8), dtype=torch.bool)
+        qs = torch.randn(1, 24)
+        x_end_1, _, _, _ = mod.velocity_net.rollout_sde(
+            x0, h_vis=hv, vis_roles=vr, vis_mask=vm, q_summary=qs, h_vis_l0=hv,
+            steps=1, solver="euler", sde_eta=0.16, branch_steps=(0,), antithetic=True,
+        )
+        x_det_1, _, _, _ = mod.velocity_net.rollout_sde(
+            x0[:3], h_vis=hv, vis_roles=vr, vis_mask=vm, q_summary=qs, h_vis_l0=hv,
+            steps=1, solver="euler", sde_eta=0.0, branch_steps=(0,), antithetic=False,
+        )
+        self.assertFalse(torch.allclose(x_end_1[:3], x_end_1[3:]))
+        self.assertTrue(torch.allclose(0.5 * (x_end_1[:3] + x_end_1[3:]), x_det_1, atol=1e-6))
+
+        _, old_lp_a, traj_a, _ = mod.velocity_net.rollout_sde(
+            x0, h_vis=hv, vis_roles=vr, vis_mask=vm, q_summary=qs, h_vis_l0=hv,
+            steps=4, solver="euler", sde_eta=0.16, branch_steps=(0, 1), antithetic=True,
+        )
+        new_lp_a, _ = mod.velocity_net.evaluate_sde_logprob(
+            traj_a, h_vis=hv, vis_roles=vr, vis_mask=vm, q_summary=qs, h_vis_l0=hv, steps=4, solver="euler",
+        )
+        self.assertTrue(torch.allclose(old_lp_a, new_lp_a, atol=1e-5))
+
+        # 2. Verify Batched Multi-Prompt Direct Rollouts + Rao-Blackwellized Latent-Only Update
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        wrapper = FlowRegWrapper(base, mod).eval()
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+
+        s1 = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31]])
+        s2 = torch.tensor([[1, 11, 10, 10, 10, 12, 5, 11, 10, 10, 10, 12, 32, 33, 34]])
+        prepped_dir = [
+            {
+                "mcq": {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "B"},
+                "dir_inputs": {"input_ids": s1, "attention_mask": torch.ones_like(s1)},
+                "prior_offsets": None,
+            },
+            {
+                "mcq": {"task": "Defect Classification", "options": {"A": "Missing wire", "B": "Scratch", "C": "Dent"}, "answer": "A"},
+                "dir_inputs": {"input_ids": s2, "attention_mask": torch.ones_like(s2)},
+                "prior_offsets": None,
+            },
+        ]
+        ros_dir = fg.rollout_direct_groups_batched(
+            wrapper,
+            prepped_dir,
+            letter_ids,
+            group_size=6,
+            pad_token_id=0,
+            device=torch.device("cpu"),
+            sde_eta=0.18,
+            branch_steps=(0, 1),
+        )
+        self.assertEqual(len(ros_dir), 2)
+        for ro in ros_dir:
+            self.assertIn("advantages_flow", ro)
+            self.assertEqual(int(ro["advantages_flow"].numel()), 6)
+
+        l4_base_before = base.decoder_layers[4].o_proj.weight.detach().clone()
+        vnet_before = mod.velocity_net.out_proj.weight.detach().clone()
+        mass_before = mod.velocity_net.l0_compare.mass_proj_r[0].weight.detach().clone()
+
+        flow_params = [p for p in mod.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(flow_params, lr=2e-3)
+        args = SimpleNamespace(
+            ppo_epochs=2,
+            clip_eps=0.20,
+            beta_flow=0.08,
+            beta_tok=0.35,
+            token_micro_batch=8,
+        )
+        upd = fg.update_bilevel_policy(
+            wrapper=wrapper,
+            flowreg_ref=ref_mod,
+            ref_lora_tensors={},  # Frozen LoRA: zero token-policy drift!
+            rollouts=ros_dir,
+            optimizer=opt,
+            trainable_params=flow_params,
+            pad_token_id=0,
+            args=args,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd["updated"], 1)
+        self.assertEqual(upd["loss_tok"], 0.0)
+        self.assertEqual(upd["tok_kl"], 0.0)
+        self.assertTrue(torch.equal(base.decoder_layers[4].o_proj.weight, l4_base_before))
+        self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, vnet_before))
+        self.assertFalse(torch.equal(mod.velocity_net.l0_compare.mass_proj_r[0].weight, mass_before))
+
 
 if __name__ == "__main__":
     unittest.main()

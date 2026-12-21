@@ -273,6 +273,7 @@ class CrossImageComparisonBlock(nn.Module):
         bidirectional=False,
         spatial_geom=False,
         robust_snr=False,
+        mass_conservation=False,
     ):
         super().__init__()
         if cmp_dim % num_heads != 0:
@@ -283,6 +284,7 @@ class CrossImageComparisonBlock(nn.Module):
         self.bidirectional = bool(bidirectional)
         self.spatial_geom = bool(spatial_geom)
         self.robust_snr = bool(robust_snr)
+        self.mass_conservation = bool(mass_conservation)
         if self.spatial_geom and self.head_dim < 4:
             raise ValueError(f"spatial_geom requires head_dim >= 4, got {self.head_dim}")
 
@@ -331,6 +333,24 @@ class CrossImageComparisonBlock(nn.Module):
         else:
             self.fuse_ref = None
             self.out_proj_ref = None
+
+        if self.mass_conservation:
+            mass_hid = max(32, self.cmp_dim // 4)
+            self.mass_proj_r = nn.Sequential(
+                nn.Linear(2 * self.num_heads, mass_hid),
+                nn.SiLU(),
+                nn.Linear(mass_hid, out_dim, bias=False),
+            )
+            nn.init.zeros_(self.mass_proj_r[2].weight)
+            self.mass_proj_q = nn.Sequential(
+                nn.Linear(2 * self.num_heads, mass_hid),
+                nn.SiLU(),
+                nn.Linear(mass_hid, out_dim, bias=False),
+            )
+            nn.init.zeros_(self.mass_proj_q[2].weight)
+        else:
+            self.mass_proj_r = None
+            self.mass_proj_q = None
 
     def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None):
         bsz, max_v, _ = h_vis_l0.shape
@@ -387,10 +407,38 @@ class CrossImageComparisonBlock(nn.Module):
                     matched_q = F.scaled_dot_product_attention(qr, kq, vq)
                     matched_q = matched_q.transpose(1, 2).contiguous().view(nr, self.cmp_dim)
 
-                    diff_r = vr_2d - matched_q
+                    raw_diff_r = vr_2d - matched_q
+                    if self.robust_snr:
+                        diff_r = raw_diff_r - raw_diff_r.mean(dim=0, keepdim=True)
+                        if nr >= 4:
+                            mags_r = diff_r.detach().norm(dim=-1)
+                            med_r = mags_r.median()
+                            mad_r = (mags_r - med_r).abs().median()
+                            z_r = (mags_r - med_r) / (1.4826 * mad_r + 1e-5)
+                            # Symmetric outlier-centered SNR gate on Ref->Query: suppresses 3D pose floor
+                            # while lighting up missing/displaced components present in Ref but absent in Query
+                            snr_gate_r = torch.sigmoid(z_r - 1.25).unsqueeze(-1)
+                            diff_r = diff_r * snr_gate_r
+                    else:
+                        diff_r = raw_diff_r
                     sal[b, r_idx] = diff_r.detach().norm(dim=-1)
                     feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs()], dim=-1))
                     out[b, r_idx] = self.out_proj_ref(feat_r)
+
+                if self.mass_conservation and self.mass_proj_r is not None and self.mass_proj_q is not None:
+                    scale = 1.0 / math.sqrt(float(self.head_dim))
+                    logits_qr = torch.matmul(qq[0], kr[0].transpose(-2, -1)) * scale  # [H, N_q, N_r]
+                    attn_qr = torch.softmax(logits_qr, dim=-1)
+                    # Per-head Reference patch mass excess (+1 = duplicated in Query) / deficit (-1 = missing in Query)
+                    mass_r = torch.tanh((float(nr) / float(max(1, nq))) * attn_qr.sum(dim=1).transpose(0, 1) - 1.0)
+                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r, mass_r.abs()], dim=-1))
+
+                    qr_m = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                    kq_m = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                    logits_rq = torch.matmul(qr_m[0], kq_m[0].transpose(-2, -1)) * scale  # [H, N_r, N_q]
+                    attn_rq = torch.softmax(logits_rq, dim=-1)
+                    mass_q = torch.tanh((float(nq) / float(max(1, nr))) * attn_rq.sum(dim=1).transpose(0, 1) - 1.0)
+                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q, mass_q.abs()], dim=-1))
                 continue
 
             g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
@@ -509,6 +557,7 @@ class RegisterVelocityNet(nn.Module):
         bidirectional_l0=False,
         spatial_l0=False,
         robust_snr_l0=False,
+        mass_l0=False,
         prompt_cross_attn=False,
         saliency_topk=0,
     ):
@@ -526,6 +575,7 @@ class RegisterVelocityNet(nn.Module):
         self.bidirectional_l0 = bool(bidirectional_l0)
         self.spatial_l0 = bool(spatial_l0)
         self.robust_snr_l0 = bool(robust_snr_l0)
+        self.mass_l0 = bool(mass_l0)
         self.saliency_topk = max(0, int(saliency_topk))
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
@@ -545,6 +595,7 @@ class RegisterVelocityNet(nn.Module):
                 bidirectional=self.bidirectional_l0,
                 spatial_geom=self.spatial_l0,
                 robust_snr=self.robust_snr_l0,
+                mass_conservation=self.mass_l0,
             )
         else:
             self.l0_compare = None
@@ -863,6 +914,7 @@ class RegisterVelocityNet(nn.Module):
         sde_eta=0.18,
         sde_decay=0.70,
         branch_steps=(0, 1),
+        antithetic=True,
         generator=None,
     ):
         """Sample G early-branching Flow-SDE register trajectories with exact Gaussian log-probabilities."""
@@ -907,7 +959,16 @@ class RegisterVelocityNet(nn.Module):
             if step in branch_rank:
                 rk = branch_rank[step]
                 sigma = float(sde_eta) * (float(sde_decay) ** rk) * rms_0  # [B, 1, 1]
-                eps = torch.randn(x.shape, dtype=torch.float32, device=x.device, generator=generator)
+                if bool(antithetic) and bsz >= 2:
+                    half = bsz // 2
+                    eps_h = torch.randn((half, *x.shape[1:]), dtype=torch.float32, device=x.device, generator=generator)
+                    if bsz % 2 == 0:
+                        eps = torch.cat([eps_h, -eps_h], dim=0)
+                    else:
+                        eps_1 = torch.randn((1, *x.shape[1:]), dtype=torch.float32, device=x.device, generator=generator)
+                        eps = torch.cat([eps_h, -eps_h, eps_1], dim=0)
+                else:
+                    eps = torch.randn(x.shape, dtype=torch.float32, device=x.device, generator=generator)
                 x_next = mu + sigma * sqrt_dt * eps
                 var = (sigma.pow(2) * dt).clamp_min(1e-12)
                 lp_step = -0.5 * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
@@ -941,6 +1002,7 @@ class RegisterVelocityNet(nn.Module):
         sde_eta=0.18,
         sde_decay=0.70,
         branch_steps=(0, 1),
+        antithetic=True,
         generator=None,
     ):
         """Encode Layer-0/4 visual & prompt features once (B=1) and branch G Flow-SDE trajectories."""
@@ -962,6 +1024,7 @@ class RegisterVelocityNet(nn.Module):
             sde_eta=sde_eta,
             sde_decay=sde_decay,
             branch_steps=branch_steps,
+            antithetic=antithetic,
             generator=generator,
         )
 
@@ -1551,6 +1614,7 @@ class FlowRegModule(nn.Module):
         bidirectional_l0=False,
         spatial_l0=False,
         robust_snr_l0=False,
+        mass_l0=False,
         max_transport_ratio=0.0,
         query_readout=False,
         prompt_cross_attn=False,
@@ -1585,6 +1649,7 @@ class FlowRegModule(nn.Module):
             bidirectional_l0=bool(bidirectional_l0),
             spatial_l0=bool(spatial_l0),
             robust_snr_l0=bool(robust_snr_l0),
+            mass_l0=bool(mass_l0),
             max_transport_ratio=max(0.0, float(max_transport_ratio)),
             query_readout=bool(query_readout),
             prompt_cross_attn=bool(prompt_cross_attn),
@@ -1614,6 +1679,7 @@ class FlowRegModule(nn.Module):
                 bidirectional_l0=bidirectional_l0,
                 spatial_l0=spatial_l0,
                 robust_snr_l0=robust_snr_l0,
+                mass_l0=mass_l0,
                 prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
             )
@@ -1643,6 +1709,7 @@ class FlowRegModule(nn.Module):
         cfg.setdefault("bidirectional_l0", False)
         cfg.setdefault("spatial_l0", False)
         cfg.setdefault("robust_snr_l0", False)
+        cfg.setdefault("mass_l0", False)
         cfg.setdefault("max_transport_ratio", 0.0)
         cfg.setdefault("query_readout", False)
         if "option_cross_attn" in cfg and "prompt_cross_attn" not in cfg:

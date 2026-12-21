@@ -628,6 +628,122 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertGreater(st_null["align_loss_sum"], 0.0)
         self.assertGreater(float(mod.velocity_net.out_proj.weight.grad.abs().sum().item()), 0.0)
 
+    def test_symmetric_bisnr_and_mass_conservation_l0_detect_missing_and_duplicated_parts(self):
+        torch.manual_seed(314)
+        bsz, n_ref, n_qry, dim = 2, 16, 16, 32
+        # Orthonormal-like distinct part features in Reference; patch 5 is a key structural component
+        ref_feats = F.normalize(torch.randn(n_ref, dim), dim=-1) * 2.5
+        # Query has mild 3D multi-view jitter everywhere, MISSING component 5 (replaced by background patch 0),
+        # and DUPLICATED component 2 across patches {2, 7, 11}!
+        qry_feats = ref_feats + 0.06 * torch.randn(n_qry, dim)
+        qry_feats[5] = ref_feats[0] + 0.03 * torch.randn(dim)   # component 5 missing in Query!
+        qry_feats[7] = ref_feats[2] + 0.02 * torch.randn(dim)   # component 2 duplicated!
+        qry_feats[11] = ref_feats[2] + 0.02 * torch.randn(dim)  # component 2 triplicated!
+
+        h_vis = torch.zeros((bsz, n_ref + n_qry, dim), dtype=torch.float32)
+        h_vis[0, :n_ref] = ref_feats
+        h_vis[0, n_ref:] = qry_feats
+        h_vis[1, n_ref:] = ref_feats  # Single-image sample (no ref)
+
+        roles = torch.zeros((bsz, n_ref + n_qry), dtype=torch.long)
+        roles[0, :n_ref] = 1
+        roles[0, n_ref:] = 2
+        roles[1, n_ref:] = 2
+        mask = roles > 0
+
+        block = CrossImageComparisonBlock(
+            hidden_size=dim,
+            out_dim=24,
+            cmp_dim=32,
+            num_heads=4,
+            bidirectional=True,
+            robust_snr=True,
+            mass_conservation=True,
+        )
+        out0, sal0 = block.forward_with_saliency(h_vis, vis_roles=roles, vis_mask=mask)
+        # Exact Step-0 zero-init identity across all 4 output heads (Query, Ref, Mass_R, Mass_Q)
+        self.assertEqual(float(out0.abs().max().item()), 0.0)
+        self.assertEqual(float(sal0[1].abs().max().item()), 0.0)
+
+        # Missing component 5 in Query -> Reference patch 5 has no matching part in Query -> high Ref->Query SNR spike!
+        r_sal = sal0[0, :n_ref]
+        missing_spike = float(r_sal[5].item())
+        intact_mask = torch.ones(n_ref, dtype=torch.bool)
+        intact_mask[torch.tensor([5, 7, 11])] = False
+        ref_bg_med = float(r_sal[intact_mask].median().item())
+        self.assertGreater(missing_spike / max(1e-6, ref_bg_med), 2.5)
+
+        # Isolate pure Mass-Conservation signal (leave appearance out_proj & out_proj_ref at exact zero!)
+        with torch.no_grad():
+            block.mass_proj_r[2].weight.normal_(0.0, 0.15)
+            block.mass_proj_q[2].weight.normal_(0.0, 0.15)
+        out_mass = block(h_vis, vis_roles=roles, vis_mask=mask)
+        self.assertEqual(float(out_mass[1].abs().max().item()), 0.0)
+        # Triplicated component 2 vs missing component 5 receive distinct non-zero mass-excess/deficit vectors
+        self.assertGreater(float((out_mass[0, 2] - out_mass[0, 5]).norm().item()), 1e-3)
+
+        # Enable reverse appearance head too and verify full gradient flow
+        with torch.no_grad():
+            block.out_proj.weight.normal_(0.0, 0.1)
+            block.out_proj_ref.weight.normal_(0.0, 0.1)
+        out_full = block(h_vis, vis_roles=roles, vis_mask=mask)
+        out_full.pow(2).sum().backward()
+        self.assertGreater(float(block.out_proj_ref.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(block.mass_proj_r[0].weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(block.mass_proj_q[0].weight.grad.abs().sum().item()), 0.0)
+
+        # Verify FlowRegModule round-trip save/load + legacy config backward compatibility + CLI tag
+        mod = FlowRegModule(
+            hidden_size=32,
+            num_registers=6,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=32,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=2,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=5,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            mod.save_pretrained(tmp_p)
+            loaded = FlowRegModule.from_pretrained(tmp_p)
+            self.assertTrue(loaded.config["bidirectional_l0"])
+            self.assertTrue(loaded.config["robust_snr_l0"])
+            self.assertTrue(loaded.config["mass_l0"])
+            self.assertIsNotNone(loaded.velocity_net.l0_compare.mass_proj_r)
+
+            # Simulate legacy Stage-1 checkpoint config lacking "mass_l0" key
+            import json
+            legacy_dir = tmp_p / "legacy"
+            mod_leg = FlowRegModule(
+                hidden_size=32, num_registers=6, layer_idx=2, mode="flow", flow_dim=32,
+                num_blocks=2, num_heads=4, ode_steps=2, use_l0_comparison=True, robust_snr_l0=True,
+            )
+            mod_leg.save_pretrained(legacy_dir)
+            cfg_file = legacy_dir / "flowreg_config.json"
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            raw_cfg.pop("mass_l0", None)
+            cfg_file.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            loaded_leg = FlowRegModule.from_pretrained(legacy_dir)
+            self.assertFalse(loaded_leg.config["mass_l0"])
+            self.assertIsNone(loaded_leg.velocity_net.l0_compare.mass_proj_r)
+
+        old_argv = sys.argv
+        try:
+            sys.argv = ["flowreg_train.py", "flow", "--bidirectional-l0", "--mass-l0"]
+            parsed_bi = options()
+        finally:
+            sys.argv = old_argv
+        self.assertTrue(parsed_bi.bidirectional_l0)
+        self.assertTrue(parsed_bi.mass_l0)
+        self.assertIn("-BiSNRMassL0-", str(parsed_bi.out))
+
 
 if __name__ == "__main__":
     unittest.main()
