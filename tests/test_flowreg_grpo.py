@@ -543,6 +543,21 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, vnet_before))
         self.assertFalse(torch.equal(mod.velocity_net.l0_compare.mass_proj_r[0].weight, mass_before))
 
+        # 3. Verify Hard-Boundary Saturation Gate skips >92% solved prompts & keeps boundary prompts active
+        sat_logits = torch.zeros(4, 30)
+        sat_logits[:, 21] = 5.0 + torch.tensor([0.00, 0.01, -0.01, 0.02])  # p_gold ~ 0.993 across all 4
+        sat_logits[:, 20] = 0.0
+        sc_sat = fg._score_direct_trajectory_group(sat_logits, [20, 21], gold_id=21, m_null=5.0)
+        self.assertTrue(sc_sat["is_flat_flow"])
+        self.assertEqual(float(sc_sat["advantages_flow"].abs().max().item()), 0.0)
+
+        bnd_logits = torch.zeros(4, 30)
+        bnd_logits[:, 21] = torch.tensor([0.6, -0.3, 0.9, -0.1])  # genuine boundary prompt
+        bnd_logits[:, 20] = 0.1
+        sc_bnd = fg._score_direct_trajectory_group(bnd_logits, [20, 21], gold_id=21, m_null=0.1)
+        self.assertFalse(sc_bnd["is_flat_flow"])
+        self.assertGreater(float(sc_bnd["advantages_flow"].abs().max().item()), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

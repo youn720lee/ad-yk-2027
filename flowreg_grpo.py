@@ -332,7 +332,7 @@ def rollout_think_groups_batched(
     dir_batch_cpu = collate_left_padded([{"inputs": p["dir_inputs"]} for p in prepared_think_prompts], pad_token_id)
     dir_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in dir_batch_cpu.items()}
     null_out, _, _ = wrapper.forward_with_registers(
-        dir_batch_gpu, skip_velocity=True, use_cache=False, logits_to_keep=1
+        dir_batch_gpu, skip_velocity=False, use_cache=False, logits_to_keep=1
     )
     null_logits_m = null_out.logits[:, -1, :].float()
 
@@ -495,6 +495,7 @@ def _score_direct_trajectory_group(
     rewards_tok = []
     action_ids = []
     greedy_flags = []
+    p_golds = []
     cf_gains = []
 
     for g in range(g_sz):
@@ -527,9 +528,27 @@ def _score_direct_trajectory_group(
         rewards_tok.append(r_tok)
         action_ids.append(act_id)
         greedy_flags.append(int(greedy_ok))
+        p_golds.append(p_gold)
         cf_gains.append(m_g - float(m_null))
 
-    adv_flow, flat_flow = standardize_group_advantages(rewards_flow, flat_tol=1e-6)
+    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G)
+    # and damp small-std division on high-confidence (`>=0.80`) items so micro-jitter never explodes.
+    is_saturated = (
+        all(greedy_flags)
+        and min(p_golds) >= 0.92
+        and (max(p_golds) - min(p_golds)) < 0.04
+    )
+    rf_t = torch.tensor(rewards_flow, dtype=torch.float32)
+    rf_std = float(rf_t.std(unbiased=False).item()) if g_sz > 1 else 0.0
+    if is_saturated or rf_std <= 1e-6:
+        adv_flow = torch.zeros(g_sz, dtype=torch.float32)
+        flat_flow = True
+    elif all(greedy_flags) and min(p_golds) >= 0.80:
+        adv_flow = (rf_t - rf_t.mean()) / max(rf_std, 0.04)
+        flat_flow = False
+    else:
+        adv_flow = (rf_t - rf_t.mean()) / (rf_std + 1e-6)
+        flat_flow = False
     adv_tok, flat_tok = standardize_group_advantages(rewards_tok, flat_tol=1e-5)
     return {
         "rewards": rewards_flow,
@@ -580,11 +599,11 @@ def rollout_direct_groups_batched(
     wrapper.base_model.eval()
     g_sz = int(group_size)
 
-    # 1. Single batched Null-Transport + Layer-4 frozen context capture across all M prompts
+    # 1. Single batched Deterministic-ODE Baseline + Layer-4 pre-transport context capture across all M prompts
     dir_batch_cpu = collate_left_padded([{"inputs": p["dir_inputs"]} for p in prepared_direct_prompts], pad_token_id)
     dir_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in dir_batch_cpu.items()}
     null_out, null_ctx_m, _ = wrapper.forward_with_registers(
-        dir_batch_gpu, skip_velocity=True, capture_l4_context=True, use_cache=False, logits_to_keep=1
+        dir_batch_gpu, skip_velocity=False, capture_l4_context=True, use_cache=False, logits_to_keep=1
     )
     null_logits_m = null_out.logits[:, -1, :].float()
     l4_m = null_ctx_m["l4_context"]
@@ -703,10 +722,10 @@ def rollout_direct_group(
     valid_letters = [ch for ch in sorted(opts.keys()) if ch in letter_ids]
     valid_ids = [int(letter_ids[ch]) for ch in valid_letters]
 
-    # 1. Single-pass Null-Transport Baseline + Layer-4 frozen context capture
+    # 1. Single-pass Deterministic-ODE Baseline + Layer-4 pre-transport context capture
     null_out, null_ctx, _ = wrapper.forward_with_registers(
         direct_inp_gpu,
-        skip_velocity=True,
+        skip_velocity=False,
         capture_l4_context=True,
         use_cache=False,
         logits_to_keep=1,
@@ -790,9 +809,9 @@ def rollout_think_group(
     valid_letters = [ch for ch in sorted(opts.keys()) if ch in letter_ids]
     valid_ids = [int(letter_ids[ch]) for ch in valid_letters]
 
-    # 1. Null-Transport baseline margin on Direct prompt + Layer-4 context capture on Think prompt
+    # 1. Deterministic-ODE baseline margin on Direct prompt + Layer-4 context capture on Think prompt
     null_out, _, _ = wrapper.forward_with_registers(
-        direct_inp_gpu, skip_velocity=True, use_cache=False, logits_to_keep=1
+        direct_inp_gpu, skip_velocity=False, use_cache=False, logits_to_keep=1
     )
     m_null = compute_option_gold_margin(
         null_out.logits[0, -1].float(), valid_ids, gold_id, prior_offsets=prior_offsets
@@ -1175,8 +1194,8 @@ def options():
     p.add_argument("--think-prompts-per-step", type=int, default=0,
                    help="0 = fast Latent-First 1-Token Direct RL (~20m on B300); >0 enables coupled <think> rollouts")
     p.add_argument("--group-size-think", type=int, default=4)
-    p.add_argument("--max-extra-groups", type=int, default=3,
-                   help="DAPO task-agnostic dynamic fill: resample up to N extra groups when flat groups occur")
+    p.add_argument("--max-extra-groups", type=int, default=6,
+                   help="DAPO task-agnostic dynamic fill: resample up to N extra groups when saturated/flat groups occur")
     p.add_argument("--max-new-tokens", type=int, default=96)
     p.add_argument("--think-temp", type=float, default=0.90)
     p.add_argument("--action-temp", type=float, default=1.0)
@@ -1198,9 +1217,9 @@ def options():
     p.add_argument("--clip-eps", type=float, default=0.20)
     p.add_argument("--beta-flow", type=float, default=0.08)
     p.add_argument("--beta-tok", type=float, default=0.35)
-    p.add_argument("--flow-lr", type=float, default=1.2e-5)
-    p.add_argument("--lora-lr", type=float, default=1.0e-6,
-                   help="Upper-LoRA LR (1e-6 tight trust-region default; set 0 to freeze LoRA completely)")
+    p.add_argument("--flow-lr", type=float, default=1.5e-5)
+    p.add_argument("--lora-lr", type=float, default=0.0,
+                   help="Upper-LoRA LR (default 0.0 freezes LoRA for zero OA/OC/DD drift & 2.5x faster pure-latent RL)")
     p.add_argument("--warmup-steps", type=int, default=20)
     p.add_argument("--weight-decay", type=float, default=0.0)
 
