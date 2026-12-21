@@ -19,7 +19,10 @@ from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
     LatentQueryReadout,
+    RegisterDispersionBank,
+    apply_latent_patch_perturbation,
     apply_trust_ball_bound,
+    build_2d_fourier_features,
     build_dual_focus_visual_mask,
     build_teacher_inputs,
     compute_effective_rank,
@@ -27,9 +30,11 @@ from flowreg_model import (
 from flowreg_train import (
     backward_micro_batch,
     build_corpus_option_stats,
+    build_thinking_rationale,
     compute_mcq_prior_offsets,
     compute_universal_focal_ce,
     options,
+    plan_seam_free_latent_episode,
 )
 from tests.test_flowreg_eval_fast import _MaskAwareMockQwen3VL
 
@@ -743,6 +748,409 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed_bi.bidirectional_l0)
         self.assertTrue(parsed_bi.mass_l0)
         self.assertIn("-BiSNRMassL0-", str(parsed_bi.out))
+
+    def test_pos2d_fourier_and_mass_saliency_dual_focus_and_checkpoint_compat(self):
+        torch.manual_seed(91)
+        coords = torch.tensor([[-0.75, -0.75], [0.75, 0.75]], dtype=torch.float32)
+        ff = build_2d_fourier_features(coords, num_bands=8)
+        self.assertEqual(tuple(ff.shape), (2, 34))
+        self.assertTrue(torch.isfinite(ff).all())
+        self.assertGreater(float((ff[0] - ff[1]).norm().item()), 1.0)
+
+        # Identical anomaly vector placed at Top-Left (patch 0) vs Bottom-Right (patch 15) on a 4x4 grid
+        dim = 32
+        bg_vec = torch.randn(1, dim)
+        anom_vec = torch.randn(1, dim) * 2.0
+        h_vis_tl = bg_vec.repeat(32, 1)
+        h_vis_br = bg_vec.repeat(32, 1)
+        h_vis_tl[16 + 0] = anom_vec[0]
+        h_vis_br[16 + 15] = anom_vec[0]
+        h_vis = torch.stack([h_vis_tl, h_vis_br], dim=0)  # [2, 32, D]
+        roles = torch.tensor([[1] * 16 + [2] * 16, [1] * 16 + [2] * 16], dtype=torch.long)
+        mask = torch.ones((2, 32), dtype=torch.bool)
+        span_grids = [{"ref": (4, 4), "qry": (4, 4)}, {"ref": (4, 4), "qry": (4, 4)}]
+
+        mod = FlowRegModule(
+            hidden_size=dim,
+            num_registers=6,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=32,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=2,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            pos2d=True,
+            saliency_topk=4,
+            max_transport_ratio=1.15,
+            placeholder_token_id=5,
+        )
+        x0 = torch.randn(2, 6, dim) * 0.25
+        x0[1] = x0[0].clone()
+
+        # Exact Step-0 zero-init identity is preserved even with pos2d=True & saliency_topk=4
+        t_zero = torch.zeros(2, dtype=torch.float32)
+        v0 = mod.velocity_net(
+            x0, t_zero, h_vis, vis_roles=roles, vis_mask=mask, h_vis_l0=h_vis, span_grids=span_grids
+        )
+        self.assertEqual(float(v0.abs().max().item()), 0.0)
+
+        # Activate velocity output projection -> Top-Left vs Bottom-Right produce distinct spatial register flows!
+        with torch.no_grad():
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.12)
+            mod.velocity_net.out_ada[1].weight.normal_(0.0, 0.05)
+        vis_enc, vis_sal = mod.velocity_net.encode_visual_with_saliency(
+            h_vis, vis_roles=roles, h_vis_l0=h_vis, vis_mask=mask, span_grids=span_grids
+        )
+        # Dual-focus mask selects exact top-4 salient patches for focus registers (k >= 3) while keeping all 32 for global registers
+        df_mask = build_dual_focus_visual_mask(mask, vis_sal, num_registers=6, topk=4)
+        self.assertEqual(int(df_mask[0, 0].sum().item()), 32)
+        self.assertEqual(int(df_mask[0, 4].sum().item()), 4)
+        self.assertTrue(bool(df_mask[0, 4, 16 + 0].item()))
+        self.assertTrue(bool(df_mask[1, 4, 16 + 15].item()))
+
+        pred, _ = mod.velocity_net.integrate_encoded(
+            x0, vis_enc, vis_roles=roles, vis_mask=mask, vis_saliency=vis_sal, steps=2, solver="euler", return_gate=True
+        )
+        self.assertGreater(float((pred[0] - pred[1]).norm().item()), 1e-3)
+
+        # Save/load round-trip + legacy checkpoint compatibility without "pos2d"
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            mod.save_pretrained(tmp_p / "pos2d_ckpt")
+            loaded = FlowRegModule.from_pretrained(tmp_p / "pos2d_ckpt")
+            self.assertTrue(loaded.config["pos2d"])
+            self.assertEqual(loaded.config["saliency_topk"], 4)
+            self.assertIsNotNone(loaded.velocity_net.vis_pos_proj)
+
+            cfg_p = tmp_p / "pos2d_ckpt" / "flowreg_config.json"
+            legacy_dir = tmp_p / "legacy_nopos"
+            mod_no = FlowRegModule(hidden_size=dim, num_registers=6, layer_idx=2, mode="flow", flow_dim=32, num_blocks=2, num_heads=4)
+            mod_no.save_pretrained(legacy_dir)
+            raw_c = json.loads((legacy_dir / "flowreg_config.json").read_text(encoding="utf-8"))
+            raw_c.pop("pos2d", None)
+            (legacy_dir / "flowreg_config.json").write_text(json.dumps(raw_c), encoding="utf-8")
+            loaded_no = FlowRegModule.from_pretrained(legacy_dir)
+            self.assertFalse(loaded_no.config["pos2d"])
+            self.assertIsNone(loaded_no.velocity_net.vis_pos_proj)
+
+    def test_register_aligned_teacher_grounded_think_and_seam_free_latent_episode_backward(self):
+        torch.manual_seed(137)
+        rng = random.Random(137)
+
+        # 1. Grounded <think> rationale formatting across Defective, Normal, and Object tasks
+        rec_def = {
+            "id": "def_1",
+            "category": "pcb_connector",
+            "defective": True,
+            "bbox_norm": [120, 240, 380, 520],
+            "location": "top left",
+            "rich_evidence": "A bent metallic contact pin protrudes sideways relative to the normal reference. Secondary text ignored.",
+        }
+        mcq_dc = {
+            "task": "Defect Classification",
+            "options": {"A": "Scratch", "B": "Deformation", "C": "Stain", "D": "Crack"},
+            "answer": "B",
+        }
+        rat_def = build_thinking_rationale(rec_def, "Defect Classification", mcq=mcq_dc, grounded=True)
+        self.assertTrue(rat_def.startswith("Box: [120, 240, 380, 520] (top left). Cue:"))
+        self.assertIn("Verdict: (B) Deformation.", rat_def)
+        self.assertLess(len(rat_def.split()), 45)
+
+        rec_norm = {"id": "norm_1", "category": "pcb_connector", "defective": False, "bbox_norm": None}
+        mcq_ad_n = {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}
+        rat_norm = build_thinking_rationale(rec_norm, "Anomaly Detection", mcq=mcq_ad_n, grounded=True)
+        self.assertTrue(rat_norm.startswith("Box: none. Cue:"))
+        self.assertIn("Verdict: (A) No.", rat_norm)
+
+        mcq_oa = {"task": "Object Analysis", "options": {"A": "4 pins", "B": "8 pins"}, "answer": "B"}
+        rat_oa = build_thinking_rationale(rec_def, "Object Analysis", mcq=mcq_oa, grounded=True)
+        self.assertTrue(rat_oa.startswith("Box: global. Cue:"))
+        self.assertIn("Verdict: (B) 8 pins.", rat_oa)
+
+        # 2. Seam-free latent compositional episodes + post-ViT Layer-0 token grid perturbation + register-aligned Teacher
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            im_arr = Image.new("RGB", (96, 96), color=(28, 30, 32))
+            for y in range(28, 64):
+                for x in range(30, 66):
+                    im_arr.putpixel((x, y), (220, 195, 140))
+            ref_path = tmp_p / "ref_norm.png"
+            qry_path = tmp_p / "qry_norm.png"
+            im_arr.save(ref_path)
+            im_arr.save(qry_path)
+
+            base_norm_rec = {
+                "id": "realiad_norm_01",
+                "source": "Real-IAD",
+                "category": "switch",
+                "image": str(qry_path),
+                "ref": str(ref_path),
+                "defective": False,
+                "bbox_norm": None,
+                "mcqs": [
+                    {"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "No.", "B": "Yes."}, "answer": "A"},
+                    {"task": "Object Classification", "question": "What object?", "options": {"A": "Switch", "B": "Bottle"}, "answer": "A"},
+                ],
+            }
+
+            seen_ops = set()
+            episodes = []
+            for s_i in range(24):
+                ep = plan_seam_free_latent_episode(base_norm_rec, random.Random(500 + s_i), episode_tag=f"t{s_i}")
+                seen_ops.add(ep["_latent_op"]["op"])
+                episodes.append(ep)
+                self.assertTrue(ep["defective"])
+                self.assertTrue(ep["is_latent_logical"])
+                self.assertEqual(ep["anomaly_regime"], "logical")
+                self.assertEqual(len(ep["bbox_norm"]), 4)
+                tasks_ep = [m["task"] for m in ep["mcqs"]]
+                self.assertIn("Anomaly Detection", tasks_ep)
+                self.assertIn("Defect Localization", tasks_ep)
+                self.assertIn("Defect Classification", tasks_ep)
+                self.assertIn("Defect Description", tasks_ep)
+                self.assertIn("Object Classification", tasks_ep)
+            self.assertEqual(seen_ops, {"omission", "duplication", "misplacement"})
+
+            # Verify apply_latent_patch_perturbation leaves Ref & Text tokens untouched while modifying Query 2D grid
+            h0_orig = torch.randn(1, 22, 16)
+            v_roles = torch.tensor([[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0]], dtype=torch.long)
+            for op_name in ("omission", "duplication", "misplacement"):
+                spec = {"op": op_name, "dst_box": [0, 0, 340, 340], "src_box": [660, 660, 1000, 1000]}
+                h0_pert = apply_latent_patch_perturbation(
+                    h0_orig, v_roles, span_grids=[{"ref": (3, 3), "qry": (3, 3)}], latent_ops=[spec]
+                )
+                self.assertTrue(torch.equal(h0_pert[:, :11], h0_orig[:, :11]))
+                self.assertTrue(torch.equal(h0_pert[:, 20:], h0_orig[:, 20:]))
+                self.assertFalse(torch.allclose(h0_pert[:, 11:20], h0_orig[:, 11:20]))
+
+            # Mock processor to verify teacher_mode="register_aligned" exact K-register placement + _latent_op propagation
+            class _MockTeacherProc:
+                class _Tok:
+                    def convert_tokens_to_ids(self, tok):
+                        return {"<|vision_start|>": 11, "<|vision_end|>": 12, "<|image_pad|>": 10}.get(tok, 4)
+                    def encode(self, txt, add_special_tokens=False):
+                        return [14, 15, 16]
+                tokenizer = _Tok()
+
+                def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False):
+                    parts = []
+                    for c in msgs[0]["content"]:
+                        parts.append("<IMG>" if c["type"] == "image" else c["text"])
+                    return " ".join(parts)
+
+                def __call__(self, text, images, return_tensors="pt"):
+                    ids = [1]
+                    grids = []
+                    for _ in images:
+                        ids.extend([11] + [10] * 9 + [12])
+                        grids.append([1, 6, 6])  # 6x6 / 2x2 merge -> 3x3 = 9 tokens
+                    ids.extend([25, 26])  # trailing chat tokens after <|vision_end|> that register_aligned must slice off!
+                    t_ids = torch.tensor([ids], dtype=torch.long)
+                    return {
+                        "input_ids": t_ids,
+                        "attention_mask": torch.ones_like(t_ids),
+                        "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+                    }
+
+            mock_proc = _MockTeacherProc()
+            ep0 = episodes[0]
+            t_inp = build_teacher_inputs(
+                mock_proc, ep0, num_registers=6, pad_token_id=5, teacher_mode="register_aligned", device="cpu"
+            )
+            self.assertEqual(t_inp["_evidence_span_len"], 6)
+            self.assertEqual(t_inp["_latent_op"], ep0["_latent_op"])
+            # Trailing [25, 26] were sliced off; sequence ends with <|vision_end|>=12 followed by exact 6 register tokens (5)!
+            self.assertEqual(int(t_inp["input_ids"][0, -7].item()), 12)
+            self.assertEqual(t_inp["input_ids"][0, -6:].tolist(), [5] * 6)
+
+            class _ViTAwareMockQwen3VL(_MaskAwareMockQwen3VL):
+                """Simulates Qwen3-VL ViT patch scatter onto `<|image_pad|>` slots right before Layer 0."""
+                def forward(self, input_ids, attention_mask=None, **kwargs):
+                    hidden = self.embed_tokens(input_ids).clone()
+                    vis_pos = (input_ids == self.config.image_token_id)
+                    if vis_pos.any():
+                        g = torch.Generator(device=hidden.device).manual_seed(777)
+                        n_vis = int(vis_pos.sum().item())
+                        hidden[vis_pos] = torch.randn((n_vis, hidden.shape[-1]), generator=g, device=hidden.device)
+                    for layer in self.decoder_layers:
+                        hidden = layer(hidden, attention_mask=attention_mask)
+                    return SimpleNamespace(logits=self.lm_head(hidden))
+
+            base = _ViTAwareMockQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+            mod = FlowRegModule(
+                hidden_size=24,
+                num_registers=6,
+                layer_idx=2,
+                mode="flow",
+                flow_dim=24,
+                num_blocks=2,
+                num_heads=4,
+                ode_steps=2,
+                use_l0_comparison=True,
+                bidirectional_l0=True,
+                robust_snr_l0=True,
+                mass_l0=True,
+                pos2d=True,
+                saliency_topk=4,
+                max_transport_ratio=1.15,
+                placeholder_token_id=5,
+            )
+            wrapper = FlowRegWrapper(base, mod)
+            x1_pert = wrapper.extract_teacher_target(t_inp)
+            self.assertEqual(tuple(x1_pert.shape), (1, 6, 24))
+            t_inp_unpert = {k: v for k, v in t_inp.items() if k != "_latent_op"}
+            x1_unpert = wrapper.extract_teacher_target(t_inp_unpert)
+            self.assertFalse(torch.allclose(x1_pert, x1_unpert))
+
+            # 3. End-to-end backward_micro_batch with mixed latent-logical + normal + physical & universal_kl=True
+            for p in base.parameters():
+                p.requires_grad_(False)
+            with torch.no_grad():
+                mod.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+            trainable = [p for p in mod.parameters() if p.requires_grad]
+
+            seq_pair = torch.tensor([[1, 11] + [10] * 9 + [12, 3, 11] + [10] * 9 + [12, 30, 31]])
+            seq_think = torch.tensor([[1, 11] + [10] * 9 + [12, 3, 11] + [10] * 9 + [12, 30, 31, 32, 33, 21, 2]])
+            grid_pair = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+
+            prep_records = [
+                {
+                    "record": ep0,
+                    "need_teacher": True,
+                    "teacher_inputs": t_inp,
+                    "qa_items": [
+                        {
+                            "inputs": {
+                                "input_ids": seq_pair.clone(),
+                                "attention_mask": torch.ones_like(seq_pair),
+                                "image_grid_thw": grid_pair.clone(),
+                                "_latent_op": ep0["_latent_op"],
+                            },
+                            "mcq": {"task": "Defect Classification", "options": {"A": "Scratch", "B": "Logical anomaly"}, "answer": "B"},
+                            "task": "Defect Classification",
+                            "is_defective": True,
+                            "is_latent_logical": True,
+                            "is_obj_task": False,
+                            "is_think": True,
+                            "target_1d": torch.tensor([32, 33, 21, 2], dtype=torch.long),
+                            "ans_idx": 2,
+                            "gold_id": 21,
+                            "ans_token_id": 21,
+                        },
+                        {
+                            "inputs": {
+                                "input_ids": seq_pair.clone(),
+                                "attention_mask": torch.ones_like(seq_pair),
+                                "image_grid_thw": grid_pair.clone(),
+                                "_latent_op": ep0["_latent_op"],
+                            },
+                            "mcq": {"task": "Object Classification", "options": {"A": "Switch", "B": "Bottle"}, "answer": "A"},
+                            "task": "Object Classification",
+                            "is_defective": True,
+                            "is_latent_logical": True,
+                            "is_obj_task": True,
+                            "is_think": False,
+                            "target_1d": None,
+                            "ans_idx": -1,
+                            "gold_id": 20,
+                            "ans_token_id": 20,
+                        },
+                    ],
+                },
+                {
+                    "record": base_norm_rec,
+                    "need_teacher": True,
+                    "teacher_inputs": None,
+                    "qa_items": [
+                        {
+                            "inputs": {
+                                "input_ids": seq_think[:, :-4].clone(),
+                                "attention_mask": torch.ones_like(seq_think[:, :-4]),
+                                "image_grid_thw": grid_pair.clone(),
+                            },
+                            "mcq": {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"},
+                            "task": "Anomaly Detection",
+                            "is_defective": False,
+                            "is_latent_logical": False,
+                            "is_obj_task": False,
+                            "is_think": False,
+                            "target_1d": None,
+                            "ans_idx": -1,
+                            "gold_id": 20,
+                            "ans_token_id": 20,
+                        }
+                    ],
+                },
+            ]
+            args_mb = SimpleNamespace(
+                mode="flow",
+                grad_accum=2,
+                max_micro_tokens=4096,
+                null_eq_flow=True,
+                null_normal_flow=False,
+                stratified_fm=True,
+                lambda_kl=0.22,
+                lambda_prior_kl=0.0,
+                lambda_align=1.0,
+                lambda_ev=0.35,
+                lambda_gate=0.0,
+                lambda_null=0.0,
+                lambda_ortho=0.0,
+                lambda_disp=0.0,
+                universal_kl=True,
+                uniform_loss=True,
+                balance_ad_prior=False,
+                focal_gamma=0.0,
+                logit_adjust_tau=0.0,
+                logit_adjust_alpha=8.0,
+            )
+            letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+            t_cache = {}
+            stats_mb = backward_micro_batch(
+                wrapper=wrapper,
+                processor=mock_proc,
+                prepared_records=prep_records,
+                trainable_params=trainable,
+                letter_ids=letter_ids,
+                space_letter_ids=letter_ids,
+                pad_token_id=0,
+                args=args_mb,
+                dispersion_bank=RegisterDispersionBank(),
+                rng=rng,
+                device=torch.device("cpu"),
+                teacher_cache=t_cache,
+            )
+            self.assertGreater(stats_mb["qa_loss_sum"], 0.0)
+            self.assertGreaterEqual(stats_mb["kl_loss_sum"], 0.0)
+            self.assertEqual(stats_mb["total"]["Defect Classification"], 1)
+            self.assertEqual(stats_mb["total"]["Object Classification"], 1)
+            self.assertEqual(stats_mb["total"]["Anomaly Detection"], 1)
+            self.assertIn(ep0["id"], t_cache)
+            self.assertGreater(float(mod.velocity_net.vis_pos_proj.weight.grad.abs().sum().item()), 0.0)
+
+        # 4. Verify --grounded-flow CLI preset
+        old_argv = sys.argv
+        try:
+            sys.argv = ["flowreg_train.py", "flow", "--grounded-flow"]
+            parsed_gf = options()
+        finally:
+            sys.argv = old_argv
+        self.assertTrue(parsed_gf.pos2d)
+        self.assertTrue(parsed_gf.bidirectional_l0)
+        self.assertTrue(parsed_gf.mass_l0)
+        self.assertTrue(parsed_gf.grounded_think)
+        self.assertEqual(parsed_gf.saliency_topk, 64)
+        self.assertEqual(parsed_gf.teacher_mode, "register_aligned")
+        self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.22)
+        self.assertAlmostEqual(parsed_gf.think_prob, 0.50)
+        self.assertEqual(parsed_gf.val_think_images, 72)
+        self.assertEqual(parsed_gf.max_pixels, 1003520)
+        self.assertIn("-BiSNRMassL0-Pos2D-GThink-", str(parsed_gf.out))
 
 
 if __name__ == "__main__":

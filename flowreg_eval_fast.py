@@ -313,6 +313,8 @@ def collate_left_padded(items, pad_token_id):
         batch["pixel_values"] = torch.cat(pv_list, dim=0)
     if grid_list:
         batch["image_grid_thw"] = torch.cat(grid_list, dim=0)
+    if any(it["inputs"].get("_latent_op") is not None for it in items):
+        batch["_latent_ops"] = [it["inputs"].get("_latent_op") for it in items]
     return batch
 
 

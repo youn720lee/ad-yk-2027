@@ -232,6 +232,96 @@ def _normalized_2d_coords(n_tok, grid_hw=None, device=None):
     return torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)[:n_tok]
 
 
+def build_2d_fourier_features(coords_2d, num_bands=8):
+    """Encode 2D patch coordinates (u, v) in [-1, 1]^2 into [N, 2 + 4*num_bands] multiscale Fourier features."""
+    c = coords_2d.float()
+    if c.shape[0] == 0:
+        return torch.zeros((0, 2 + 4 * int(num_bands)), device=c.device, dtype=torch.float32)
+    exps = 0.5 * torch.arange(int(num_bands), device=c.device, dtype=torch.float32)
+    freqs = (2.0 ** exps) * math.pi  # [F]
+    ang_u = c[:, 0:1] * freqs.unsqueeze(0)
+    ang_v = c[:, 1:2] * freqs.unsqueeze(0)
+    return torch.cat([c, torch.sin(ang_u), torch.cos(ang_u), torch.sin(ang_v), torch.cos(ang_v)], dim=-1)
+
+
+def apply_latent_patch_perturbation(h0, visual_roles, span_grids=None, latent_ops=None):
+    """Seam-free post-ViT 2D patch-grid compositional perturbation (omission / duplication / misplacement).
+
+    Operates directly on Layer-0 visual token embeddings `h0` (never pixels!), producing zero CutPaste
+    edge artifacts while exposing consistent structural/count anomalies to both FlowReg and Layers 0..35.
+    """
+    if latent_ops is None or visual_roles is None or not any(op is not None for op in latent_ops):
+        return h0
+    bsz = h0.shape[0]
+    dim = h0.shape[-1]
+    out = h0.clone()
+    for b in range(min(bsz, len(latent_ops))):
+        spec = latent_ops[b]
+        if not spec:
+            continue
+        q_idx = (visual_roles[b] == 2).nonzero(as_tuple=False).squeeze(-1)
+        nq = int(q_idx.numel())
+        if nq < 9:
+            continue
+        g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
+        q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
+        if (
+            q_hw is not None
+            and len(q_hw) == 2
+            and int(q_hw[0]) >= 3
+            and int(q_hw[1]) >= 3
+            and int(q_hw[0]) * int(q_hw[1]) == nq
+        ):
+            gh, gw = int(q_hw[0]), int(q_hw[1])
+        else:
+            gh = max(3, int(round(math.sqrt(nq))))
+            gw = max(3, nq // gh)
+        usable = gh * gw
+        if usable > nq or gh < 3 or gw < 3:
+            continue
+
+        hq_flat = h0[b, q_idx[:usable]].clone()
+        grid = hq_flat.view(gh, gw, dim)
+
+        def _box_to_rc(box_1000, bh_force=None, bw_force=None):
+            x1, y1, x2, y2 = [float(v) for v in box_1000]
+            c1 = min(gw - 1, max(0, int(round(x1 * gw / 1000.0))))
+            r1 = min(gh - 1, max(0, int(round(y1 * gh / 1000.0))))
+            if bh_force is not None and bw_force is not None:
+                bh, bw = min(gh, max(1, int(bh_force))), min(gw, max(1, int(bw_force)))
+            else:
+                c2_raw = min(gw, max(c1 + 1, int(round(x2 * gw / 1000.0))))
+                r2_raw = min(gh, max(r1 + 1, int(round(y2 * gh / 1000.0))))
+                bw = min(max(1, gw // 2), max(1, c2_raw - c1))
+                bh = min(max(1, gh // 2), max(1, r2_raw - r1))
+            r1 = min(max(0, r1), gh - bh)
+            c1 = min(max(0, c1), gw - bw)
+            return r1, r1 + bh, c1, c1 + bw
+
+        op_kind = str(spec.get("op", "omission"))
+        dr1, dr2, dc1, dc2 = _box_to_rc(spec["dst_box"])
+        bh, bw = dr2 - dr1, dc2 - dc1
+        sr1, sr2, sc1, sc2 = _box_to_rc(spec["src_box"], bh_force=bh, bw_force=bw)
+
+        if op_kind == "omission":
+            # Replace foreground component block with clean background tokens from the same real image
+            bg_block = h0[b, q_idx[:usable]].view(gh, gw, dim)[sr1:sr2, sc1:sc2].clone()
+            grid[dr1:dr2, dc1:dc2] = bg_block
+        elif op_kind == "duplication":
+            # Duplicate a clean foreground component block onto another region (triggers MassL0 excess)
+            fg_block = h0[b, q_idx[:usable]].view(gh, gw, dim)[sr1:sr2, sc1:sc2].clone()
+            grid[dr1:dr2, dc1:dc2] = fg_block
+        elif op_kind == "misplacement":
+            # Swap two blocks inside the query grid (preserves appearance while violating spatial layout)
+            src_blk = h0[b, q_idx[:usable]].view(gh, gw, dim)[sr1:sr2, sc1:sc2].clone()
+            dst_blk = h0[b, q_idx[:usable]].view(gh, gw, dim)[dr1:dr2, dc1:dc2].clone()
+            grid[dr1:dr2, dc1:dc2] = src_blk
+            grid[sr1:sr2, sc1:sc2] = dst_blk
+
+        out[b, q_idx[:usable]] = grid.reshape(usable, dim)
+    return out
+
+
 def _resolve_span_grid_hw(thw_row, n_tok):
     """Infer exact merged LLM visual token (H, W) grid from Qwen3-VL image_grid_thw = [T, H_g, W_g]."""
     if thw_row is None or int(n_tok) <= 0:
@@ -439,6 +529,9 @@ class CrossImageComparisonBlock(nn.Module):
                     attn_rq = torch.softmax(logits_rq, dim=-1)
                     mass_q = torch.tanh((float(nq) / float(max(1, nr))) * attn_rq.sum(dim=1).transpose(0, 1) - 1.0)
                     out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q, mass_q.abs()], dim=-1))
+                    # Expose mass excess/deficit to Top-K Dual-Focus register mask even when textures match
+                    sal[b, r_idx] = sal[b, r_idx] + 0.5 * mass_r.detach().abs().mean(dim=-1)
+                    sal[b, q_idx] = sal[b, q_idx] + 0.5 * mass_q.detach().abs().mean(dim=-1)
                 continue
 
             g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
@@ -558,6 +651,7 @@ class RegisterVelocityNet(nn.Module):
         spatial_l0=False,
         robust_snr_l0=False,
         mass_l0=False,
+        pos2d=False,
         prompt_cross_attn=False,
         saliency_topk=0,
     ):
@@ -576,6 +670,8 @@ class RegisterVelocityNet(nn.Module):
         self.spatial_l0 = bool(spatial_l0)
         self.robust_snr_l0 = bool(robust_snr_l0)
         self.mass_l0 = bool(mass_l0)
+        self.pos2d = bool(pos2d)
+        self.pos2d_bands = 8
         self.saliency_topk = max(0, int(saliency_topk))
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
@@ -612,6 +708,11 @@ class RegisterVelocityNet(nn.Module):
         # Visual role embedding: 0=unused/generic, 1=normal reference image, 2=query image
         self.vis_role_emb = nn.Embedding(3, flow_dim)
         nn.init.zeros_(self.vis_role_emb.weight)
+        if self.pos2d:
+            self.vis_pos_proj = nn.Linear(2 + 4 * self.pos2d_bands, flow_dim, bias=False)
+            nn.init.normal_(self.vis_pos_proj.weight, mean=0.0, std=0.02)
+        else:
+            self.vis_pos_proj = None
 
         self.time_mlp = nn.Sequential(
             nn.Linear(flow_dim, flow_dim),
@@ -658,6 +759,31 @@ class RegisterVelocityNet(nn.Module):
         v = self.vis_in(h_vis.float())
         if vis_roles is not None:
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
+        if self.pos2d and self.vis_pos_proj is not None:
+            bsz, max_v, _ = v.shape
+            valid = vis_mask if vis_mask is not None else torch.ones((bsz, max_v), device=v.device, dtype=torch.bool)
+            pos_rows = []
+            for b in range(bsz):
+                row_pos = torch.zeros((max_v, self.flow_dim), device=v.device, dtype=torch.float32)
+                g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
+                r_hw = g_info.get("ref") if isinstance(g_info, dict) else None
+                q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
+                if vis_roles is not None:
+                    r_idx = ((vis_roles[b] == 1) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
+                    q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
+                    if r_idx.numel() > 0:
+                        pr = _normalized_2d_coords(r_idx.numel(), grid_hw=r_hw, device=v.device)
+                        row_pos[r_idx] = self.vis_pos_proj(build_2d_fourier_features(pr, self.pos2d_bands))
+                    if q_idx.numel() > 0:
+                        pq = _normalized_2d_coords(q_idx.numel(), grid_hw=q_hw, device=v.device)
+                        row_pos[q_idx] = self.vis_pos_proj(build_2d_fourier_features(pq, self.pos2d_bands))
+                else:
+                    v_idx = valid[b].nonzero(as_tuple=False).squeeze(-1)
+                    if v_idx.numel() > 0:
+                        pv = _normalized_2d_coords(v_idx.numel(), grid_hw=q_hw, device=v.device)
+                        row_pos[v_idx] = self.vis_pos_proj(build_2d_fourier_features(pv, self.pos2d_bands))
+                pos_rows.append(row_pos)
+            v = v + torch.stack(pos_rows, dim=0)
         sal = None
         if self.use_l0_comparison and self.l0_compare is not None and h_vis_l0 is not None:
             delta_l0, sal = self.l0_compare.forward_with_saliency(
@@ -744,11 +870,12 @@ class RegisterVelocityNet(nn.Module):
         vis_mask=None,
         q_summary=None,
         h_vis_l0=None,
+        span_grids=None,
         q_tokens=None,
         q_mask=None,
     ):
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
+            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
         )
         prompt_encoded = self.encode_question_tokens(q_tokens)
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
@@ -1615,6 +1742,7 @@ class FlowRegModule(nn.Module):
         spatial_l0=False,
         robust_snr_l0=False,
         mass_l0=False,
+        pos2d=False,
         max_transport_ratio=0.0,
         query_readout=False,
         prompt_cross_attn=False,
@@ -1650,6 +1778,7 @@ class FlowRegModule(nn.Module):
             spatial_l0=bool(spatial_l0),
             robust_snr_l0=bool(robust_snr_l0),
             mass_l0=bool(mass_l0),
+            pos2d=bool(pos2d),
             max_transport_ratio=max(0.0, float(max_transport_ratio)),
             query_readout=bool(query_readout),
             prompt_cross_attn=bool(prompt_cross_attn),
@@ -1680,6 +1809,7 @@ class FlowRegModule(nn.Module):
                 spatial_l0=spatial_l0,
                 robust_snr_l0=robust_snr_l0,
                 mass_l0=mass_l0,
+                pos2d=pos2d,
                 prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
             )
@@ -1710,6 +1840,7 @@ class FlowRegModule(nn.Module):
         cfg.setdefault("spatial_l0", False)
         cfg.setdefault("robust_snr_l0", False)
         cfg.setdefault("mass_l0", False)
+        cfg.setdefault("pos2d", False)
         cfg.setdefault("max_transport_ratio", 0.0)
         cfg.setdefault("query_readout", False)
         if "option_cross_attn" in cfg and "prompt_cross_attn" not in cfg:
@@ -1816,8 +1947,79 @@ def build_teacher_inputs(
     """Construct Privileged Self-Teacher inputs whose final K tokens define x_1^(l)."""
     from PIL import Image
 
-    if teacher_mode not in ("visual_semantic", "visual_only"):
+    if teacher_mode not in ("register_aligned", "visual_semantic", "visual_only"):
         raise ValueError(f"Unsupported teacher_mode: {teacher_mode}")
+
+    if teacher_mode == "register_aligned":
+        # Position-Aligned Register Teacher: places privileged zoomed view & spatial/regime cue BEFORE the
+        # full inspection image, then places exact K register tokens immediately after `<|vision_end|>`
+        # (matching Student's syntactic & M-RoPE register slot 1-to-1 with zero BPE subword interpolation!).
+        images = []
+        content = []
+        rich_ev = str(record.get("rich_evidence") or "").strip()
+        cue_txt = rich_ev if rich_ev else concise_summary(record)
+        bbox_n = record.get("bbox_norm")
+        loc_txt = str(record.get("location") or "").strip()
+        if record.get("defective"):
+            if record.get("zoom_crop") is not None and record.get("anomaly_regime") != "logical":
+                images.append(load_zoom_crop(record["image"], record.get("zoom_crop")))
+                content.append({"type": "text", "text": "Privileged zoomed anomaly view:"})
+                content.append({"type": "image"})
+            box_prefix = ""
+            if isinstance(bbox_n, (list, tuple)) and len(bbox_n) == 4:
+                b4 = [int(round(float(v))) for v in bbox_n]
+                box_prefix = f"Box: [{b4[0]}, {b4[1]}, {b4[2]}, {b4[3]}]" + (f" ({loc_txt}). " if loc_txt else ". ")
+            elif loc_txt:
+                box_prefix = f"Region: {loc_txt}. "
+            content.append({"type": "text", "text": f"Grounded inspection cue: {box_prefix}{cue_txt}"})
+        else:
+            content.append({"type": "text", "text": f"Grounded inspection cue: Box: none. {cue_txt}"})
+
+        if record.get("ref") is not None:
+            with Image.open(record["ref"]) as ref_im:
+                images.append(ref_im.convert("RGB"))
+            content.append({"type": "text", "text": "Inspect the product using this normal reference image."})
+            content.append({"type": "image"})
+
+        with Image.open(record["image"]) as q_im:
+            images.append(q_im.convert("RGB"))
+        content.append({"type": "text", "text": "Here is the product image to inspect."})
+        content.append({"type": "image"})
+
+        prompt = processor.apply_chat_template(
+            [{"role": "user", "content": content}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        raw_inp = processor(text=[prompt], images=images, return_tensors="pt")
+        inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in raw_inp.items()}
+
+        # Slice immediately after the last `<|vision_end|>` (the Full Query Image!) and append exact K registers
+        ve_id = getattr(processor.tokenizer, "convert_tokens_to_ids", lambda _t: None)("<|vision_end|>")
+        ids_1d = inputs["input_ids"][0]
+        if isinstance(ve_id, int) and ve_id >= 0:
+            ve_hits = (ids_1d == ve_id).nonzero(as_tuple=False)
+            if ve_hits.numel() > 0:
+                cut = int(ve_hits[-1].item()) + 1
+                inputs["input_ids"] = inputs["input_ids"][:, :cut]
+                if "attention_mask" in inputs:
+                    inputs["attention_mask"] = inputs["attention_mask"][:, :cut]
+                for key in ("mm_token_type_ids", "token_type_ids"):
+                    if key in inputs:
+                        inputs[key] = inputs[key][:, :cut]
+
+        k_reg = int(num_registers)
+        reg_tail = torch.full((1, k_reg), int(pad_token_id), dtype=inputs["input_ids"].dtype, device=device)
+        inputs["input_ids"] = torch.cat([inputs["input_ids"], reg_tail], dim=1)
+        inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(reg_tail)], dim=1)
+        for key in ("mm_token_type_ids", "token_type_ids"):
+            if key in inputs:
+                inputs[key] = torch.cat([inputs[key], inputs[key].new_zeros(reg_tail.shape)], dim=1)
+        inputs.pop("position_ids", None)
+        inputs["_evidence_span_len"] = k_reg
+        if record.get("_latent_op") is not None:
+            inputs["_latent_op"] = record["_latent_op"]
+        return inputs
 
     images = []
     content = []
@@ -1828,7 +2030,7 @@ def build_teacher_inputs(
         content.append({"type": "image"})
 
     if record.get("defective"):
-        if include_full_query:
+        if include_full_query and record.get("zoom_crop") is not None:
             images.append(load_zoom_crop(record["image"], zoom_crop=None, min_edge=384, max_edge=768))
             content.append({"type": "text", "text": "Full inspection product image:"})
             content.append({"type": "image"})
@@ -1878,6 +2080,8 @@ def build_teacher_inputs(
             inputs[key] = torch.cat([inputs[key], inputs[key].new_zeros(tail_tensor.shape)], dim=1)
     inputs.pop("position_ids", None)
     inputs["_evidence_span_len"] = int(evidence_span_len)
+    if record.get("_latent_op") is not None:
+        inputs["_latent_op"] = record["_latent_op"]
     return inputs
 
 
@@ -1960,13 +2164,26 @@ class FlowRegWrapper(nn.Module):
 
     def _l0_pre_hook(self, _module, args, kwargs):
         ctx = self._active_ctx
-        if ctx is None or ctx.get("_prefill_done", False) or ctx.get("capture_last_k"):
+        if ctx is None or ctx.get("_prefill_done", False):
             return
         h0 = args[0] if args else kwargs.get("hidden_states")
         if h0 is None or h0.shape[1] <= 1:
             return
-        h_vis_l0, _, _ = _extract_visual_context(h0.detach(), ctx["visual_roles"])
-        ctx["h_vis_l0"] = h_vis_l0
+        latent_ops = ctx.get("latent_ops")
+        has_ops = bool(latent_ops) and any(op is not None for op in latent_ops)
+        if has_ops and ctx.get("visual_roles") is not None:
+            h0 = apply_latent_patch_perturbation(
+                h0, ctx["visual_roles"], span_grids=ctx.get("span_grids"), latent_ops=latent_ops
+            )
+        if not ctx.get("capture_last_k"):
+            h_vis_l0, _, _ = _extract_visual_context(h0.detach(), ctx["visual_roles"])
+            ctx["h_vis_l0"] = h_vis_l0
+        if has_ops:
+            if args:
+                return (h0, *args[1:]), kwargs
+            new_kw = dict(kwargs)
+            new_kw["hidden_states"] = h0
+            return args, new_kw
 
     def _layer_hook(self, _module, _args, output):
         ctx = self._active_ctx
@@ -2185,7 +2402,11 @@ class FlowRegWrapper(nn.Module):
         self._active_ctx = ctx
         h_emb = self.embed_module.register_forward_hook(self._embed_hook)
         h_l0 = None
-        if self.flowreg.config.get("use_l0_comparison", False) and not ctx.get("capture_last_k"):
+        need_l0 = (
+            (self.flowreg.config.get("use_l0_comparison", False) and not ctx.get("capture_last_k"))
+            or bool(ctx.get("latent_ops") and any(op is not None for op in ctx["latent_ops"]))
+        )
+        if need_l0:
             h_l0 = self.layers[0].register_forward_pre_hook(self._l0_pre_hook, with_kwargs=True)
         h_lay = self.layers[layer_idx].register_forward_hook(self._layer_hook)
         try:
@@ -2203,7 +2424,20 @@ class FlowRegWrapper(nn.Module):
         k = self.flowreg.config["num_registers"]
         t_inp = dict(teacher_inputs)
         span_len = int(t_inp.pop("_evidence_span_len", k))
+        lat_op = t_inp.pop("_latent_op", None)
         ctx = dict(capture_last_k=max(1, span_len), use_trainable_embeds=False)
+        if lat_op is not None:
+            _, roles = locate_visual_spans(
+                t_inp["input_ids"][0], self.vision_start_id, self.vision_end_id, self.image_token_id
+            )
+            n_q = sum(1 for r in roles if r == 2)
+            grid_thw = t_inp.get("image_grid_thw")
+            q_hw = None
+            if torch.is_tensor(grid_thw) and grid_thw.ndim == 2 and grid_thw.shape[0] >= 1:
+                q_hw = _resolve_span_grid_hw(grid_thw[-1], n_q)
+            ctx["visual_roles"] = torch.tensor([roles], dtype=torch.long, device=t_inp["input_ids"].device)
+            ctx["span_grids"] = [{"ref": None, "qry": q_hw}]
+            ctx["latent_ops"] = [lat_op]
         was_training = self.base_model.training
         self.base_model.eval()
         try:
@@ -2239,8 +2473,13 @@ class FlowRegWrapper(nn.Module):
         **forward_kwargs,
     ):
         """Insert K registers, run forward with mid-layer hook, and return (outputs, diagnostics)."""
+        inputs_clean = dict(inputs)
+        latent_ops = inputs_clean.pop("_latent_ops", None)
+        single_op = inputs_clean.pop("_latent_op", None)
+        if latent_ops is None and single_op is not None:
+            latent_ops = [single_op]
         new_inputs, meta = insert_register_tokens(
-            inputs,
+            inputs_clean,
             self._placeholder_ids(),
             self.vision_start_id,
             self.vision_end_id,
@@ -2253,6 +2492,7 @@ class FlowRegWrapper(nn.Module):
             reg_slices=meta["reg_slices"],
             visual_roles=meta["visual_roles"],
             span_grids=meta["span_grids"],
+            latent_ops=latent_ops,
             attention_mask=new_inputs["attention_mask"],
             target_lengths=target_lengths,
             mode=effective_mode,
@@ -2287,8 +2527,13 @@ class FlowRegWrapper(nn.Module):
     @torch.inference_mode()
     def generate(self, override_registers=None, skip_velocity=False, **inputs):
         """Drop-in replacement for Qwen3VLForConditionalGeneration.generate() (speculative-decoding safe)."""
+        inputs_clean = dict(inputs)
+        latent_ops = inputs_clean.pop("_latent_ops", None)
+        single_op = inputs_clean.pop("_latent_op", None)
+        if latent_ops is None and single_op is not None:
+            latent_ops = [single_op]
         new_inputs, meta = insert_register_tokens(
-            inputs,
+            inputs_clean,
             self._placeholder_ids(),
             self.vision_start_id,
             self.vision_end_id,
@@ -2298,6 +2543,7 @@ class FlowRegWrapper(nn.Module):
             reg_slices=meta["reg_slices"],
             visual_roles=meta["visual_roles"],
             span_grids=meta["span_grids"],
+            latent_ops=latent_ops,
             attention_mask=new_inputs["attention_mask"],
             mode=self.flowreg.config["mode"],
             use_trainable_embeds=self.flowreg.config["mode"] != "oracle",

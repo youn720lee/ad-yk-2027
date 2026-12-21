@@ -256,18 +256,223 @@ def encode_object_probe(processor, record, prompt_text, device):
     ).to(device)
 
 
-def build_thinking_rationale(record, task):
-    """Select concise grounded <think> evidence matched to defect vs intact-object task."""
+def _concise_first_clause(text, max_words=22):
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    first = re.split(r"(?<=[.!?])\s+", raw, maxsplit=1)[0].strip().rstrip(".")
+    words = first.split()
+    if len(words) > int(max_words):
+        first = " ".join(words[: int(max_words)])
+    return first + "."
+
+
+def build_thinking_rationale(record, task, mcq=None, grounded=False):
+    """Select concise grounded <think> evidence matched to defect vs intact-object task.
+
+    When ``grounded=True`` and ``mcq`` is provided, builds the compact (~35-token) Spatially-Grounded
+    Deductive format: ``Box: [x1, y1, x2, y2] (loc) | none | global. Cue: ... Verdict: (X) <option>.``
+    """
+    prod = str(record.get("category") or "product").replace("_", " ")
+    if not grounded or mcq is None:
+        if task in ("Object Analysis", "Object Classification"):
+            if (not record.get("defective")) and record.get("rich_evidence"):
+                return str(record["rich_evidence"]).strip()
+            return f"Focusing on the intact overall attributes and structure of the {prod} rather than any localized anomaly."
+        ev = str(record.get("rich_evidence") or "").strip()
+        return ev if ev else concise_summary(record)
+
+    ans = str(mcq.get("answer") or "").strip().upper()
+    opts = mcq.get("options") or {}
+    gold_txt = _concise_first_clause(opts.get(ans, ans), max_words=14).rstrip(".")
+
     if task in ("Object Analysis", "Object Classification"):
-        if (not record.get("defective")) and record.get("rich_evidence"):
-            return str(record["rich_evidence"]).strip()
-        prod = str(record.get("category") or "product").replace("_", " ")
-        return f"Focusing on the intact overall attributes and structure of the {prod} rather than any localized anomaly."
-    ev = str(record.get("rich_evidence") or "").strip()
-    return ev if ev else concise_summary(record)
+        return f"Box: global. Cue: intact overall structure and attributes of the {prod}. Verdict: ({ans}) {gold_txt}."
+
+    if not record.get("defective"):
+        return (
+            f"Box: none. Cue: all components, layout, and surfaces match the normal reference. "
+            f"Verdict: ({ans}) {gold_txt}."
+        )
+
+    bbox_n = record.get("bbox_norm")
+    loc = str(record.get("location") or "").strip()
+    if isinstance(bbox_n, (list, tuple)) and len(bbox_n) == 4:
+        b4 = [max(0, min(1000, int(round(float(v))))) for v in bbox_n]
+        box_str = f"[{b4[0]}, {b4[1]}, {b4[2]}, {b4[3]}]" + (f" ({loc})" if loc else "")
+    elif loc:
+        box_str = f"({loc})"
+    else:
+        box_str = "detected"
+
+    ev_raw = str(record.get("rich_evidence") or "").strip()
+    cue = _concise_first_clause(ev_raw if ev_raw else concise_summary(record), max_words=22)
+    return f"Box: {box_str}. Cue: {cue} Verdict: ({ans}) {gold_txt}."
 
 
-def encode_student_thinking(processor, record, mcq, device):
+_THUMB_FG_BG_CACHE = {}
+_LOGICAL_REGIONS = (
+    "top left", "top center", "top right",
+    "middle left", "center", "middle right",
+    "bottom left", "bottom center", "bottom right",
+)
+
+
+def _region_from_norm_box(box_1000):
+    cx = 0.5 * (float(box_1000[0]) + float(box_1000[2])) / 1000.0
+    cy = 0.5 * (float(box_1000[1]) + float(box_1000[3])) / 1000.0
+    col = min(2, max(0, int(3.0 * cx)))
+    row = min(2, max(0, int(3.0 * cy)))
+    return _LOGICAL_REGIONS[3 * row + col]
+
+
+def _estimate_fg_bg_norm_boxes(image_path):
+    """Fast (<0.2ms, cached) 24x24 thumbnail foreground vs background box finder on real normal images."""
+    key = str(image_path)
+    cached = _THUMB_FG_BG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    default_res = (
+        [[300, 300, 560, 560], [440, 280, 700, 540], [280, 440, 540, 700]],
+        [40, 40, 280, 280],
+    )
+    try:
+        import numpy as np
+        p = Path(key)
+        if not p.is_file():
+            _THUMB_FG_BG_CACHE[key] = default_res
+            return default_res
+        with Image.open(p) as im:
+            arr = np.asarray(im.convert("RGB").resize((24, 24), Image.Resampling.BILINEAR), dtype=np.float32)
+        border = np.concatenate([arr[0, :], arr[-1, :], arr[1:-1, 0], arr[1:-1, -1]], axis=0)
+        bg_mean = border.mean(axis=0)
+        dist = np.linalg.norm(arr - bg_mean[None, None, :], axis=-1)  # [24, 24]
+        if float(dist.max()) < 3.0:
+            _THUMB_FG_BG_CACHE[key] = default_res
+            return default_res
+
+        win = 6  # 25% of image width/height (~250 in [0, 1000])
+        scored = []
+        for r in range(0, 24 - win + 1, 2):
+            for c in range(0, 24 - win + 1, 2):
+                sc = float(dist[r : r + win, c : c + win].mean())
+                box = [
+                    int(round(c * 1000.0 / 24.0)),
+                    int(round(r * 1000.0 / 24.0)),
+                    int(round((c + win) * 1000.0 / 24.0)),
+                    int(round((r + win) * 1000.0 / 24.0)),
+                ]
+                scored.append((sc, box))
+        scored.sort(key=lambda x: x[0])
+        bg_box = scored[0][1]
+        fg_top = [b for _, b in scored[-6:]][::-1]
+        res = (fg_top if fg_top else default_res[0], bg_box)
+        _THUMB_FG_BG_CACHE[key] = res
+        return res
+    except Exception:
+        _THUMB_FG_BG_CACHE[key] = default_res
+        return default_res
+
+
+def _build_shuffled_mcq(task, question, gold_text, distractors, rng):
+    letters = ("A", "B", "C", "D") if len(distractors) == 3 else ("A", "B")
+    pool = [gold_text] + list(distractors[: len(letters) - 1])
+    rng.shuffle(pool)
+    opts = {k: v for k, v in zip(letters, pool)}
+    ans = next(k for k, v in opts.items() if v == gold_text)
+    return {"task": task, "question": question, "options": opts, "answer": ans}
+
+
+def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
+    """Create a zero-pixel-seam post-ViT latent compositional anomaly episode from a real paired normal record."""
+    fg_boxes, bg_box = _estimate_fg_bg_norm_boxes(record["image"])
+    op_kind = rng.choice(("omission", "duplication", "misplacement"))
+    if op_kind == "omission":
+        dst_box = list(rng.choice(fg_boxes))
+        src_box = list(bg_box)
+        dc_gold = rng.choice(("Logical anomaly", "Missing component", "Incomplete assembly"))
+        cue_noun = "missing structural component leaving an unexpected gap"
+    elif op_kind == "duplication":
+        src_box = list(fg_boxes[0])
+        # Place duplicated component on background or distinct region
+        alt_candidates = [b for b in ([bg_box] + fg_boxes[1:]) if abs(b[0] - src_box[0]) + abs(b[1] - src_box[1]) >= 220]
+        dst_box = list(rng.choice(alt_candidates)) if alt_candidates else [1000 - src_box[2], 1000 - src_box[3], 1000 - src_box[0], 1000 - src_box[1]]
+        dc_gold = rng.choice(("Logical anomaly", "Extra component", "Logical defect"))
+        cue_noun = "duplicated extra component violating expected part count"
+    else:
+        src_box = list(fg_boxes[0])
+        far = [b for b in fg_boxes[1:] if abs(b[0] - src_box[0]) + abs(b[1] - src_box[1]) >= 200]
+        dst_box = list(rng.choice(far)) if far else list(bg_box)
+        dc_gold = rng.choice(("Logical anomaly", "Misalignment", "Structural defect"))
+        cue_noun = "misplaced component shifted from its normal reference layout"
+
+    loc = _region_from_norm_box(dst_box)
+    rich_ev = (
+        f"Compared with the normal reference, the {loc} region exhibits a {cue_noun} "
+        f"while local surface finish remains free of scratches or stains."
+    )
+
+    ad_mcq = _build_shuffled_mcq(
+        "Anomaly Detection",
+        rng.choice((
+            "Is there any defect in the object?",
+            "Is there any visible manufacturing or assembly defect in the inspection image?",
+        )),
+        "Yes.",
+        ["No."],
+        rng,
+    )
+    alt_locs = rng.sample([r for r in _LOGICAL_REGIONS if r != loc], 3)
+    dl_mcq = _build_shuffled_mcq(
+        "Defect Localization",
+        "There is a defect in the object. Where is the defect?",
+        loc.capitalize(),
+        [r.capitalize() for r in alt_locs],
+        rng,
+    )
+    phys_distractors = rng.sample(
+        ["Physical defect", "Scratch", "Crack", "Surface contamination", "Discoloration", "Peeling"],
+        3,
+    )
+    dc_mcq = _build_shuffled_mcq(
+        "Defect Classification",
+        "There is a defect in the object. What is the type of the defect?",
+        dc_gold,
+        phys_distractors,
+        rng,
+    )
+    dd_mcq = _build_shuffled_mcq(
+        "Defect Description",
+        "How does the anomaly appear on the inspected object compared with the normal reference?",
+        f"A {cue_noun} in the {loc} region with intact surface texture",
+        [
+            f"A fine linear surface scratch across the {alt_locs[0]} region",
+            f"A dark circular contamination stain in the {alt_locs[1]} region",
+            f"A jagged surface crack with chipped coating in the {alt_locs[2]} region",
+        ],
+        rng,
+    )
+    kept_obj_mcqs = [
+        m for m in record.get("mcqs", ()) if m.get("task") in ("Object Analysis", "Object Classification")
+    ][:1]
+
+    ep = dict(record)
+    base_id = str(record.get("id") or record["image"])
+    ep["id"] = f"{base_id}::latlog_{episode_tag}"
+    ep["defective"] = True
+    ep["anomaly_regime"] = "logical"
+    ep["is_latent_logical"] = True
+    ep["defect_type"] = dc_gold.lower()
+    ep["bbox_norm"] = dst_box
+    ep["location"] = loc
+    ep["zoom_crop"] = None
+    ep["rich_evidence"] = rich_ev
+    ep["_latent_op"] = {"op": op_kind, "dst_box": dst_box, "src_box": src_box}
+    ep["mcqs"] = [ad_mcq, dl_mcq, dc_mcq, dd_mcq] + kept_obj_mcqs
+    return ep
+
+
+def encode_student_thinking(processor, record, mcq, device, grounded=False):
     """Build teacher-forced <think>evidence</think>\\nAnswer: X + EOS inputs with exact answer index."""
     chat = build_student_chat(
         record["image"], record.get("ref"), mcq["question"], mcq["options"], thinking=True
@@ -277,7 +482,7 @@ def encode_student_thinking(processor, record, mcq, device):
     )
     prompt_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in raw_prompt.items()}
 
-    rationale = build_thinking_rationale(record, mcq["task"])
+    rationale = build_thinking_rationale(record, mcq["task"], mcq=mcq, grounded=grounded)
     ans_letter = str(mcq["answer"]).strip().upper()
     full_target_str = f"<think>{rationale}</think>\nAnswer: {ans_letter}"
     full_ids = processor.tokenizer.encode(full_target_str, add_special_tokens=False)
@@ -365,6 +570,7 @@ def preprocess_record_mcqs(
     use_think_flags=None,
     allow_prefix_cache=True,
     for_generation=False,
+    grounded_think=False,
 ):
     """Single-pass per-image CPU preprocessing for all MCQs of one record (paired or VISION).
 
@@ -458,7 +664,7 @@ def preprocess_record_mcqs(
         gold_id = int(letter_ids[mcq["answer"]]) if (letter_ids is not None and mcq["answer"] in letter_ids) else -1
 
         if is_think and not for_generation:
-            rationale = build_thinking_rationale(record, task)
+            rationale = build_thinking_rationale(record, task, mcq=mcq, grounded=grounded_think)
             ans_letter = str(mcq["answer"]).strip().upper()
             full_target_str = f"<think>{rationale}</think>\nAnswer: {ans_letter}"
             full_ids = processor.tokenizer.encode(full_target_str, add_special_tokens=False)
@@ -473,6 +679,8 @@ def preprocess_record_mcqs(
                 if key in inp:
                     inp[key] = torch.cat([inp[key], inp[key].new_zeros(target_t.shape)], dim=1)
             target_1d = target_t[0]
+        if record.get("_latent_op") is not None:
+            inp["_latent_op"] = record["_latent_op"]
 
         prior_inp = encode_text_only_mcq(processor, mcq) if not for_generation else None
         items.append({
@@ -483,6 +691,7 @@ def preprocess_record_mcqs(
             "is_obj_task": task in ("Object Analysis", "Object Classification"),
             "is_defective": is_defective,
             "is_logical": record.get("anomaly_regime") == "logical",
+            "is_latent_logical": bool(record.get("is_latent_logical", False)),
             "is_think": bool(is_think),
             "gold_id": gold_id,
             "target_1d": target_1d,
@@ -493,7 +702,7 @@ def preprocess_record_mcqs(
     return items
 
 
-def verify_train_prefix_bit_exact(processor, sample_rows, letter_ids):
+def verify_train_prefix_bit_exact(processor, sample_rows, letter_ids, grounded_think=False):
     """Startup self-check verifying prefix reuse matches full apply_chat_template bit-for-bit."""
     checked = 0
     for rec in sample_rows:
@@ -502,9 +711,11 @@ def verify_train_prefix_bit_exact(processor, sample_rows, letter_ids):
         flags = [False, True] + [False] * (len(rec["mcqs"]) - 2)
         fast = preprocess_record_mcqs(
             processor, rec, letter_ids=letter_ids, use_think_flags=flags,
-            allow_prefix_cache=True, for_generation=False,
+            allow_prefix_cache=True, for_generation=False, grounded_think=grounded_think,
         )
-        slow_inp, slow_tgt, slow_ans = encode_student_thinking(processor, rec, rec["mcqs"][1], device="cpu")
+        slow_inp, slow_tgt, slow_ans = encode_student_thinking(
+            processor, rec, rec["mcqs"][1], device="cpu", grounded=grounded_think
+        )
         fast_inp = fast[1]["inputs"]
         for key in ("input_ids", "attention_mask", "pixel_values", "image_grid_thw"):
             if key not in fast_inp or key not in slow_inp or not torch.equal(fast_inp[key], slow_inp[key]):
@@ -549,6 +760,7 @@ def prepare_training_job(
     include_full_query=False,
     letter_ids=None,
     allow_prefix_cache=True,
+    grounded_think=False,
 ):
     """Worker entry point unpacking 6-tuple epoch job and preprocessing Teacher + Student MCQs on CPU."""
     rec, think_flags, need_t, build_t_inp, pres_prompt, cur_idx = job
@@ -573,6 +785,7 @@ def prepare_training_job(
         use_think_flags=think_flags,
         allow_prefix_cache=allow_prefix_cache,
         for_generation=False,
+        grounded_think=grounded_think,
     )
     return {
         "cursor": int(cur_idx),
@@ -710,7 +923,9 @@ def options():
     parser.add_argument("--flow-source", choices=SOURCES, default="bridge")
     parser.add_argument("--noise-sigma", type=float, default=0.35,
                         help="Bridge source noise scale (0.35 prevents x_t shortcut attenuation under NullEqFM)")
-    parser.add_argument("--teacher-mode", choices=("visual_semantic", "visual_only"), default="visual_semantic")
+    parser.add_argument("--teacher-mode", choices=("register_aligned", "visual_semantic", "visual_only"), default="visual_semantic")
+    parser.add_argument("--grounded-flow", action="store_true", default=False,
+                        help="Unified 3-Pillar FlowReg preset: 2D Fourier pos + BiSNR+MassL0 + Dual-Focus(top64) + Register-Aligned Teacher + Seam-Free Latent Logical + Box-Grounded <think>")
 
     # Universal task-agnostic & class-agnostic FlowReg architecture switches
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
@@ -729,6 +944,14 @@ def options():
     parser.add_argument("--mass-l0", dest="mass_l0", action="store_true", default=False,
                         help="Viewpoint-invariant L0 attention mass-conservation heads for missing/extra component counts")
     parser.add_argument("--no-mass-l0", dest="mass_l0", action="store_false")
+    parser.add_argument("--pos2d", dest="pos2d", action="store_true", default=False,
+                        help="Inject 2D multiscale Fourier patch coordinates (u, v) into Layer-4 RegisterVelocityNet")
+    parser.add_argument("--no-pos2d", dest="pos2d", action="store_false")
+    parser.add_argument("--grounded-think", dest="grounded_think", action="store_true", default=False,
+                        help="Compact ~35-token Box + Cue + Verdict <think> deductive format")
+    parser.add_argument("--no-grounded-think", dest="grounded_think", action="store_false")
+    parser.add_argument("--latent-logical-prob", type=float, default=0.0,
+                        help="Fraction of paired normal training episodes converted to seam-free post-ViT latent count/missing anomalies")
     parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=False,
                         help="Optional 2D coordinate L0 term (default False to preserve 3D viewpoint rotation invariance)")
     parser.add_argument("--no-spatial-l0", dest="spatial_l0", action="store_false")
@@ -895,6 +1118,9 @@ def options():
         args.null_eq_flow = False
         args.bidirectional_l0 = False
         args.mass_l0 = False
+        args.pos2d = False
+        args.grounded_think = False
+        args.latent_logical_prob = 0.0
         args.spatial_l0 = False
         args.query_readout = False
         args.multi_scale_teacher = False
@@ -913,6 +1139,21 @@ def options():
         args.focal_gamma = 0.0
         args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
+    elif args.grounded_flow:
+        # Unified 3-Pillar FlowReg (Continuous Perception in Flow + Grounded Deduction in <think>)
+        args.use_l0_comparison = True
+        args.robust_snr_l0 = True
+        args.bidirectional_l0 = True
+        args.mass_l0 = True
+        args.pos2d = True
+        args.saliency_topk = 64
+        args.teacher_mode = "register_aligned"
+        args.grounded_think = True
+        args.latent_logical_prob = 0.22
+        args.think_prob = 0.50
+        args.val_think_images = 72
+        args.lambda_kl = 0.22
+        args.max_pixels = 1003520
 
     if args.prompt_cross_attn:
         args.condition_on_question = True
@@ -932,6 +1173,10 @@ def options():
                 tag += "-SNRL0"
             else:
                 tag += "-L0C"
+        if getattr(args, "pos2d", False):
+            tag += "-Pos2D"
+        if getattr(args, "grounded_think", False):
+            tag += "-GThink"
             if args.mass_l0 and not args.bidirectional_l0:
                 tag += "-MassL0"
         if args.null_eq_flow:
@@ -1473,7 +1718,10 @@ def backward_micro_batch(
                 return
 
         batch_cpu = collate_left_padded(sub_items, pad_token_id)
-        batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch_cpu.items()}
+        batch_gpu = {
+            k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+            for k, v in batch_cpu.items()
+        }
         prompt_seq_len = int(batch_gpu["input_ids"].shape[1])
         max_keep = max((int(it["target_1d"].shape[0]) + 1 if it["is_think"] else 1) for it in sub_items)
 
@@ -1506,7 +1754,7 @@ def backward_micro_batch(
         ad_def_weight = float(getattr(args, "_ad_def_weight", 1.0))
 
         kl_indices = (
-            list(range(len(sub_items)))
+            [b for b, it in enumerate(sub_items) if (not it.get("is_latent_logical", False) or it["is_obj_task"])]
             if (universal_kl and lam_kl > 0.0)
             else ([b for b, it in enumerate(sub_items) if it["is_obj_task"]] if lam_kl > 0.0 else [])
         )
@@ -1526,12 +1774,17 @@ def backward_micro_batch(
             base_oa_logits = None
             if kl_indices:
                 if len(kl_indices) == len(sub_items):
+                    raw_base_gpu = {k: v for k, v in batch_gpu.items() if not k.startswith("_")}
                     with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
-                        base_oa_logits = wrapper.base_model(**batch_gpu, use_cache=False, logits_to_keep=max_keep).logits
+                        base_oa_logits = wrapper.base_model(**raw_base_gpu, use_cache=False, logits_to_keep=max_keep).logits
                 else:
                     oa_sub = [sub_items[b] for b in kl_indices]
                     oa_cpu = collate_left_padded(oa_sub, pad_token_id)
-                    oa_gpu = {k: v.to(device, non_blocking=True) for k, v in oa_cpu.items()}
+                    oa_gpu = {
+                        k: v.to(device, non_blocking=True)
+                        for k, v in oa_cpu.items()
+                        if not k.startswith("_") and torch.is_tensor(v)
+                    }
                     oa_keep = max((int(it["target_1d"].shape[0]) + 1 if it["is_think"] else 1) for it in oa_sub)
                     with torch.no_grad(), _base_no_adapter_ctx(wrapper.base_model):
                         base_oa_logits = wrapper.base_model(**oa_gpu, use_cache=False, logits_to_keep=oa_keep).logits
@@ -2019,7 +2272,9 @@ def run(args):
     pad_token_id = processor.tokenizer.pad_token_id
     if pad_token_id is None:
         pad_token_id = processor.tokenizer.eos_token_id
-    allow_prefix_cache = verify_train_prefix_bit_exact(processor, train_rows[:8], letter_ids)
+    allow_prefix_cache = verify_train_prefix_bit_exact(
+        processor, train_rows[:8], letter_ids, grounded_think=bool(args.grounded_think)
+    )
 
     with torch.no_grad():
         tok_t = torch.tensor([placeholder_id], dtype=torch.long, device=device)
@@ -2050,6 +2305,7 @@ def run(args):
             spatial_l0=args.spatial_l0,
             robust_snr_l0=args.robust_snr_l0,
             mass_l0=args.mass_l0,
+            pos2d=args.pos2d,
             max_transport_ratio=args.max_transport_ratio,
             query_readout=args.query_readout,
             prompt_cross_attn=args.prompt_cross_attn,
@@ -2120,10 +2376,11 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} | "
-        f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, spatial2d={args.spatial_l0}) | "
-        f"NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | MultiScaleR*={args.multi_scale_teacher} | "
-        f"think_prob={args.think_prob:.2f} | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (topk={args.saliency_topk}) | "
+        f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
+        f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
+        f"lat_logical={args.latent_logical_prob:.2f} | think={args.think_prob:.2f} (grounded={args.grounded_think}) | "
+        f"ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
     print(
@@ -2241,6 +2498,7 @@ def run(args):
             include_full_query=bool(args.multi_scale_teacher),
             letter_ids=letter_ids,
             allow_prefix_cache=allow_prefix_cache,
+            grounded_think=bool(args.grounded_think),
         )
 
     try:
@@ -2253,7 +2511,18 @@ def run(args):
             # prefetch is 100% deterministic across any --workers setting!
             epoch_jobs = []
             for cur_idx in range(cursor_begin, len(order)):
-                rec = train_rows[order[cur_idx]]
+                raw_rec = train_rows[order[cur_idx]]
+                if (
+                    args.latent_logical_prob > 0.0
+                    and (not raw_rec.get("defective"))
+                    and raw_rec.get("ref") is not None
+                    and (probe_rng.random() < args.latent_logical_prob)
+                ):
+                    rec = plan_seam_free_latent_episode(
+                        raw_rec, probe_rng, episode_tag=f"e{epoch}_i{cur_idx}"
+                    )
+                else:
+                    rec = raw_rec
                 rec_id = str(rec.get("id") or rec["image"])
                 think_flags = [
                     (args.think_prob > 0.0) and (probe_rng.random() < args.think_prob)

@@ -62,6 +62,7 @@ from flowreg_train import (
     format_val_block,
     lr_multiplier,
     normalize_option_concept,
+    plan_seam_free_latent_episode,
     preprocess_record_mcqs,
     save_checkpoint,
     verify_train_prefix_bit_exact,
@@ -124,14 +125,92 @@ def compute_option_gold_margin(logits_1d, valid_option_ids, gold_id, prior_offse
     return float(gold_val - float(torch.logsumexp(rival_t, dim=0).item()))
 
 
-def compute_counterfactual_reward(is_correct, margin_transported, margin_null, alpha_cf=0.35, tau_margin=1.5, format_bonus=0.0):
-    """Domain-general Counterfactual Visual-Gain Reward (zero task/class rules or bbox labels)."""
+_THINK_BOX_XYXY_RE = re.compile(
+    r"(?:Box\s*:\s*)?\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
+    re.IGNORECASE,
+)
+_THINK_BOX_NONE_RE = re.compile(r"Box\s*:\s*none\b", re.IGNORECASE)
+_THINK_BOX_GLOBAL_RE = re.compile(r"Box\s*:\s*global\b", re.IGNORECASE)
+
+
+def parse_think_box(raw_text):
+    """Extract spatial commitment (`('box', [x1,y1,x2,y2])`, `('none', None)`, `('global', None)`) from `<think>`."""
+    txt = str(raw_text or "")
+    m_th = _THINK_FORMAT_RE.match(txt)
+    body = m_th.group("think") if m_th else txt
+    if _THINK_BOX_NONE_RE.search(body):
+        return "none", None
+    if _THINK_BOX_GLOBAL_RE.search(body):
+        return "global", None
+    m_box = _THINK_BOX_XYXY_RE.search(body)
+    if m_box:
+        vals = [max(0.0, min(1000.0, float(m_box.group(k)))) for k in range(1, 5)]
+        x1, x2 = min(vals[0], vals[2]), max(vals[0], vals[2])
+        y1, y2 = min(vals[1], vals[3]), max(vals[1], vals[3])
+        return "box", [x1, y1, x2, y2]
+    return "missing", None
+
+
+def compute_box_iou_1000(box_a, box_b):
+    """Compute [0, 1000]-normalized 2D bounding-box IoU + smooth center proximity in [0, 1]."""
+    ax1, ay1, ax2, ay2 = [float(v) for v in box_a]
+    bx1, by1, bx2, by2 = [float(v) for v in box_b]
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    area_a = max(1.0, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1.0, (bx2 - bx1) * (by2 - by1))
+    union = max(1.0, area_a + area_b - inter)
+    iou = inter / union
+    acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+    dist = math.hypot(acx - bcx, acy - bcy)
+    prox = math.exp(-dist / 250.0)
+    return float(iou), float(0.65 * iou + 0.35 * prox)
+
+
+def compute_box_grounding_score(raw_text, record, task):
+    """Score `<think>` spatial commitment against GT `bbox_norm` / normal `Box: none` / object `Box: global`."""
+    if not isinstance(record, dict):
+        return 0.0
+    kind, pred_box = parse_think_box(raw_text)
+    if task in ("Object Analysis", "Object Classification"):
+        if kind in ("global", "none"):
+            return 1.0
+        return 0.0 if kind == "box" else 0.2
+    if not record.get("defective"):
+        return 1.0 if kind == "none" else 0.0
+    gt_box = record.get("bbox_norm")
+    if isinstance(gt_box, (list, tuple)) and len(gt_box) == 4:
+        if kind != "box" or pred_box is None:
+            return 0.0
+        _, shaped = compute_box_iou_1000(pred_box, gt_box)
+        return shaped
+    loc = str(record.get("location") or "").strip().lower()
+    if loc and kind != "none" and loc in str(raw_text or "").lower():
+        return 0.75
+    return 0.0
+
+
+def compute_counterfactual_reward(
+    is_correct,
+    margin_transported,
+    margin_null,
+    alpha_cf=0.35,
+    tau_margin=1.5,
+    format_bonus=0.0,
+    box_score=0.0,
+    lambda_box=0.0,
+):
+    """Answer-Gated Spatial-Counterfactual Coupled Reward (zero external SBERT reward models)."""
     acc = 1.0 if bool(is_correct) else 0.0
     gain = 0.0
     if float(alpha_cf) > 0.0:
         tau = max(1e-4, float(tau_margin))
         gain = float(alpha_cf) * math.tanh((float(margin_transported) - float(margin_null)) / tau)
-    return acc + float(format_bonus) + gain
+    coupled_box = (float(lambda_box) * float(box_score)) if (bool(is_correct) and float(lambda_box) > 0.0) else 0.0
+    return acc + coupled_box + float(format_bonus) + gain
 
 
 def standardize_group_advantages(rewards_list, eps=1e-6, flat_tol=1e-5):
@@ -305,6 +384,7 @@ def rollout_think_groups_batched(
     alpha_cf=0.35,
     tau_margin=1.5,
     format_bonus_weight=0.15,
+    lambda_box=0.0,
 ):
     """Batched multi-prompt `<think>` rollout: runs M*G autoregressive sequences in ONE B300 generate() call."""
     if not prepared_think_prompts:
@@ -320,6 +400,7 @@ def rollout_think_groups_batched(
                 max_new_tokens=max_new_tokens, think_temp=think_temp, sde_eta=sde_eta,
                 sde_decay=sde_decay, branch_steps=branch_steps, alpha_cf=alpha_cf,
                 tau_margin=tau_margin, format_bonus_weight=format_bonus_weight,
+                record=p0.get("record"), lambda_box=lambda_box,
             )
         ]
 
@@ -330,14 +411,18 @@ def rollout_think_groups_batched(
 
     # 1. Batched Null-Transport Direct margins + Batched Layer-4 Think context capture
     dir_batch_cpu = collate_left_padded([{"inputs": p["dir_inputs"]} for p in prepared_think_prompts], pad_token_id)
-    dir_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in dir_batch_cpu.items()}
+    dir_batch_gpu = {
+        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in dir_batch_cpu.items()
+    }
     null_out, _, _ = wrapper.forward_with_registers(
         dir_batch_gpu, skip_velocity=False, use_cache=False, logits_to_keep=1
     )
     null_logits_m = null_out.logits[:, -1, :].float()
 
     th_batch_cpu = collate_left_padded([{"inputs": p["think_inputs"]} for p in prepared_think_prompts], pad_token_id)
-    th_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in th_batch_cpu.items()}
+    th_batch_gpu = {
+        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in th_batch_cpu.items()
+    }
     _, th_ctx_m, _ = wrapper.forward_with_registers(
         th_batch_gpu, capture_l4_context=True, stop_at_l4=True, use_cache=False
     )
@@ -362,6 +447,7 @@ def rollout_think_groups_batched(
         )
         per_prompt_meta.append({
             "mcq": mcq,
+            "record": p.get("record"),
             "prior_offsets": p["prior_offsets"],
             "gold_letter": gold_letter,
             "gold_id": gold_id,
@@ -381,7 +467,9 @@ def rollout_think_groups_batched(
 
     r1_all = torch.cat(r1_chunks, dim=0)  # [M * G, K, D]
     rep_dir_cpu = collate_left_padded(rep_dir_items, pad_token_id)
-    rep_dir_gpu = {k: v.to(device, non_blocking=True) for k, v in rep_dir_cpu.items()}
+    rep_dir_gpu = {
+        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in rep_dir_cpu.items()
+    }
     dir_out_all, _, _ = wrapper.forward_with_registers(
         rep_dir_gpu, override_registers=r1_all, use_cache=False, logits_to_keep=1
     )
@@ -390,7 +478,9 @@ def rollout_think_groups_batched(
     # 3. Single Batched M*G `<think>` generate() call (with automatic OOM half-split fallback)
     def _gen_chunk(items_slice, r1_slice):
         b_cpu = collate_left_padded(items_slice, pad_token_id)
-        b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+        b_gpu = {
+            k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+        }
         p_len = int(b_gpu["input_ids"].shape[1])
         try:
             g_ids = wrapper.generate(
@@ -424,7 +514,7 @@ def rollout_think_groups_batched(
         base_idx = i * g_sz
         mcq = meta["mcq"]
         opts = mcq["options"]
-        rewards, comp_tensors, correct_flags, fmt_flags, cf_gains = [], [], [], [], []
+        rewards, comp_tensors, correct_flags, fmt_flags, cf_gains, box_scores = [], [], [], [], [], []
         gen_tok_count = 0
         for g in range(g_sz):
             flat_idx = base_idx + g
@@ -436,6 +526,7 @@ def rollout_think_groups_batched(
             pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
             is_ok = (pred_letter == meta["gold_letter"])
             fmt_ok = check_clean_thinking_format(raw_txt)
+            b_sc = compute_box_grounding_score(raw_txt, meta.get("record"), mcq["task"])
             m_g = compute_option_gold_margin(
                 dir_logits_all[flat_idx], meta["valid_ids"], meta["gold_id"], prior_offsets=meta["prior_offsets"]
             )
@@ -446,11 +537,14 @@ def rollout_think_groups_batched(
                 alpha_cf=alpha_cf,
                 tau_margin=tau_margin,
                 format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
+                box_score=b_sc,
+                lambda_box=lambda_box,
             )
             rewards.append(rew)
             correct_flags.append(int(is_ok))
             fmt_flags.append(int(fmt_ok))
             cf_gains.append(m_g - meta["m_null"])
+            box_scores.append(b_sc)
 
         advantages, is_flat = standardize_group_advantages(rewards)
         results.append({
@@ -467,6 +561,7 @@ def rollout_think_groups_batched(
             "is_flat": is_flat,
             "correct_mean": sum(correct_flags) / float(len(correct_flags)),
             "fmt_mean": sum(fmt_flags) / float(len(fmt_flags)),
+            "box_mean": sum(box_scores) / float(len(box_scores)),
             "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
             "gen_tokens": gen_tok_count,
             "transport_norm": meta["tnorm"],
@@ -601,7 +696,9 @@ def rollout_direct_groups_batched(
 
     # 1. Single batched Deterministic-ODE Baseline + Layer-4 pre-transport context capture across all M prompts
     dir_batch_cpu = collate_left_padded([{"inputs": p["dir_inputs"]} for p in prepared_direct_prompts], pad_token_id)
-    dir_batch_gpu = {k: v.to(device, non_blocking=True) for k, v in dir_batch_cpu.items()}
+    dir_batch_gpu = {
+        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in dir_batch_cpu.items()
+    }
     null_out, null_ctx_m, _ = wrapper.forward_with_registers(
         dir_batch_gpu, skip_velocity=False, capture_l4_context=True, use_cache=False, logits_to_keep=1
     )
@@ -646,7 +743,9 @@ def rollout_direct_groups_batched(
     # 3. Batched 1-Token Direct readout in bounded chunks (with OOM half-split safety)
     def _eval_direct_slice(items_sl, r1_sl):
         b_cpu = collate_left_padded(items_sl, pad_token_id)
-        b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+        b_gpu = {
+            k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+        }
         try:
             out_sl, _, _ = wrapper.forward_with_registers(
                 b_gpu, override_registers=r1_sl, use_cache=False, logits_to_keep=1
@@ -792,6 +891,8 @@ def rollout_think_group(
     alpha_cf=0.35,
     tau_margin=1.5,
     format_bonus_weight=0.15,
+    record=None,
+    lambda_box=0.0,
 ):
     """Roll out G coupled (Flow-SDE register + `<think>` token sequence) trajectories."""
     wrapper.flowreg.eval()
@@ -879,13 +980,17 @@ def rollout_think_group(
         pad_token_id=pad_token_id,
     )
     raw_comps = gen_ids[:, prompt_len:]
-    decoded = processor.batch_decode(raw_comps, skip_special_tokens=True)
+    if hasattr(processor, "batch_decode"):
+        decoded = processor.batch_decode(raw_comps, skip_special_tokens=True)
+    else:
+        decoded = [processor.tokenizer.decode(row, skip_special_tokens=True) for row in raw_comps]
 
     rewards = []
     comp_tensors = []
     correct_flags = []
     fmt_flags = []
     cf_gains = []
+    box_scores = []
     gen_tok_count = 0
     for g in range(int(group_size)):
         comp_1d = trim_generated_completion(raw_comps[g], pad_token_id, eos_token_id)
@@ -896,6 +1001,7 @@ def rollout_think_group(
         pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
         is_ok = (pred_letter == gold_letter)
         fmt_ok = check_clean_thinking_format(raw_txt)
+        b_sc = compute_box_grounding_score(raw_txt, record, mcq["task"])
         m_g = compute_option_gold_margin(dir_logits_g[g], valid_ids, gold_id, prior_offsets=prior_offsets)
         rew = compute_counterfactual_reward(
             is_ok,
@@ -904,11 +1010,14 @@ def rollout_think_group(
             alpha_cf=alpha_cf,
             tau_margin=tau_margin,
             format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
+            box_score=b_sc,
+            lambda_box=lambda_box,
         )
         rewards.append(rew)
         correct_flags.append(int(is_ok))
         fmt_flags.append(int(fmt_ok))
         cf_gains.append(m_g - m_null)
+        box_scores.append(b_sc)
 
     advantages, is_flat = standardize_group_advantages(rewards)
     return {
@@ -925,6 +1034,7 @@ def rollout_think_group(
         "is_flat": is_flat,
         "correct_mean": sum(correct_flags) / float(len(correct_flags)),
         "fmt_mean": sum(fmt_flags) / float(len(fmt_flags)),
+        "box_mean": sum(box_scores) / float(len(box_scores)),
         "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
         "gen_tokens": gen_tok_count,
         "transport_norm": tnorm,
@@ -1021,7 +1131,9 @@ def update_bilevel_policy(
             for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
                 chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
                 b_cpu = collate_left_padded(chunk, pad_token_id)
-                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                b_gpu = {
+                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+                }
                 r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
                 ref_out, _, _ = wrapper.forward_with_registers(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
@@ -1039,7 +1151,9 @@ def update_bilevel_policy(
                 ]
                 max_c = max(int(it["comp_1d"].numel()) for it in chunk)
                 b_cpu = collate_left_padded(full_items, pad_token_id)
-                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                b_gpu = {
+                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+                }
                 r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
                 ref_out, _, _ = wrapper.forward_with_registers(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
@@ -1096,7 +1210,9 @@ def update_bilevel_policy(
             for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
                 chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
                 b_cpu = collate_left_padded(chunk, pad_token_id)
-                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                b_gpu = {
+                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+                }
                 r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
                 act_b = torch.tensor([it["act_id"] for it in chunk], device=device, dtype=torch.long)
                 adv_b = torch.tensor([it["adv"] for it in chunk], device=device, dtype=torch.float32)
@@ -1133,7 +1249,9 @@ def update_bilevel_policy(
                 ]
                 max_c = max(int(it["comp_1d"].numel()) for it in chunk)
                 b_cpu = collate_left_padded(full_items, pad_token_id)
-                b_gpu = {k: v.to(device, non_blocking=True) for k, v in b_cpu.items()}
+                b_gpu = {
+                    k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
+                }
                 r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
                 out_s, _, _ = wrapper.forward_with_registers(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
@@ -1185,6 +1303,13 @@ def options():
     p.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
     p.add_argument("--init-ckpt", type=Path, required=True, help="Stage-1 FlowReg checkpoint dir (e.g. best_direct)")
     p.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v3/data"))
+    p.add_argument("--extra-unseen-jsonl", type=Path, default=Path("runs/flowreg-v2/data/train.jsonl"),
+                   help="Disjoint real non-MMAD image manifest for unseen RL generalization (auto-used if present)")
+    p.add_argument("--max-unseen-images", type=int, default=2600)
+    p.add_argument("--latent-logical-prob", type=float, default=0.0,
+                   help="Fraction of paired normal RL prompts converted to seam-free latent compositional anomalies")
+    p.add_argument("--box-coupled-think", action="store_true", default=False,
+                   help="Unified §3.3 Box-Coupled Bilevel Flow-GRPO preset (<think> + Direct + unseen RL pool)")
     p.add_argument("--out", type=Path, default=None)
 
     # Tight-KL Latent-First Rollout Budget (B300 Batched Multi-Prompt Direct Rollouts + DAPO Active Fill)
@@ -1206,6 +1331,8 @@ def options():
     p.add_argument("--sde-decay", type=float, default=0.70)
     p.add_argument("--branch-steps", type=str, default="0,1")
     p.add_argument("--alpha-cf", type=float, default=0.35)
+    p.add_argument("--lambda-box", type=float, default=0.0,
+                   help="Answer-gated spatial box IoU / normal-none coupling weight in <think> reward")
     p.add_argument("--tau-margin", type=float, default=1.5)
     p.add_argument("--format-bonus", type=float, default=0.15)
     p.add_argument("--prior-tau", type=float, default=0.0,
@@ -1232,12 +1359,34 @@ def options():
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=17)
     args = p.parse_args()
+    if args.box_coupled_think:
+        args.steps = 180
+        args.eval_every = 60
+        args.direct_prompts_per_step = 4
+        args.group_size_direct = 6
+        args.think_prompts_per_step = 4
+        args.group_size_think = 4
+        args.max_new_tokens = 80
+        args.lambda_box = 0.45
+        args.alpha_cf = 0.25
+        args.format_bonus = 0.10
+        args.latent_logical_prob = 0.18
+        args.flow_lr = 1.5e-5
+        args.lora_lr = 2.5e-6
+        args.beta_flow = 0.08
+        args.beta_tok = 0.25
+        args.prior_tau = 0.0
 
     args.init_ckpt = args.init_ckpt.resolve()
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     if args.out is None:
-        suffix = "LatentFlowGRPO" if args.think_prompts_per_step == 0 else "CF-FlowGRPO"
+        if args.box_coupled_think or args.lambda_box > 0.0:
+            suffix = "BoxFlowGRPO"
+        elif args.think_prompts_per_step == 0:
+            suffix = "LatentFlowGRPO"
+        else:
+            suffix = "CF-FlowGRPO"
         args.out = args.init_ckpt.parent.parent / f"{args.init_ckpt.parent.name}-{suffix}"
     args.out = args.out.resolve()
     if args.out == args.init_ckpt or args.out in args.init_ckpt.parents:
@@ -1288,6 +1437,71 @@ def _interleave_binary_bucket(items, train_rows, rng):
     return balanced
 
 
+_FORBIDDEN_EVAL_SOURCES = frozenset({
+    "mvtec-ad", "mvtec_ad", "mvtec",
+    "mvtec-loco", "mvtec_loco",
+    "visa", "goodsad", "goods-ad", "mmad",
+})
+
+
+def load_unseen_rl_rows(extra_jsonl_path, sft_train_rows, max_unseen=2600, seed=17, exclude_rows=None):
+    """Load audited real non-synthetic images from `extra_jsonl_path` strictly disjoint from Stage-1 `sft_train_rows` & `val`."""
+    if extra_jsonl_path is None or int(max_unseen) <= 0:
+        return []
+    p = Path(extra_jsonl_path)
+    if not p.is_file():
+        return []
+    seen_imgs = {str(r.get("image")) for r in sft_train_rows}
+    if exclude_rows:
+        seen_imgs.update(str(r.get("image")) for r in exclude_rows)
+    by_bucket = defaultdict(list)
+    with p.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.get("synthetic") or rec.get("anomaly_regime") == "logical":
+                continue
+            src_name = str(rec.get("source", "")).strip()
+            if src_name.lower() in _FORBIDDEN_EVAL_SOURCES:
+                continue
+            im_p = str(rec.get("image") or "")
+            if not im_p or im_p in seen_imgs:
+                continue
+            if not Path(im_p).is_file():
+                continue
+            ref_p = rec.get("ref")
+            if ref_p is not None and not Path(str(ref_p)).is_file():
+                continue
+            if not rec.get("mcqs"):
+                continue
+            seen_imgs.add(im_p)
+            by_bucket[(str(rec.get("source", "")), bool(rec.get("defective")))].append(rec)
+
+    if not by_bucket:
+        return []
+    rng = random.Random(seed + 303)
+    for lst in by_bucket.values():
+        rng.shuffle(lst)
+    keys = sorted(by_bucket.keys())
+    selected = []
+    idx = 0
+    while len(selected) < int(max_unseen):
+        progressed = False
+        for k in keys:
+            lst = by_bucket[k]
+            if idx < len(lst):
+                selected.append(lst[idx])
+                progressed = True
+                if len(selected) >= int(max_unseen):
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
 def build_stratified_prompt_pool(train_rows, seed=17):
     """Build an equal-task, binary-class-balanced `(record_idx, mcq_idx)` schedule across all tasks."""
     raw_by_task = defaultdict(list)
@@ -1326,8 +1540,19 @@ def run(args):
     if file_hash(val_path) != counts["manifest_sha256"]["val"]:
         raise ValueError("val.jsonl hash does not match counts.json")
 
-    train_rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    train_rows_sft = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    unseen_rows = load_unseen_rl_rows(
+        args.extra_unseen_jsonl, train_rows_sft, max_unseen=args.max_unseen_images, seed=args.seed, exclude_rows=val_rows
+    )
+    if unseen_rows:
+        # Prioritize genuinely unseen real images (~65%) + Stage-1 multi-task coverage (OA/OC/DA)
+        rng_mix = random.Random(args.seed + 71)
+        sft_sub = list(train_rows_sft)
+        rng_mix.shuffle(sft_sub)
+        train_rows = unseen_rows + sft_sub[: max(800, len(unseen_rows) // 2)]
+    else:
+        train_rows = train_rows_sft
     val_subset = select_eval_subset(val_rows, args.val_max_images)
     think_val_subset = (
         select_eval_subset(val_rows, args.val_think_images)
@@ -1490,8 +1715,8 @@ def run(args):
         flush=True,
     )
     print(
-        f"  Reward : Counterfactual Visual-Gain (alpha_cf={args.alpha_cf}, tau_m={args.tau_margin}, fmt={args.format_bonus}) | "
-        f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | LOO_prior_tau={args.prior_tau}",
+        f"  Reward : Box-Coupled Counterfactual (box_w={args.lambda_box}, alpha_cf={args.alpha_cf}, tau_m={args.tau_margin}, fmt={args.format_bonus}) | "
+        f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | unseen_pool={len(unseen_rows):,} | lat_log={args.latent_logical_prob:.2f}",
         flush=True,
     )
     print(
@@ -1589,6 +1814,7 @@ def run(args):
         )
         return {
             "mcq": mcq_j,
+            "record": rec_j,
             "is_think": bool(need_think),
             "dir_inputs": d_inp,
             "think_inputs": t_inp,
@@ -1610,10 +1836,22 @@ def run(args):
             n_th = int(args.think_prompts_per_step)
             target_total = n_dir + n_th
             jobs = []
+            ep_rng = random.Random(args.seed * 10007 + step)
             for i in range(target_total):
                 r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
                 prompt_cursor += 1
-                jobs.append((train_rows[r_idx], m_idx, i >= n_dir))
+                rec_cur = train_rows[r_idx]
+                if (
+                    args.latent_logical_prob > 0.0
+                    and (not rec_cur.get("defective"))
+                    and rec_cur.get("ref") is not None
+                    and (ep_rng.random() < args.latent_logical_prob)
+                ):
+                    rec_ep = plan_seam_free_latent_episode(rec_cur, ep_rng, episode_tag=f"rl{step}_{i}")
+                    m_ep = ep_rng.randrange(len(rec_ep["mcqs"]))
+                    jobs.append((rec_ep, m_ep, i >= n_dir))
+                else:
+                    jobs.append((rec_cur, m_idx, i >= n_dir))
 
             prepped = _prep_many(jobs)
             dir_prepped = [p for p in prepped if not p["is_think"]]
@@ -1657,6 +1895,7 @@ def run(args):
                     alpha_cf=args.alpha_cf,
                     tau_margin=args.tau_margin,
                     format_bonus_weight=args.format_bonus,
+                    lambda_box=args.lambda_box,
                 )
                 for ro in th_ros:
                     rollouts.append(ro)
@@ -1719,6 +1958,7 @@ def run(args):
             tnorms = [ro["transport_norm"] for ro in rollouts]
             th_rolls = [ro for ro in rollouts if ro["kind"] == "think"]
             fmt_rate = (sum(ro["fmt_mean"] for ro in th_rolls) / len(th_rolls)) if th_rolls else 1.0
+            box_rate = (sum(ro.get("box_mean", 0.0) for ro in th_rolls) / len(th_rolls)) if th_rolls else 0.0
             gen_toks = sum(ro.get("gen_tokens", 0) for ro in th_rolls)
 
             log_row = dict(
@@ -1726,6 +1966,7 @@ def run(args):
                 flow_lr=optimizer.param_groups[0]["lr"],
                 reward_mean=sum(all_rews) / max(1, len(all_rews)),
                 cf_gain=sum(cf_gains) / max(1, len(cf_gains)),
+                box_score=box_rate,
                 fmt_rate=fmt_rate,
                 active_groups=int(upd.get("active_groups", 0)),
                 total_groups=len(rollouts),
@@ -1765,7 +2006,7 @@ def run(args):
                 )
                 msg = (
                     f"[GRPO {step:3d}/{args.steps}] rew={log_row['reward_mean']:.3f} "
-                    f"(cf={log_row['cf_gain']:+.2f}, fmt={100.0 * fmt_rate:3.0f}%, "
+                    f"(cf={log_row['cf_gain']:+.2f}, box={box_rate:.2f}, fmt={100.0 * fmt_rate:3.0f}%, "
                     f"act={log_row['active_groups']}/{log_row['total_groups']}) | "
                     f"fkl={log_row['flow_kl']:.4f} tkl={log_row['tok_kl']:.4f} | "
                     f"rl {acc_str} | norm={log_row['transport_norm']:.3f} | "

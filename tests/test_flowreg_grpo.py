@@ -558,6 +558,225 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertFalse(sc_bnd["is_flat_flow"])
         self.assertGreater(float(sc_bnd["advantages_flow"].abs().max().item()), 0.5)
 
+    def test_box_coupled_reward_unseen_pool_and_latent_perturbation_think_grpo(self):
+        import json
+        from pathlib import Path
+        import sys
+        import tempfile
+
+        # 1. Spatial box parsing + IoU + Answer-Gated Coupled Reward (zero reward hacking!)
+        k1, b1 = fg.parse_think_box("<think>Box: [200, 300, 400, 500] (middle left). Cue: crack. Verdict: (B) Crack.</think>\nAnswer: B")
+        self.assertEqual(k1, "box")
+        self.assertEqual(b1, [200.0, 300.0, 400.0, 500.0])
+        k_none, _ = fg.parse_think_box("<think>Box: none. Cue: matches reference. Verdict: (A) No.</think>\nAnswer: A")
+        self.assertEqual(k_none, "none")
+        k_glob, _ = fg.parse_think_box("<think>Box: global. Cue: intact connector. Verdict: (C) 8 pins.</think>\nAnswer: C")
+        self.assertEqual(k_glob, "global")
+
+        iou_exact, shaped_exact = fg.compute_box_iou_1000([200, 300, 400, 500], [200, 300, 400, 500])
+        self.assertAlmostEqual(iou_exact, 1.0, places=6)
+        self.assertAlmostEqual(shaped_exact, 1.0, places=6)
+        iou_near, shaped_near = fg.compute_box_iou_1000([220, 310, 420, 510], [200, 300, 400, 500])
+        self.assertGreater(iou_near, 0.65)
+        self.assertGreater(shaped_near, 0.75)
+
+        rec_def = {"defective": True, "bbox_norm": [200, 300, 400, 500], "location": "middle left"}
+        rec_norm = {"defective": False, "bbox_norm": None}
+
+        # Defective image: exact box -> 1.0; Box: none -> 0.0
+        self.assertAlmostEqual(
+            fg.compute_box_grounding_score("<think>Box: [200, 300, 400, 500].</think>\nAnswer: B", rec_def, "Defect Localization"),
+            1.0,
+            places=5,
+        )
+        self.assertEqual(
+            fg.compute_box_grounding_score("<think>Box: none.</think>\nAnswer: B", rec_def, "Defect Localization"),
+            0.0,
+        )
+        # Normal image: Box: none -> 1.0; hallucinated box -> 0.0!
+        self.assertEqual(
+            fg.compute_box_grounding_score("<think>Box: none.</think>\nAnswer: A", rec_norm, "Anomaly Detection"),
+            1.0,
+        )
+        self.assertEqual(
+            fg.compute_box_grounding_score("<think>Box: [100, 100, 300, 300].</think>\nAnswer: A", rec_norm, "Anomaly Detection"),
+            0.0,
+        )
+        # Object task: Box: global -> 1.0; spurious localized box -> 0.0
+        self.assertEqual(
+            fg.compute_box_grounding_score("<think>Box: global.</think>\nAnswer: A", rec_def, "Object Analysis"),
+            1.0,
+        )
+        self.assertEqual(
+            fg.compute_box_grounding_score("<think>Box: [100, 100, 300, 300].</think>\nAnswer: A", rec_def, "Object Analysis"),
+            0.0,
+        )
+
+        # Answer-Gated Coupling: WRONG answer + PERFECT box gets 0.0 box bonus; RIGHT answer + PERFECT box gets +0.45!
+        r_wrong_goodbox = fg.compute_counterfactual_reward(
+            is_correct=False, margin_transported=0.5, margin_null=0.5, alpha_cf=0.35, box_score=1.0, lambda_box=0.45
+        )
+        r_right_badbox = fg.compute_counterfactual_reward(
+            is_correct=True, margin_transported=0.5, margin_null=0.5, alpha_cf=0.35, box_score=0.0, lambda_box=0.45
+        )
+        r_right_goodbox = fg.compute_counterfactual_reward(
+            is_correct=True, margin_transported=0.5, margin_null=0.5, alpha_cf=0.35, box_score=1.0, lambda_box=0.45
+        )
+        self.assertAlmostEqual(r_wrong_goodbox, 0.0, places=6)
+        self.assertAlmostEqual(r_right_badbox, 1.0, places=6)
+        self.assertAlmostEqual(r_right_goodbox, 1.45, places=6)
+
+        # 2. Disjoint unseen real pool loader excludes SFT train, SFT val, synthetic, logical-cutpaste, and MMAD sources
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            for fn in ("sft_seen.png", "val_seen.png", "syn.png", "mmad_leak.png", "unseen_real1.png", "unseen_real2.png", "ref.png"):
+                (tmp_p / fn).write_bytes(b"png")
+
+            sft_rows = [{"image": str(tmp_p / "sft_seen.png")}]
+            val_rows = [{"image": str(tmp_p / "val_seen.png")}]
+            mcq_stub = [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]
+            pool_file = tmp_p / "v2_pool.jsonl"
+            candidates = [
+                {"source": "Real-IAD", "image": str(tmp_p / "sft_seen.png"), "ref": str(tmp_p / "ref.png"), "defective": False, "mcqs": mcq_stub},
+                {"source": "Real-IAD", "image": str(tmp_p / "val_seen.png"), "ref": str(tmp_p / "ref.png"), "defective": True, "mcqs": mcq_stub},
+                {"source": "Real-IAD", "image": str(tmp_p / "syn.png"), "ref": str(tmp_p / "ref.png"), "defective": True, "synthetic": True, "mcqs": mcq_stub},
+                {"source": "MVTec-LOCO", "image": str(tmp_p / "mmad_leak.png"), "ref": str(tmp_p / "ref.png"), "defective": True, "mcqs": mcq_stub},
+                {"source": "Real-IAD", "image": str(tmp_p / "unseen_real1.png"), "ref": str(tmp_p / "ref.png"), "defective": False, "mcqs": mcq_stub},
+                {"source": "MPDD", "image": str(tmp_p / "unseen_real2.png"), "ref": str(tmp_p / "ref.png"), "defective": True, "mcqs": mcq_stub},
+            ]
+            pool_file.write_text("\n".join(json.dumps(r) for r in candidates), encoding="utf-8")
+            unseen = fg.load_unseen_rl_rows(pool_file, sft_rows, max_unseen=100, seed=17, exclude_rows=val_rows)
+            self.assertEqual(
+                {Path(r["image"]).name for r in unseen},
+                {"unseen_real1.png", "unseen_real2.png"},
+            )
+
+        # 3. End-to-end Box-Coupled Think rollout + bilevel update with post-ViT _latent_op active
+        torch.manual_seed(5150)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        mod = FlowRegModule(
+            hidden_size=24,
+            num_registers=4,
+            layer_idx=2,
+            mode="flow",
+            flow_dim=16,
+            num_blocks=2,
+            num_heads=4,
+            ode_steps=2,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            pos2d=True,
+            saliency_topk=3,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+        mod.register_embeds.requires_grad_(False)
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        ref_lora = {n: p.detach().clone() for n, p in base.named_parameters() if p.requires_grad}
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        s_d = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        s_t = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31, 35]])
+        lat_spec = {"op": "omission", "dst_box": [0, 0, 340, 340], "src_box": [660, 660, 1000, 1000]}
+        p_lat = {
+            "mcq": {"task": "Defect Localization", "options": {"A": "Top left", "B": "Bottom right"}, "answer": "A"},
+            "record": {"defective": True, "bbox_norm": [0, 0, 340, 340], "location": "top left", "_latent_op": lat_spec},
+            "dir_inputs": {"input_ids": s_d, "attention_mask": torch.ones_like(s_d), "_latent_op": lat_spec},
+            "think_inputs": {"input_ids": s_t, "attention_mask": torch.ones_like(s_t), "_latent_op": lat_spec},
+            "prior_offsets": None,
+        }
+
+        p_norm = {
+            "mcq": {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"},
+            "record": {"defective": False, "bbox_norm": None},
+            "dir_inputs": {"input_ids": s_d, "attention_mask": torch.ones_like(s_d)},
+            "think_inputs": {"input_ids": s_t, "attention_mask": torch.ones_like(s_t)},
+            "prior_offsets": None,
+        }
+
+        class _BoxTok:
+            def __init__(self):
+                self._i = 0
+            def decode(self, ids, skip_special_tokens=True):
+                outs = [
+                    "<think>Box: [10, 10, 330, 330] (top left). Cue: missing component. Verdict: (A) Top left.</think>\nAnswer: A",
+                    "<think>Box: [650, 650, 980, 980] (bottom right). Cue: wrong region. Verdict: (A) Top left.</think>\nAnswer: A",
+                    "<think>Box: [10, 10, 330, 330] (top left). Cue: wrong verdict. Verdict: (B) Bottom right.</think>\nAnswer: B",
+                    "<think>Box: none. Cue: matches reference. Verdict: (A) No.</think>\nAnswer: A",
+                    "<think>Box: [100, 100, 300, 300] (top left). Cue: false box. Verdict: (A) No.</think>\nAnswer: A",
+                    "<think>Box: [100, 100, 300, 300] (top left). Cue: false alarm. Verdict: (B) Yes.</think>\nAnswer: B",
+                ]
+                res = outs[self._i % len(outs)]
+                self._i += 1
+                return res
+
+        ros_box = fg.rollout_think_groups_batched(
+            wrapper,
+            SimpleNamespace(tokenizer=_BoxTok()),
+            [p_lat, p_norm],
+            {"A": 20, "B": 21, "C": 22, "D": 23},
+            group_size=3,
+            pad_token_id=0,
+            eos_token_id=2,
+            device=torch.device("cpu"),
+            max_new_tokens=5,
+            sde_eta=0.18,
+            lambda_box=0.45,
+        )
+        self.assertEqual(len(ros_box), 2)
+        ro0, ro1 = ros_box[0], ros_box[1]
+        self.assertGreater(ro0["box_mean"], 0.60)
+        # Defective prompt: right answer + overlapping box strictly beats right answer + far box and wrong answer!
+        self.assertGreater(ro0["rewards"][0], ro0["rewards"][1] + 0.35)
+        self.assertGreater(ro0["rewards"][1], ro0["rewards"][2])
+        self.assertFalse(ro0["is_flat"])
+        # Normal prompt: right answer + `Box: none` strictly beats right answer + hallucinated box!
+        self.assertGreater(ro1["rewards"][0], ro1["rewards"][1] + 0.40)
+        self.assertFalse(ro1["is_flat"])
+
+        trainable = [p for p in list(mod.parameters()) + list(base.parameters()) if p.requires_grad]
+        opt = torch.optim.AdamW(trainable, lr=1e-3)
+        upd_box = fg.update_bilevel_policy(
+            wrapper=wrapper,
+            flowreg_ref=ref_mod,
+            ref_lora_tensors=ref_lora,
+            rollouts=ros_box,
+            optimizer=opt,
+            trainable_params=trainable,
+            pad_token_id=0,
+            args=SimpleNamespace(ppo_epochs=2, clip_eps=0.20, beta_flow=0.06, beta_tok=0.04, token_micro_batch=8),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_box["updated"], 1)
+        self.assertGreater(upd_box["grad_norm"], 0.0)
+
+        # 4. Verify --box-coupled-think CLI preset
+        with tempfile.TemporaryDirectory() as ckpt_tmp:
+            ckpt_dir = Path(ckpt_tmp) / "best"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "flowreg_weights.pt").write_bytes(b"pt")
+            old_argv = sys.argv
+            try:
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(ckpt_dir), "--box-coupled-think"]
+                parsed_bc = fg.options()
+            finally:
+                sys.argv = old_argv
+        self.assertEqual(parsed_bc.direct_prompts_per_step, 4)
+        self.assertEqual(parsed_bc.think_prompts_per_step, 4)
+        self.assertEqual(parsed_bc.group_size_think, 4)
+        self.assertEqual(parsed_bc.max_new_tokens, 80)
+        self.assertAlmostEqual(parsed_bc.lambda_box, 0.45)
+        self.assertAlmostEqual(parsed_bc.latent_logical_prob, 0.18)
+        self.assertEqual(parsed_bc.val_think_images, 72)
+        self.assertTrue(str(parsed_bc.out).endswith("-BoxFlowGRPO"))
+
 
 if __name__ == "__main__":
     unittest.main()
