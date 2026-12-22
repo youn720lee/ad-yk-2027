@@ -1179,7 +1179,8 @@ class FlowRegGRPOTests(unittest.TestCase):
             finally:
                 sys.argv = old_argv
             self.assertTrue(p_casc.cascade_rl)
-            self.assertEqual(p_casc.steps, 180)
+            self.assertTrue(p_casc.pathwise_flow)
+            self.assertEqual(p_casc.steps, 150)
             self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
             self.assertEqual(len(p_mrg.merge_ckpts), 2)
@@ -1241,6 +1242,100 @@ class FlowRegGRPOTests(unittest.TestCase):
             pd_wr = rl_stats["gold"]["physical defect"] / float(max(1, rl_stats["appear"]["physical defect"]))
             self.assertAlmostEqual(la_wr, 0.25, delta=0.05)
             self.assertAlmostEqual(pd_wr, 0.25, delta=0.05)
+
+    def test_pathwise_differentiable_flow_grpo_exact_replay_and_all_option_rb(self):
+        from types import SimpleNamespace
+
+        torch.manual_seed(2028)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        mod = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.05)
+        mod.register_embeds.requires_grad_(False)
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        s_d = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        grid_d = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        prepped_d = [{
+            "mcq": {"task": "Defect Classification", "options": {"A": "Crack", "B": "Dent", "C": "Stain", "D": "Scratch"}, "answer": "D"},
+            "record": {"defective": True},
+            "dir_inputs": {"input_ids": s_d, "attention_mask": torch.ones_like(s_d), "image_grid_thw": grid_d},
+            "prior_offsets": None,
+        }]
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+
+        # 1. Exact bit-for-bit replay of `rollout_sde` registers at `ppo_ep == 0`
+        ros = fg.rollout_direct_groups_batched(
+            wrapper, prepped_d, letter_ids, group_size=4, pad_token_id=0,
+            device=torch.device("cpu"), sde_eta=0.14, branch_steps=(0, 1),
+        )
+        r1_rollout = ros[0]["r1_group"]
+        r1_replay = fg._recompute_live_group_registers(wrapper, ros[0], [0, 1, 2, 3], torch.device("cpu"))
+        self.assertTrue(r1_replay.requires_grad)
+        self.assertTrue(torch.allclose(r1_replay.detach(), r1_rollout, atol=1e-6))
+
+        # 2. Hard wrong prompt (`p_gold ~ 0.03`) where discrete coin-flips collapse (`is_flat_tok=True`):
+        #    All-Option Rao-Blackwellized Pathwise PPO stays active (`is_flat_pathwise=False`) and strictly lifts `p_gold`!
+        hard_logits = torch.zeros(4, 30)
+        hard_logits[:, 20] = 3.2   # Wrong option A has ~93% probability
+        hard_logits[:, 21] = -0.5
+        hard_logits[:, 22] = -0.5
+        hard_logits[:, 23] = -0.4  # Gold option D has ~2.5% probability
+        torch.manual_seed(0)
+        sc_hard = fg._score_direct_trajectory_group(
+            hard_logits, [20, 21, 22, 23], gold_id=23, m_null=-3.6, is_defective=True,
+        )
+        self.assertFalse(sc_hard["is_flat_pathwise"])
+        # Expected advantage under rollout distribution is exact 0.000000, while gold option advantage is strictly positive!
+        exp_adv = (sc_hard["cand_probs"] * sc_hard["act_advantages"]).sum(dim=-1)
+        self.assertLess(float(exp_adv.abs().max().item()), 1e-6)
+        self.assertGreater(float(sc_hard["act_advantages"][:, 3].min().item()), 0.05)
+
+        # 3. Verify first-order pathwise gradients reach Layer-4 VelocityNet, 2D Fourier `vis_pos_proj`, AND Layer-0 `BiSNR + MassL0`
+        #    EVEN when base_model is 100% frozen (`lora_lr == 0`, `ref_lora_tensors == {}`)!
+        for p in base.parameters():
+            p.requires_grad_(False)
+        flow_only_params = [p for p in mod.parameters() if p.requires_grad]
+        opt_flow = torch.optim.AdamW(flow_only_params, lr=3e-3)
+        l0_before = mod.velocity_net.l0_compare.out_proj.weight.detach().clone()
+        pos_before = mod.velocity_net.vis_pos_proj.weight.detach().clone()
+        v_before = mod.velocity_net.out_proj.weight.detach().clone()
+
+        with torch.no_grad():
+            out_pre, _, _ = wrapper.forward_with_registers(prepped_d[0]["dir_inputs"], use_cache=False, logits_to_keep=1)
+            p_gold_pre = float(torch.softmax(out_pre.logits[0, -1, [20, 21, 22, 23]].float(), dim=0)[3].item())
+
+        upd_pw = fg.update_bilevel_policy(
+            wrapper=wrapper,
+            flowreg_ref=ref_mod,
+            ref_lora_tensors={},
+            rollouts=ros,
+            optimizer=opt_flow,
+            trainable_params=flow_only_params,
+            pad_token_id=0,
+            args=SimpleNamespace(ppo_epochs=2, clip_eps=0.20, beta_flow=0.05, beta_tok=0.05, token_micro_batch=8, pathwise_flow=True),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_pw["updated"], 1)
+        self.assertGreater(upd_pw["grad_norm"], 0.0)
+        self.assertFalse(torch.equal(mod.velocity_net.l0_compare.out_proj.weight, l0_before))
+        self.assertFalse(torch.equal(mod.velocity_net.vis_pos_proj.weight, pos_before))
+        self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, v_before))
+
+        with torch.no_grad():
+            out_post, _, _ = wrapper.forward_with_registers(prepped_d[0]["dir_inputs"], use_cache=False, logits_to_keep=1)
+            p_gold_post = float(torch.softmax(out_post.logits[0, -1, [20, 21, 22, 23]].float(), dim=0)[3].item())
+        self.assertGreater(p_gold_post, p_gold_pre)
 
 
 if __name__ == "__main__":

@@ -1189,6 +1189,7 @@ class RegisterVelocityNet(nn.Module):
                     "x_cur": x.detach(),
                     "x_next": x_next.detach(),
                     "sigma": sigma.detach(),
+                    "eps": eps.detach(),
                 })
                 x = x_next
             else:
@@ -1238,6 +1239,94 @@ class RegisterVelocityNet(nn.Module):
             antithetic=antithetic,
             generator=generator,
         )
+
+    def recompute_sde_endpoint(
+        self,
+        x_init,
+        trajectory,
+        traj_indices=None,
+        h_vis=None,
+        vis_roles=None,
+        vis_mask=None,
+        q_summary=None,
+        h_vis_l0=None,
+        span_grids=None,
+        q_tokens=None,
+        q_mask=None,
+        steps=4,
+        solver="euler",
+    ):
+        """Differentiably replay recorded Flow-SDE noise realizations under live theta_flow (Pathwise Flow-GRPO).
+
+        At `ppo_ep == 0` (when parameters equal rollout parameters), reproduces `rollout_sde` bit-for-bit
+        while preserving full first-order autograd through Layer-4 `RegisterVelocityNet` and Layer-0
+        `CrossImageComparisonBlock` (`BiSNR + MassL0` + 2D Fourier `vis_pos_proj`).
+        """
+        if steps < 1:
+            raise ValueError("SDE integration steps must be >= 1")
+        if solver not in SOLVERS:
+            raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
+        vis_enc, vis_sal = self.encode_visual_with_saliency(
+            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+        )
+        prompt_enc = self.encode_question_tokens(q_tokens)
+        gate = self.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+
+        if traj_indices is not None:
+            idx_list = [int(i) for i in traj_indices]
+        elif trajectory:
+            idx_list = list(range(int(trajectory[0]["x_cur"].shape[0])))
+        else:
+            idx_list = list(range(int(x_init.shape[0])))
+        m_bsz = len(idx_list)
+        if m_bsz == 0:
+            return x_init[:0].float()
+
+        if x_init.shape[0] == 1:
+            x = x_init.float().expand(m_bsz, -1, -1).contiguous()
+        else:
+            idx_t_init = torch.tensor(idx_list, device=x_init.device, dtype=torch.long)
+            x = x_init.float().index_select(0, idx_t_init)
+        k_len = x.shape[1]
+
+        (
+            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+        ) = self._expand_encoded_context(
+            m_bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
+        )
+        eff_vis_mask = (
+            build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
+            if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
+            else mask_e
+        )
+
+        noise_by_step = {}
+        idx_t = torch.tensor(idx_list, device=x.device, dtype=torch.long)
+        for tr in (trajectory or ()):
+            s_idx = int(tr["step"])
+            sig_raw = tr["sigma"].float().to(x.device)
+            sig_sel = (
+                sig_raw.index_select(0, idx_t)
+                if sig_raw.shape[0] > 1
+                else sig_raw.expand(m_bsz, *sig_raw.shape[1:])
+            )
+            if "eps" in tr:
+                eps_sel = tr["eps"].float().to(x.device).index_select(0, idx_t)
+                noise_by_step[s_idx] = (eps_sel, sig_sel)
+
+        dt = 1.0 / float(steps)
+        sqrt_dt = math.sqrt(dt)
+        for step in range(steps):
+            mu = self._drift_step_encoded(
+                x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+            )
+            if step in noise_by_step:
+                eps_s, sig_s = noise_by_step[step]
+                x = mu + sig_s * sqrt_dt * eps_s
+            else:
+                x = mu
+        return x
 
     def evaluate_sde_logprob(
         self,

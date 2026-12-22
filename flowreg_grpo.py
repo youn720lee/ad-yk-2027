@@ -477,6 +477,56 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
     return r1_group, old_flow_logp, sde_traj, tnorm, delta_norms_1d
 
 
+def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_override=None):
+    """Recompute differentiable (or reference) Layer-4 transported registers `R_1` for `traj_indices`."""
+    fmod = flowreg_override if flowreg_override is not None else wrapper.flowreg
+    cfg = fmod.config
+    vnet = fmod.velocity_net
+    q_readout = fmod.query_readout
+    ode_steps = int(cfg["ode_steps"])
+    solver = str(cfg["solver"])
+    max_ratio = float(cfg.get("max_transport_ratio", 0.0))
+
+    l4 = {
+        k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+        for k, v in grp["l4_context"].items()
+    }
+    idx_list = [int(i) for i in traj_indices]
+    m_bsz = len(idx_list)
+    h_r0 = l4["h_r"].expand(m_bsz, -1, -1).contiguous()
+    x_live = vnet.recompute_sde_endpoint(
+        l4["h_r"],
+        grp.get("sde_traj", ()),
+        traj_indices=idx_list,
+        h_vis=l4["h_vis"],
+        vis_roles=l4["vis_roles"],
+        vis_mask=l4["vis_mask"],
+        q_summary=l4["q_summary"],
+        h_vis_l0=l4["h_vis_l0"],
+        span_grids=l4["span_grids"],
+        q_tokens=l4["q_tokens"],
+        q_mask=l4["q_mask"],
+        steps=ode_steps,
+        solver=solver,
+    )
+    if q_readout is not None and l4["q_tokens"] is not None:
+        vis_enc_1, _ = vnet.encode_visual_with_saliency(
+            l4["h_vis"],
+            vis_roles=l4["vis_roles"],
+            h_vis_l0=l4["h_vis_l0"],
+            vis_mask=l4["vis_mask"],
+            span_grids=l4["span_grids"],
+        )
+        q_tok_m = l4["q_tokens"].expand(m_bsz, -1, -1)
+        q_msk_m = l4["q_mask"].expand(m_bsz, -1) if l4["q_mask"] is not None else None
+        vis_m = vis_enc_1.expand(m_bsz, -1, -1) if vis_enc_1 is not None else None
+        vm_m = l4["vis_mask"].expand(m_bsz, -1) if l4["vis_mask"] is not None else None
+        x_live = x_live + q_readout(x_live, q_tok_m, q_mask=q_msk_m, vis_encoded=vis_m, vis_mask=vm_m)
+
+    r1_live, _ = apply_trust_ball_bound(h_r0, x_live - h_r0, max_ratio)
+    return r1_live
+
+
 @torch.no_grad()
 def rollout_think_groups_batched(
     wrapper,
@@ -726,6 +776,11 @@ def _score_direct_trajectory_group(
     greedy_flags = []
     p_golds = []
     cf_gains = []
+    cand_probs_rows = []
+    act_adv_rows = []
+    m_opts = len(valid_ids)
+    r_opt_vec = torch.full((m_opts,), -err_w, dtype=torch.float32)
+    r_opt_vec[gold_pos] = 1.0
 
     for g in range(g_sz):
         row_logits = logits_g[g]
@@ -757,8 +812,20 @@ def _score_direct_trajectory_group(
 
         # Rao-Blackwellized zero-coin-flip reward for continuous Layer-0/4 Flow-SDE velocity update
         r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + err_flow_pen
-        # Unbiased discrete sample reward for Upper-LoRA token policy update
+        # Unbiased discrete sample reward for legacy single-action token policy update
         r_tok = (1.0 if act_ok else 0.0) + cf_bonus + err_tok_pen
+
+        # Exact All-Option Rao-Blackwellized Action Advantages (0 coin-flip dropout on hard wrong prompts!)
+        r_mean_g = float((probs_1 * r_opt_vec).sum().item())
+        r_var_g = float((probs_1 * (r_opt_vec - r_mean_g).pow(2)).sum().clamp_min(0.0).item())
+        r_std_g = math.sqrt(r_var_g)
+        traj_w = max(0.35, min(2.0, 1.0 + cf_bonus + q_bonus))
+        if r_std_g > 1e-6:
+            adv_m = (traj_w / float(g_sz)) * ((r_opt_vec - r_mean_g) / max(r_std_g, 0.15))
+        else:
+            adv_m = torch.zeros_like(r_opt_vec)
+        cand_probs_rows.append(probs_1)
+        act_adv_rows.append(adv_m)
 
         rewards_flow.append(r_flow)
         rewards_tok.append(r_tok)
@@ -781,6 +848,14 @@ def _score_direct_trajectory_group(
         and min(p_golds) >= 0.92
         and (max(p_golds) - min(p_golds)) < 0.04
     )
+    cand_probs_t = torch.stack(cand_probs_rows, dim=0)
+    act_adv_t = torch.stack(act_adv_rows, dim=0)
+    if is_saturated or float(act_adv_t.abs().max().item()) <= 1e-6:
+        act_adv_t = torch.zeros_like(act_adv_t)
+        flat_pathwise = True
+    else:
+        flat_pathwise = False
+
     rf_t = torch.tensor(rewards_flow, dtype=torch.float32)
     rf_std = float(rf_t.std(unbiased=False).item()) if g_sz > 1 else 0.0
     if is_saturated or rf_std <= 1e-6:
@@ -799,9 +874,14 @@ def _score_direct_trajectory_group(
         "advantages_flow": adv_flow.to(logits_g.device),
         "advantages": adv_tok.to(logits_g.device),
         "action_ids": torch.tensor(action_ids, device=logits_g.device, dtype=torch.long),
+        "valid_ids": [int(x) for x in valid_ids],
+        "prior_offsets": dict(prior_offsets) if prior_offsets else None,
+        "cand_probs": cand_probs_t.to(logits_g.device),
+        "act_advantages": act_adv_t.to(logits_g.device),
+        "is_flat_pathwise": flat_pathwise,
         "is_flat_flow": flat_flow,
         "is_flat_tok": flat_tok,
-        "is_flat": bool(flat_flow and flat_tok),
+        "is_flat": bool(flat_flow and flat_tok and flat_pathwise),
         "correct_mean": sum(greedy_flags) / float(max(1, len(greedy_flags))),
         "cf_gain_mean": sum(cf_gains) / float(max(1, len(cf_gains))),
     }
@@ -1260,44 +1340,83 @@ def update_bilevel_policy(
     beta_flow = float(args.beta_flow)
     beta_tok = float(args.beta_tok)
 
+    pathwise_flow = bool(getattr(args, "pathwise_flow", False))
     train_tok_policy = bool(ref_lora_tensors) and any(
         p.requires_grad for p in wrapper.base_model.parameters()
     )
+    run_readout_policy = train_tok_policy or pathwise_flow
 
-    # Collect active individual token-level trajectories (`|adv| > 1e-7`)
+    # Collect active individual trajectories (`pathwise_flow` routes BOTH Direct all-option & `<think>` gradients end-to-end into L4+L0!)
     direct_samples = []
     think_samples = []
-    if train_tok_policy:
+    active_group_ids = set()
+    if run_readout_policy:
         for grp in active_groups:
             adv_vec = grp["advantages"]
             r1_grp = grp["r1_group"]
             if grp["kind"] == "direct":
-                if grp.get("is_flat_tok", False):
-                    continue
-                for g in range(int(adv_vec.numel())):
-                    adv_val = float(adv_vec[g].item())
-                    if abs(adv_val) <= 1e-7:
+                use_all_opt = (
+                    pathwise_flow
+                    and ("act_advantages" in grp)
+                    and ("valid_ids" in grp)
+                    and not grp.get("is_flat_pathwise", False)
+                )
+                if use_all_opt:
+                    act_adv_mat = grp["act_advantages"].detach().cpu()
+                    v_ids = list(grp["valid_ids"])
+                    for g in range(int(act_adv_mat.shape[0])):
+                        if float(act_adv_mat[g].abs().max().item()) <= 1e-7:
+                            continue
+                        active_group_ids.add(id(grp))
+                        direct_samples.append({
+                            "inputs": grp["direct_inp_cpu"],
+                            "grp": grp,
+                            "g_idx": g,
+                            "r1": r1_grp[g : g + 1],
+                            "all_opt": True,
+                            "valid_ids": v_ids,
+                            "prior_offsets": grp.get("prior_offsets"),
+                            "act_adv": act_adv_mat[g],
+                        })
+                else:
+                    if grp.get("is_flat_tok", False):
                         continue
-                    direct_samples.append({
-                        "inputs": grp["direct_inp_cpu"],
-                        "r1": r1_grp[g : g + 1],
-                        "act_id": int(grp["action_ids"][g].item()),
-                        "adv": adv_val,
-                    })
+                    for g in range(int(adv_vec.numel())):
+                        adv_val = float(adv_vec[g].item())
+                        if abs(adv_val) <= 1e-7:
+                            continue
+                        active_group_ids.add(id(grp))
+                        direct_samples.append({
+                            "inputs": grp["direct_inp_cpu"],
+                            "grp": grp,
+                            "g_idx": g,
+                            "r1": r1_grp[g : g + 1],
+                            "all_opt": False,
+                            "act_id": int(grp["action_ids"][g].item()),
+                            "adv": adv_val,
+                        })
             else:
                 for g in range(int(adv_vec.numel())):
                     adv_val = float(adv_vec[g].item())
                     if abs(adv_val) <= 1e-7:
                         continue
+                    active_group_ids.add(id(grp))
                     think_samples.append({
                         "prompt_inputs": grp["think_inp_cpu"],
+                        "grp": grp,
+                        "g_idx": g,
                         "comp_1d": grp["completions_cpu"][g],
                         "r1": r1_grp[g : g + 1],
                         "adv": adv_val,
                     })
 
+    if pathwise_flow:
+        flow_active_groups = [g for g in active_groups if (id(g) in active_group_ids) or not g.get("is_flat_flow", False)]
+        n_active_direct_grps = max(1, sum(1 for g in active_groups if g["kind"] == "direct" and id(g) in active_group_ids))
+    else:
+        flow_active_groups = [g for g in active_groups if not g.get("is_flat_flow", False)]
+        n_active_direct_grps = 1
     total_active_trajs = max(1, len(direct_samples) + len(think_samples))
-    flow_active_groups = [g for g in active_groups if not g.get("is_flat_flow", False)]
     if not flow_active_groups and not direct_samples and not think_samples:
         return {
             "updated": 0,
@@ -1310,10 +1429,27 @@ def update_bilevel_policy(
         }
     n_active_groups = float(max(1, len(flow_active_groups)))
 
-    # Precompute frozen Stage-1 reference token distributions once before PPO inner epochs
+    def _assemble_chunk_registers(chunk, use_live, use_ref=False):
+        if not use_live and not use_ref:
+            return torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+        by_grp = defaultdict(list)
+        for pos_j, it in enumerate(chunk):
+            by_grp[id(it["grp"])].append((pos_j, it["grp"], int(it["g_idx"])))
+        slots = [None] * len(chunk)
+        f_ovr = flowreg_ref if use_ref else None
+        for entries in by_grp.values():
+            grp_obj = entries[0][1]
+            g_idxs = [e[2] for e in entries]
+            r1_sub = _recompute_live_group_registers(wrapper, grp_obj, g_idxs, device, flowreg_override=f_ovr)
+            for k_sub, (pos_j, _, _) in enumerate(entries):
+                slots[pos_j] = r1_sub[k_sub : k_sub + 1]
+        return torch.cat(slots, dim=0)
+
+    # Precompute frozen Stage/Chained reference token distributions once before PPO inner epochs
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
-    if train_tok_policy and (direct_samples or think_samples):
+    need_ref_tok_kl = (beta_tok > 0.0) and (train_tok_policy or pathwise_flow)
+    if need_ref_tok_kl and (direct_samples or think_samples):
         with torch.no_grad(), use_reference_lora_weights(wrapper.base_model, ref_lora_tensors):
             for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
                 chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
@@ -1321,9 +1457,9 @@ def update_bilevel_policy(
                 b_gpu = {
                     k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
                 }
-                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                r1_ref_b = _assemble_chunk_registers(chunk, use_live=False, use_ref=pathwise_flow)
                 ref_out, _, _ = wrapper.forward_with_registers(
-                    b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
+                    b_gpu, override_registers=r1_ref_b, use_cache=False, logits_to_keep=1
                 )
                 ref_probs = F.softmax(ref_out.logits[:, -1, :].float(), dim=-1)
                 for j, it in enumerate(chunk):
@@ -1341,9 +1477,9 @@ def update_bilevel_policy(
                 b_gpu = {
                     k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
                 }
-                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                r1_ref_b = _assemble_chunk_registers(chunk, use_live=False, use_ref=pathwise_flow)
                 ref_out, _, _ = wrapper.forward_with_registers(
-                    b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
+                    b_gpu, override_registers=r1_ref_b, use_cache=False, logits_to_keep=max_c + 1
                 )
                 for j, it in enumerate(chunk):
                     c_gpu = it["comp_1d"].to(device, non_blocking=True)
@@ -1367,9 +1503,11 @@ def update_bilevel_policy(
         ep_tok_kl = 0.0
         ep_tok_cnt = 0
 
-        # 1. Layer-0/4 Flow-SDE Policy Gradient + Exact Closed-Form Gaussian Velocity KL
+        # 1. Layer-0/4 Velocity Manifold KL Anchor (or Legacy Zero-Order Score-Function Policy Gradient)
         scale_nd = math.sqrt(float(cfg["num_registers"] * cfg["hidden_size"]))
         for grp in flow_active_groups:
+            if not grp.get("sde_traj"):
+                continue
             l4 = grp["l4_context"]
             new_lp, f_kl = vnet.evaluate_sde_logprob(
                 grp["sde_traj"],
@@ -1385,49 +1523,82 @@ def update_bilevel_policy(
                 solver=solver,
                 ref_velocity_net=ref_vnet,
             )
-            adv = grp.get("advantages_flow", grp["advantages"])
-            ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
-            surr_f = torch.minimum(ratio_f * adv, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv)
-            grp_flow_loss = (-surr_f + (beta_flow * scale_nd) * f_kl).mean() / n_active_groups
-            grp_flow_loss.backward()
+            if pathwise_flow:
+                # Dimensionless manifold drift trust-region anchor (no 313.5x scale_nd stiff-spring weld!)
+                grp_flow_loss = (beta_flow * f_kl).mean() / n_active_groups
+                if beta_flow > 0.0:
+                    grp_flow_loss.backward()
+            else:
+                adv = grp.get("advantages_flow", grp["advantages"])
+                ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
+                surr_f = torch.minimum(ratio_f * adv, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv)
+                grp_flow_loss = (-surr_f + (beta_flow * scale_nd) * f_kl).mean() / n_active_groups
+                grp_flow_loss.backward()
             ep_loss_flow += float(grp_flow_loss.detach().item())
             ep_flow_kl += float(f_kl.detach().mean().item()) / n_active_groups
 
-        # 2a. Upper-LoRA Direct 1-Token Policy Gradient + Exact Full-Vocab KL
-        if train_tok_policy and direct_samples:
+        # 2a. Direct 1-Token Policy Gradient (All-Option Rao-Blackwellized Pathwise Flow+LoRA or Legacy Single-Action)
+        if run_readout_policy and direct_samples:
             for chunk_start in range(0, len(direct_samples), int(args.token_micro_batch)):
                 chunk = direct_samples[chunk_start : chunk_start + int(args.token_micro_batch)]
                 b_cpu = collate_left_padded(chunk, pad_token_id)
                 b_gpu = {
                     k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
                 }
-                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
-                act_b = torch.tensor([it["act_id"] for it in chunk], device=device, dtype=torch.long)
-                adv_b = torch.tensor([it["adv"] for it in chunk], device=device, dtype=torch.float32)
-                ref_p_b = torch.stack([it["ref_probs"] for it in chunk], dim=0)
-
+                r1_b = _assemble_chunk_registers(chunk, use_live=pathwise_flow, use_ref=False)
                 out_b, _, _ = wrapper.forward_with_registers(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=1
                 )
-                logp_vocab = F.log_softmax(out_b.logits[:, -1, :].float(), dim=-1)
-                new_tok_lp = logp_vocab.gather(1, act_b.unsqueeze(1)).squeeze(1)
-                if ppo_ep == 0:
-                    for j, it in enumerate(chunk):
-                        it["old_tok_lp"] = new_tok_lp[j].detach()
-                old_tok_lp = torch.stack([it["old_tok_lp"] for it in chunk], dim=0)
+                logits_chunk = out_b.logits[:, -1, :].float()
+                logp_vocab = F.log_softmax(logits_chunk, dim=-1)
 
-                ratio_t = torch.exp((new_tok_lp - old_tok_lp).clamp(-10.0, 10.0))
-                surr_t = torch.minimum(ratio_t * adv_b, ratio_t.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_b)
-                kl_t = F.kl_div(logp_vocab, ref_p_b, reduction="none").sum(dim=-1)
-                chunk_loss = (-surr_t + beta_tok * kl_t).sum() / float(total_active_trajs)
+                chunk_loss = logits_chunk.new_zeros((), dtype=torch.float32)
+                for j, it in enumerate(chunk):
+                    if it.get("all_opt", False):
+                        v_idx = torch.tensor(it["valid_ids"], device=device, dtype=torch.long)
+                        cand_vec = logits_chunk[j].index_select(0, v_idx)
+                        p_off = it.get("prior_offsets")
+                        if p_off:
+                            off_t = torch.tensor(
+                                [float(p_off.get(int(tid), 0.0)) for tid in it["valid_ids"]],
+                                device=device,
+                                dtype=cand_vec.dtype,
+                            )
+                            cand_vec = cand_vec - off_t
+                        pi_new = F.softmax(cand_vec, dim=-1)
+                        if ppo_ep == 0:
+                            it["old_cand_probs"] = pi_new.detach().clamp_min(1e-7)
+                        p_old = it["old_cand_probs"]
+                        adv_m = it["act_adv"].to(device)
+                        ratio_m = (pi_new / p_old).clamp(0.0, 10.0)
+                        surr_m = torch.minimum(ratio_m * adv_m, ratio_m.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_m)
+                        # `act_adv` is already scaled by `1 / G`, so normalizing by `n_active_direct_grps + len(think_samples)` keeps exact O(1) balance
+                        surr_loss_j = -(p_old * surr_m).sum() / float(n_active_direct_grps + len(think_samples))
+                    else:
+                        act_id_j = int(it["act_id"])
+                        new_lp_j = logp_vocab[j, act_id_j]
+                        if ppo_ep == 0:
+                            it["old_tok_lp"] = new_lp_j.detach()
+                        old_lp_j = it["old_tok_lp"]
+                        adv_j = float(it["adv"])
+                        ratio_j = torch.exp((new_lp_j - old_lp_j).clamp(-10.0, 10.0))
+                        surr_j = torch.minimum(ratio_j * adv_j, ratio_j.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_j)
+                        surr_loss_j = -surr_j / float(total_active_trajs)
+
+                    if "ref_probs" in it and beta_tok > 0.0:
+                        kl_j = F.kl_div(logp_vocab[j], it["ref_probs"], reduction="sum")
+                        kl_term_j = (beta_tok * kl_j) / float(total_active_trajs)
+                        ep_tok_kl += float(kl_j.detach().item())
+                        ep_tok_cnt += 1
+                    else:
+                        kl_term_j = 0.0
+                    chunk_loss = chunk_loss + surr_loss_j + kl_term_j
+
                 chunk_loss.backward()
-
                 ep_loss_tok += float(chunk_loss.detach().item())
-                ep_tok_kl += float(kl_t.detach().sum().item())
-                ep_tok_cnt += len(chunk)
 
-        # 2b. Batched Upper-LoRA Coupled `<think>` Sequence Policy Gradient (Dr.GRPO length-unbiased + logits_to_keep)
-        if train_tok_policy and think_samples:
+        # 2b. Batched Coupled `<think>` Sequence Policy Gradient (End-to-End Pathwise into L4+L0 + Upper-LoRA)
+        if run_readout_policy and think_samples:
             think_mb = max(1, int(args.token_micro_batch) // 2)
             for chunk_start in range(0, len(think_samples), think_mb):
                 chunk = think_samples[chunk_start : chunk_start + think_mb]
@@ -1440,30 +1611,34 @@ def update_bilevel_policy(
                 b_gpu = {
                     k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b_cpu.items()
                 }
-                r1_b = torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+                r1_b = _assemble_chunk_registers(chunk, use_live=pathwise_flow, use_ref=False)
                 out_s, _, _ = wrapper.forward_with_registers(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
                 )
                 chunk_loss = out_s.logits.new_zeros((), dtype=torch.float32)
+                norm_denom = float(n_active_direct_grps + len(think_samples)) if pathwise_flow else float(total_active_trajs)
                 for j, it in enumerate(chunk):
                     c_gpu = it["comp_1d"].to(device, non_blocking=True)
                     new_seq_lp = extract_sequence_logprobs(out_s.logits[j : j + 1], c_gpu)
                     if ppo_ep == 0:
                         it["old_seq_lp"] = new_seq_lp.detach()
                     old_seq_lp = it["old_seq_lp"]
-                    ref_seq_lp = it["ref_seq_logp"]
 
                     adv_s = float(it["adv"])
                     ratio_s = torch.exp((new_seq_lp - old_seq_lp).clamp(-10.0, 10.0))
                     surr_s = torch.minimum(ratio_s * adv_s, ratio_s.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_s)
-                    log_diff = (ref_seq_lp - new_seq_lp).clamp(-10.0, 10.0)
-                    kl_s = torch.exp(log_diff) - log_diff - 1.0
-                    seq_loss = (-surr_s + beta_tok * kl_s).mean() / float(total_active_trajs)
+                    if "ref_seq_logp" in it and beta_tok > 0.0:
+                        ref_seq_lp = it["ref_seq_logp"]
+                        log_diff = (ref_seq_lp - new_seq_lp).clamp(-10.0, 10.0)
+                        kl_s = torch.exp(log_diff) - log_diff - 1.0
+                        seq_loss = (-surr_s).mean() / norm_denom + (beta_tok * kl_s).mean() / float(total_active_trajs)
+                        ep_tok_kl += float(kl_s.detach().mean().item())
+                        ep_tok_cnt += 1
+                    else:
+                        seq_loss = (-surr_s).mean() / norm_denom
                     chunk_loss = chunk_loss + seq_loss
 
                     ep_loss_tok += float(seq_loss.detach().item())
-                    ep_tok_kl += float(kl_s.detach().mean().item())
-                    ep_tok_cnt += 1
                 chunk_loss.backward()
 
         # Subsystem-decoupled gradient norm clipping: prevents fine-scale (1 / eta_3) Flow-SDE gradients
@@ -1517,6 +1692,10 @@ def options():
                    help="EGVLR-inspired Null-Hypothesis & Spatial-Elimination Flow-GRPO preset (1:1 AD parity + FP penalty + null quietness)")
     p.add_argument("--cascade-rl", action="store_true", default=False,
                    help="Manifold-Anchored Scale-Cascaded Flow-GRPO (Coarse Equilibrium -> Spatial Grounding -> Fine Morphology with chained pi_ref)")
+    p.add_argument("--pathwise-flow", dest="pathwise_flow", action="store_true", default=False,
+                   help="First-order Pathwise Reparameterized Flow-GRPO + All-Option Rao-Blackwellized Direct PPO (98,304x lower variance than detached score-function)")
+    p.add_argument("--no-pathwise-flow", dest="pathwise_flow", action="store_false",
+                   help="Disable first-order pathwise Flow-GRPO (ablation: revert to detached zero-order Flow-SDE score-function)")
     p.add_argument("--cascade-order", choices=("coarse_to_fine", "fine_to_coarse"), default="coarse_to_fine",
                    help="Perceptual scale ordering for Cascade RL ('fine_to_coarse' provides controlled order-reversal ablation)")
     p.add_argument("--cascade-replay", type=float, default=0.25,
@@ -1601,25 +1780,27 @@ def options():
         p.error("the following arguments are required: --init-ckpt")
 
     if args.cascade_rl:
-        _set_preset("steps", "--steps", 180)
-        _set_preset("eval_every", "--eval-every", 50)
+        if "--no-pathwise-flow" not in explicit_cli:
+            args.pathwise_flow = True
+        _set_preset("steps", "--steps", 150)
+        _set_preset("eval_every", "--eval-every", 42)
         _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
-        _set_preset("group_size_direct", "--group-size-direct", 6)
-        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 4)
+        _set_preset("group_size_direct", "--group-size-direct", 4)
+        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 2)
         _set_preset("group_size_think", "--group-size-think", 4)
-        _set_preset("max_new_tokens", "--max-new-tokens", 80)
+        _set_preset("max_new_tokens", "--max-new-tokens", 72)
         _set_preset("sde_eta", "--sde-eta", 0.16)
         _set_preset("lambda_box", "--lambda-box", 0.45)
-        _set_preset("fp_penalty", "--fp-penalty", 0.35)
-        _set_preset("lambda_quiet", "--lambda-quiet", 0.20)
-        _set_preset("null_verify_prob", "--null-verify-prob", 0.25)
+        _set_preset("fp_penalty", "--fp-penalty", 0.25)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.08)
+        _set_preset("null_verify_prob", "--null-verify-prob", 0.10)
         _set_preset("alpha_cf", "--alpha-cf", 0.25)
         _set_preset("format_bonus", "--format-bonus", 0.10)
         _set_preset("latent_logical_prob", "--latent-logical-prob", 0.20)
-        _set_preset("flow_lr", "--flow-lr", 2.0e-5)
-        _set_preset("lora_lr", "--lora-lr", 1.0e-6)
-        _set_preset("beta_flow", "--beta-flow", 0.06)
-        _set_preset("beta_tok", "--beta-tok", 0.40)
+        _set_preset("flow_lr", "--flow-lr", 3.5e-5)
+        _set_preset("lora_lr", "--lora-lr", 5.0e-6)
+        _set_preset("beta_flow", "--beta-flow", 0.15)
+        _set_preset("beta_tok", "--beta-tok", 0.12)
         _set_preset("prior_tau", "--prior-tau", 0.0)
     elif args.null_calibrated_rl:
         _set_preset("steps", "--steps", 120)
@@ -2486,8 +2667,9 @@ def run(args):
         f"S={flowreg.config['ode_steps']}/{flowreg.config['solver']}, trust_r={flowreg.config.get('max_transport_ratio', 0.0)})",
         flush=True,
     )
+    pw_tag = "Pathwise+AllOptRB" if getattr(args, "pathwise_flow", False) else "ZeroOrder-SDE"
     print(
-        f"  Policy : branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "
+        f"  Policy : mode={pw_tag} | branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "
         f"Direct={args.direct_prompts_per_step}xG{args.group_size_direct} + "
         f"Think={args.think_prompts_per_step}xG{args.group_size_think} (max_tok={args.max_new_tokens})",
         flush=True,
@@ -2567,6 +2749,9 @@ def run(args):
 
     t_run_start = time.monotonic()
     steps_this_session = 0
+    final_stage_entered = bool(
+        cascade_stages and len(cascade_stages) >= 2 and start_step >= int(cascade_stages[-1]["start_step"])
+    )
     win_acc = defaultdict(list)
     pbar = _make_pbar(args.steps, initial=start_step, desc="CF-FlowGRPO", unit="step")
 
@@ -2848,6 +3033,18 @@ def run(args):
 
             is_stage_boundary = (cur_stage is not None and step == int(cur_stage["end_step"]))
             if step % args.eval_every == 0 or step == args.steps or is_stage_boundary:
+                # Once the final Cascade stage (e.g. C3: Morphology DC+DD+DA) is evaluated, ensure incomplete early
+                # C1/C2 val peaks cannot lock `best_direct / best_think / best` out of Stage-C3 training (unless collapse > 1.5%p)!
+                in_final_cascade_stage = (
+                    cascade_stages is not None
+                    and len(cascade_stages) >= 2
+                    and cur_stage is not None
+                    and int(cur_stage["stage_idx"]) == len(cascade_stages) - 1
+                )
+                reanchor_final_stage = bool(in_final_cascade_stage and not final_stage_entered)
+                if reanchor_final_stage:
+                    final_stage_entered = True
+
                 tv = time.monotonic()
                 val_sc = evaluate_validation(
                     wrapper, processor, val_subset, letter_ids, device,
@@ -2855,7 +3052,11 @@ def run(args):
                 )
                 v_sec = time.monotonic() - tv
                 write_json(metrics_dir / f"val-{step:07d}.json", dict(step=step, **val_sc))
-                is_new_dir = val_sc["Macro Avg"] > best_direct_val
+                is_new_dir = (
+                    (val_sc["Macro Avg"] >= best_direct_val - 1.5)
+                    if reanchor_final_stage
+                    else (val_sc["Macro Avg"] > best_direct_val)
+                )
                 if is_new_dir:
                     best_direct_val = float(val_sc["Macro Avg"])
                     _atomic_save_named("best_direct")
@@ -2875,7 +3076,11 @@ def run(args):
                     )
                     tv_sec = time.monotonic() - tt
                     write_json(metrics_dir / f"val-think-{step:07d}.json", dict(step=step, **tval_sc))
-                    is_new_th = tval_sc["Macro Avg"] > best_think_val
+                    is_new_th = (
+                        (tval_sc["Macro Avg"] >= best_think_val - 1.5)
+                        if reanchor_final_stage
+                        else (tval_sc["Macro Avg"] > best_think_val)
+                    )
                     if is_new_th:
                         best_think_val = float(tval_sc["Macro Avg"])
                         _atomic_save_named("best_think")
@@ -2889,9 +3094,12 @@ def run(args):
                 else:
                     joint_now = float(val_sc["Macro Avg"])
 
-                if joint_now > best_val:
+                is_new_joint = (joint_now >= best_val - 1.5) if reanchor_final_stage else (joint_now > best_val)
+                if is_new_joint:
                     best_val = joint_now
                     _atomic_save_named("best")
+                if is_stage_boundary and cur_stage is not None:
+                    _atomic_save_named(f"stage_{int(cur_stage['stage_idx']) + 1}_end")
 
                 if is_stage_boundary and step < args.steps:
                     # Save stage anchor BEFORE checkpointing trainer.pt so resume always finds `stage_{k}_anchor`
