@@ -30,6 +30,7 @@ from flowreg_model import (
 from flowreg_train import (
     backward_micro_batch,
     build_corpus_option_stats,
+    build_epoch_records,
     build_thinking_rationale,
     compute_mcq_prior_offsets,
     compute_universal_focal_ce,
@@ -671,12 +672,15 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertEqual(float(sal0[1].abs().max().item()), 0.0)
 
         # Missing component 5 in Query -> Reference patch 5 has no matching part in Query -> high Ref->Query SNR spike!
+        # AND duplicated component 2 (matching texture, 3x mass excess) ALSO spikes in Unit-Z saliency (zero 30x drowning)!
         r_sal = sal0[0, :n_ref]
         missing_spike = float(r_sal[5].item())
+        dup_mass_spike = float(r_sal[2].item())
         intact_mask = torch.ones(n_ref, dtype=torch.bool)
-        intact_mask[torch.tensor([5, 7, 11])] = False
+        intact_mask[torch.tensor([2, 5, 7, 11])] = False
         ref_bg_med = float(r_sal[intact_mask].median().item())
         self.assertGreater(missing_spike / max(1e-6, ref_bg_med), 2.5)
+        self.assertGreater(dup_mass_spike / max(1e-6, ref_bg_med), 2.0)
 
         # Isolate pure Mass-Conservation signal (leave appearance out_proj & out_proj_ref at exact zero!)
         with torch.no_grad():
@@ -858,19 +862,23 @@ class FlowRegUniversalTests(unittest.TestCase):
         }
         rat_def = build_thinking_rationale(rec_def, "Defect Classification", mcq=mcq_dc, grounded=True)
         self.assertTrue(rat_def.startswith("Box: [120, 240, 380, 520] (top left). Cue:"))
-        self.assertIn("Verdict: (B) Deformation.", rat_def)
-        self.assertLess(len(rat_def.split()), 45)
+        self.assertNotIn("Verdict:", rat_def)
+        self.assertNotIn("(B)", rat_def)
+        self.assertNotIn("Deformation", rat_def)
+        self.assertLess(len(rat_def.split()), 38)
 
         rec_norm = {"id": "norm_1", "category": "pcb_connector", "defective": False, "bbox_norm": None}
         mcq_ad_n = {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}
         rat_norm = build_thinking_rationale(rec_norm, "Anomaly Detection", mcq=mcq_ad_n, grounded=True)
         self.assertTrue(rat_norm.startswith("Box: none. Cue:"))
-        self.assertIn("Verdict: (A) No.", rat_norm)
+        self.assertNotIn("Verdict:", rat_norm)
+        self.assertNotIn("(A)", rat_norm)
 
         mcq_oa = {"task": "Object Analysis", "options": {"A": "4 pins", "B": "8 pins"}, "answer": "B"}
         rat_oa = build_thinking_rationale(rec_def, "Object Analysis", mcq=mcq_oa, grounded=True)
         self.assertTrue(rat_oa.startswith("Box: global. Cue:"))
-        self.assertIn("Verdict: (B) 8 pins.", rat_oa)
+        self.assertNotIn("Verdict:", rat_oa)
+        self.assertNotIn("8 pins", rat_oa)
 
         # 2. Seam-free latent compositional episodes + post-ViT Layer-0 token grid perturbation + register-aligned Teacher
         with tempfile.TemporaryDirectory() as tmp:
@@ -1133,24 +1141,73 @@ class FlowRegUniversalTests(unittest.TestCase):
             self.assertIn(ep0["id"], t_cache)
             self.assertGreater(float(mod.velocity_net.vis_pos_proj.weight.grad.abs().sum().item()), 0.0)
 
-        # 4. Verify --grounded-flow CLI preset
+        # 4. Verify --grounded-flow CLI preset + explicit CLI override safety + Counterfactual Twin prior neutrality
         old_argv = sys.argv
         try:
             sys.argv = ["flowreg_train.py", "flow", "--grounded-flow"]
             parsed_gf = options()
+            sys.argv = ["flowreg_train.py", "flow", "--grounded-flow", "--saliency-topk", "32", "--think-prob", "0.25"]
+            parsed_ovr = options()
         finally:
             sys.argv = old_argv
         self.assertTrue(parsed_gf.pos2d)
         self.assertTrue(parsed_gf.bidirectional_l0)
         self.assertTrue(parsed_gf.mass_l0)
         self.assertTrue(parsed_gf.grounded_think)
-        self.assertEqual(parsed_gf.saliency_topk, 64)
-        self.assertEqual(parsed_gf.teacher_mode, "register_aligned")
-        self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.22)
-        self.assertAlmostEqual(parsed_gf.think_prob, 0.50)
+        self.assertEqual(parsed_gf.saliency_topk, 0)
+        self.assertEqual(parsed_gf.teacher_mode, "visual_semantic")
+        self.assertTrue(parsed_gf.multi_scale_teacher)
+        self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.20)
+        self.assertAlmostEqual(parsed_gf.think_prob, 0.35)
         self.assertEqual(parsed_gf.val_think_images, 72)
         self.assertEqual(parsed_gf.max_pixels, 1003520)
         self.assertIn("-BiSNRMassL0-Pos2D-GThink-", str(parsed_gf.out))
+        self.assertEqual(parsed_ovr.saliency_topk, 32)
+        self.assertAlmostEqual(parsed_ovr.think_prob, 0.25)
+
+        # 5. Verify build_epoch_records preserves 100% of intact Normals and calibrates epoch LA prior exactly
+        with tempfile.TemporaryDirectory() as tmp2:
+            im2 = Path(tmp2) / "norm.png"
+            Image.new("RGB", (48, 48), (60, 70, 80)).save(im2)
+            base_rows = []
+            for idx_n in range(20):
+                base_rows.append({
+                    "id": f"n_{idx_n}",
+                    "image": str(im2),
+                    "ref": str(im2),
+                    "defective": False,
+                    "mcqs": [{"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}],
+                })
+            for idx_d in range(25):
+                base_rows.append({
+                    "id": f"d_{idx_d}",
+                    "image": str(im2),
+                    "ref": str(im2),
+                    "defective": True,
+                    "mcqs": [{"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "Yes.", "B": "No."}, "answer": "A"}],
+                })
+            ep_recs = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
+            ep_recs_repeat = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
+            self.assertEqual([r["id"] for r in ep_recs], [r["id"] for r in ep_recs_repeat])
+            # All 20 intact Normal records remain untouched (`defective == False`)!
+            n_intact_norm = sum(not r["defective"] for r in ep_recs)
+            n_twins = sum(bool(r.get("is_latent_logical")) for r in ep_recs)
+            self.assertEqual(n_intact_norm, 20)
+            self.assertGreater(n_twins, 4)
+            self.assertEqual(len(ep_recs), 45 + n_twins)
+
+            # Epoch-calibrated option_stats tracks the true post-twin Yes:No ratio (zero unaccounted +0.37 nat drift!)
+            ep_stats = build_corpus_option_stats(ep_recs)
+            self.assertEqual(ep_stats["gold"]["no"], 20)
+            self.assertEqual(ep_stats["gold"]["yes"], 25 + n_twins)
+            # And 'logical anomaly' has ~1:3 gold-to-distractor balance across twins (never 100% win-rate penalty!)
+            many_twins = [plan_seam_free_latent_episode(base_rows[0], random.Random(900 + k), f"m{k}") for k in range(120)]
+            twin_stats = build_corpus_option_stats(many_twins)
+            la_app = twin_stats["appear"]["logical anomaly"]
+            la_win = twin_stats["gold"]["logical anomaly"]
+            self.assertEqual(la_app, 120)
+            self.assertGreaterEqual(la_win, 18)
+            self.assertLessEqual(la_win, 42)
 
 
 if __name__ == "__main__":

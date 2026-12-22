@@ -270,11 +270,13 @@ def _concise_first_clause(text, max_words=22):
 def build_thinking_rationale(record, task, mcq=None, grounded=False):
     """Select concise grounded <think> evidence matched to defect vs intact-object task.
 
-    When ``grounded=True`` and ``mcq`` is provided, builds the compact (~35-token) Spatially-Grounded
-    Deductive format: ``Box: [x1, y1, x2, y2] (loc) | none | global. Cue: ... Verdict: (X) <option>.``
+    When ``grounded=True``, builds the strictly Pre-Verdict (~25-token) Spatially-Grounded
+    Deductive format: ``Box: [x1, y1, x2, y2] (loc) | none | global. Cue: <visual evidence>.``
+    Never embeds ``mcq['answer']`` or verbatim option text inside ``<think>``, ensuring 0%
+    teacher-forcing copy shortcut so ``</think>\\nAnswer: X`` sends 100% calibrated gradients to ``R_1``.
     """
     prod = str(record.get("category") or "product").replace("_", " ")
-    if not grounded or mcq is None:
+    if not grounded:
         if task in ("Object Analysis", "Object Classification"):
             if (not record.get("defective")) and record.get("rich_evidence"):
                 return str(record["rich_evidence"]).strip()
@@ -282,18 +284,14 @@ def build_thinking_rationale(record, task, mcq=None, grounded=False):
         ev = str(record.get("rich_evidence") or "").strip()
         return ev if ev else concise_summary(record)
 
-    ans = str(mcq.get("answer") or "").strip().upper()
-    opts = mcq.get("options") or {}
-    gold_txt = _concise_first_clause(opts.get(ans, ans), max_words=14).rstrip(".")
-
     if task in ("Object Analysis", "Object Classification"):
-        return f"Box: global. Cue: intact overall structure and attributes of the {prod}. Verdict: ({ans}) {gold_txt}."
+        if (not record.get("defective")) and record.get("rich_evidence"):
+            cue_obj = _concise_first_clause(record["rich_evidence"], max_words=22)
+            return f"Box: global. Cue: {cue_obj}"
+        return f"Box: global. Cue: intact overall structure, geometry, and attributes of the {prod}."
 
     if not record.get("defective"):
-        return (
-            f"Box: none. Cue: all components, layout, and surfaces match the normal reference. "
-            f"Verdict: ({ans}) {gold_txt}."
-        )
+        return f"Box: none. Cue: all components, layout, and surfaces of the {prod} match the normal reference."
 
     bbox_n = record.get("bbox_norm")
     loc = str(record.get("location") or "").strip()
@@ -307,7 +305,7 @@ def build_thinking_rationale(record, task, mcq=None, grounded=False):
 
     ev_raw = str(record.get("rich_evidence") or "").strip()
     cue = _concise_first_clause(ev_raw if ev_raw else concise_summary(record), max_words=22)
-    return f"Box: {box_str}. Cue: {cue} Verdict: ({ans}) {gold_txt}."
+    return f"Box: {box_str}. Cue: {cue}"
 
 
 _THUMB_FG_BG_CACHE = {}
@@ -383,27 +381,41 @@ def _build_shuffled_mcq(task, question, gold_text, distractors, rng):
     return {"task": task, "question": question, "options": opts, "answer": ans}
 
 
+_LATENT_PHYSICAL_TAXONOMY = (
+    "Scratch", "Hairline crack", "Deep fracture", "Chipped edge", "Dent",
+    "Pit or pinhole", "Perforation / hole", "Surface abrasion", "Deformation / warp",
+    "Bent lead or pin", "Loose or broken seal", "Surface contamination",
+    "Oil or liquid stain", "Discoloration / tint shift", "Corrosion / rust",
+    "Oxidation", "Burn or scorch mark", "Foreign debris", "Peeling / delamination",
+    "Blister or bulge", "Tear or cut", "Burr or excess flash",
+)
+
+
 def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
     """Create a zero-pixel-seam post-ViT latent compositional anomaly episode from a real paired normal record."""
     fg_boxes, bg_box = _estimate_fg_bg_norm_boxes(record["image"])
     op_kind = rng.choice(("omission", "duplication", "misplacement"))
+    use_umbrella_logical = (rng.random() < 0.25)
     if op_kind == "omission":
         dst_box = list(rng.choice(fg_boxes))
         src_box = list(bg_box)
-        dc_gold = rng.choice(("Logical anomaly", "Missing component", "Incomplete assembly"))
+        dc_gold = "Logical anomaly" if use_umbrella_logical else rng.choice(("Missing component", "Incomplete assembly"))
+        other_logical = ("Extra component", "Misalignment")
         cue_noun = "missing structural component leaving an unexpected gap"
     elif op_kind == "duplication":
         src_box = list(fg_boxes[0])
         # Place duplicated component on background or distinct region
         alt_candidates = [b for b in ([bg_box] + fg_boxes[1:]) if abs(b[0] - src_box[0]) + abs(b[1] - src_box[1]) >= 220]
         dst_box = list(rng.choice(alt_candidates)) if alt_candidates else [1000 - src_box[2], 1000 - src_box[3], 1000 - src_box[0], 1000 - src_box[1]]
-        dc_gold = rng.choice(("Logical anomaly", "Extra component", "Logical defect"))
+        dc_gold = "Logical anomaly" if use_umbrella_logical else "Extra component"
+        other_logical = ("Missing component", "Misalignment", "Incomplete assembly")
         cue_noun = "duplicated extra component violating expected part count"
     else:
         src_box = list(fg_boxes[0])
         far = [b for b in fg_boxes[1:] if abs(b[0] - src_box[0]) + abs(b[1] - src_box[1]) >= 200]
         dst_box = list(rng.choice(far)) if far else list(bg_box)
-        dc_gold = rng.choice(("Logical anomaly", "Misalignment", "Structural defect"))
+        dc_gold = "Logical anomaly" if use_umbrella_logical else "Misalignment"
+        other_logical = ("Missing component", "Extra component", "Incomplete assembly")
         cue_noun = "misplaced component shifted from its normal reference layout"
 
     loc = _region_from_norm_box(dst_box)
@@ -430,15 +442,21 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
         [r.capitalize() for r in alt_locs],
         rng,
     )
-    phys_distractors = rng.sample(
-        ["Physical defect", "Scratch", "Crack", "Surface contamination", "Discoloration", "Peeling"],
-        3,
-    )
+    # Keep 1:3 gold-to-distractor balance across OPEN_DEFECT_TAXONOMY & 'Logical anomaly' (zero LA skew!)
+    if use_umbrella_logical:
+        dc_distractors = list(rng.sample(_LATENT_PHYSICAL_TAXONOMY, 3))
+    else:
+        comp_distractor = "Logical anomaly"
+        phys_two = rng.sample(_LATENT_PHYSICAL_TAXONOMY, 2)
+        if rng.random() < 0.5:
+            dc_distractors = [comp_distractor, rng.choice(other_logical), phys_two[0]]
+        else:
+            dc_distractors = [comp_distractor, phys_two[0], phys_two[1]]
     dc_mcq = _build_shuffled_mcq(
         "Defect Classification",
         "There is a defect in the object. What is the type of the defect?",
         dc_gold,
-        phys_distractors,
+        dc_distractors,
         rng,
     )
     dd_mcq = _build_shuffled_mcq(
@@ -470,6 +488,35 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
     ep["_latent_op"] = {"op": op_kind, "dst_box": dst_box, "src_box": src_box}
     ep["mcqs"] = [ad_mcq, dl_mcq, dc_mcq, dd_mcq] + kept_obj_mcqs
     return ep
+
+
+def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0):
+    """Build deterministic per-epoch record stream preserving 100% of intact Normal records.
+
+    Instead of overwriting Normal (`"No."`) records when ``latent_logical_prob > 0`` (which previously
+    deleted 22% of null-hypothesis supervision and induced an unaccounted +0.37-nat `"Yes."` prior bias),
+    this appends seam-free latent compositional anomalies as **paired counterfactual twins** alongside
+    their intact normal originals, then deterministically shuffles the epoch stream.
+    """
+    prob = float(latent_logical_prob or 0.0)
+    ep_rng = random.Random(int(seed) + int(epoch))
+    order = list(range(len(train_rows)))
+    ep_rng.shuffle(order)
+    if prob <= 0.0:
+        return [train_rows[idx] for idx in order]
+
+    records = []
+    for idx in order:
+        raw_rec = train_rows[idx]
+        records.append(raw_rec)
+        if (not raw_rec.get("defective")) and raw_rec.get("ref") is not None:
+            twin_rng = random.Random(int(seed) * 10007 + int(epoch) * 997 + int(idx))
+            if twin_rng.random() < prob:
+                records.append(
+                    plan_seam_free_latent_episode(raw_rec, twin_rng, episode_tag=f"e{epoch}_r{idx}")
+                )
+    ep_rng.shuffle(records)
+    return records
 
 
 def encode_student_thinking(processor, record, mcq, device, grounded=False):
@@ -925,7 +972,7 @@ def options():
                         help="Bridge source noise scale (0.35 prevents x_t shortcut attenuation under NullEqFM)")
     parser.add_argument("--teacher-mode", choices=("register_aligned", "visual_semantic", "visual_only"), default="visual_semantic")
     parser.add_argument("--grounded-flow", action="store_true", default=False,
-                        help="Unified 3-Pillar FlowReg preset: 2D Fourier pos + BiSNR+MassL0 + Dual-Focus(top64) + Register-Aligned Teacher + Seam-Free Latent Logical + Box-Grounded <think>")
+                        help="Unified 3-Pillar FlowReg preset: 2D Fourier pos + Unit-Z BiSNR+MassL0 + Full-Rank Multi-Scale Teacher + Paired Counterfactual Twins + Pre-Verdict Box-Grounded <think>")
 
     # Universal task-agnostic & class-agnostic FlowReg architecture switches
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
@@ -1140,20 +1187,31 @@ def options():
         args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
     elif args.grounded_flow:
-        # Unified 3-Pillar FlowReg (Continuous Perception in Flow + Grounded Deduction in <think>)
+        # Unified 3-Pillar FlowReg (2D BiSNR+MassL0 + Full-Rank Multi-Scale Flow + Pre-Verdict Grounded <think>)
+        explicit_cli = {tok.split("=")[0] for tok in sys.argv[1:] if tok.startswith("--")}
         args.use_l0_comparison = True
         args.robust_snr_l0 = True
         args.bidirectional_l0 = True
         args.mass_l0 = True
         args.pos2d = True
-        args.saliency_topk = 64
-        args.teacher_mode = "register_aligned"
-        args.grounded_think = True
-        args.latent_logical_prob = 0.22
-        args.think_prob = 0.50
-        args.val_think_images = 72
-        args.lambda_kl = 0.22
-        args.max_pixels = 1003520
+        if "--saliency-topk" not in explicit_cli:
+            args.saliency_topk = 0
+        if "--teacher-mode" not in explicit_cli:
+            args.teacher_mode = "visual_semantic"
+        if "--no-multi-scale-teacher" not in explicit_cli:
+            args.multi_scale_teacher = True
+        if "--no-grounded-think" not in explicit_cli:
+            args.grounded_think = True
+        if "--latent-logical-prob" not in explicit_cli:
+            args.latent_logical_prob = 0.20
+        if "--think-prob" not in explicit_cli:
+            args.think_prob = 0.35
+        if "--val-think-images" not in explicit_cli:
+            args.val_think_images = 72
+        if "--lambda-kl" not in explicit_cli:
+            args.lambda_kl = 0.22
+        if "--max-pixels" not in explicit_cli:
+            args.max_pixels = 1003520
 
     if args.prompt_cross_attn:
         args.condition_on_question = True
@@ -2327,8 +2385,15 @@ def run(args):
         param_groups.append({"params": lora_params, "lr": args.lora_lr, "base_lr": args.lora_lr})
     optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
 
-    steps_per_epoch = math.ceil(len(train_rows) / args.grad_accum)
-    total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
+    epoch_schedules = [
+        build_epoch_records(train_rows, args.latent_logical_prob, args.seed, ep)
+        for ep in range(args.epochs)
+    ]
+    total_steps = (
+        args.max_steps
+        if args.max_steps > 0
+        else sum(math.ceil(len(recs) / args.grad_accum) for recs in epoch_schedules)
+    )
     warmup_steps = int(round(total_steps * args.warmup_ratio))
     dispersion_bank = RegisterDispersionBank(max_size=48, margin=args.disp_margin) if args.lambda_disp > 0.0 else None
 
@@ -2348,26 +2413,33 @@ def run(args):
             torch.cuda.set_rng_state(state["cuda_rng"])
         random.setstate(state["python_rng"])
 
+    def _calibrate_epoch_priors(ep_rows):
+        n_n = sum(not r["defective"] for r in ep_rows)
+        n_d = sum(bool(r["defective"]) for r in ep_rows)
+        if args.uniform_loss:
+            if args.balance_ad_prior and n_n > 0 and n_d > 0:
+                n_tot = float(n_n + n_d)
+                norm_w = 0.5 * n_tot / float(n_n)
+                args._ad_def_weight = 0.5 * n_tot / float(n_d)
+            else:
+                norm_w = 1.0
+                args._ad_def_weight = 1.0
+        else:
+            norm_w = (float(n_d) / float(max(1, n_n))) if n_n > 0 else 1.0
+            args._ad_def_weight = 1.0
+        args._option_stats = (
+            build_corpus_option_stats(ep_rows)
+            if float(getattr(args, "logit_adjust_tau", 0.0)) > 0.0
+            else None
+        )
+        return norm_w
+
+    ep0_rows = epoch_schedules[0] if epoch_schedules else train_rows
+    ad_norm_weight = _calibrate_epoch_priors(ep0_rows)
     n_norm = sum(not r["defective"] for r in train_rows)
-    n_def_total = sum(bool(r["defective"]) for r in train_rows)
     n_phys = sum(r["defective"] and r.get("anomaly_regime", "physical") != "logical" for r in train_rows)
     n_logi = sum(r.get("anomaly_regime") == "logical" for r in train_rows)
-    if args.uniform_loss:
-        if args.balance_ad_prior and n_norm > 0 and n_def_total > 0:
-            n_tot_ad = float(n_norm + n_def_total)
-            ad_norm_weight = 0.5 * n_tot_ad / float(n_norm)
-            args._ad_def_weight = 0.5 * n_tot_ad / float(n_def_total)
-        else:
-            ad_norm_weight = 1.0
-            args._ad_def_weight = 1.0
-    else:
-        ad_norm_weight = (float(n_def_total) / float(max(1, n_norm))) if n_norm > 0 else 1.0
-        args._ad_def_weight = 1.0
-    args._option_stats = (
-        build_corpus_option_stats(train_rows)
-        if float(getattr(args, "logit_adjust_tau", 0.0)) > 0.0
-        else None
-    )
+    n_twins_ep0 = max(0, len(ep0_rows) - len(train_rows))
     backbone_desc = (
         f"backbone 100% frozen"
         if n_lora == 0
@@ -2393,9 +2465,10 @@ def run(args):
         f"  Params : {n_params:,} trainable ({100.0 * n_params / n_total:.2f}% of {n_total / 1e9:.2f}B; {backbone_desc})",
         flush=True,
     )
+    twin_desc = f" + cf_twins={n_twins_ep0:,}/ep -> {len(ep0_rows):,}/ep" if n_twins_ep0 > 0 else ""
     print(
-        f"  Data   : train={len(train_rows):,} img (norm={n_norm:,}, phys={n_phys:,}, logical={n_logi:,}; "
-        f"{sum(len(r['mcqs']) for r in train_rows):,} MCQs) | val={len(val_subset):,} img "
+        f"  Data   : train={len(train_rows):,} img (norm={n_norm:,}, phys={n_phys:,}, logical={n_logi:,}{twin_desc}; "
+        f"{sum(len(r['mcqs']) for r in ep0_rows):,} MCQs/ep) | val={len(val_subset):,} img "
         f"({sum(len(r['mcqs']) for r in val_subset):,} MCQs)",
         flush=True,
     )
@@ -2503,26 +2576,15 @@ def run(args):
 
     try:
         for epoch in range(start_epoch, args.epochs):
-            order = list(range(len(train_rows)))
-            random.Random(args.seed + epoch).shuffle(order)
+            epoch_records = epoch_schedules[epoch]
+            ad_norm_weight = _calibrate_epoch_priors(epoch_records)
             cursor_begin = start_cursor if epoch == start_epoch else 0
 
             # Pre-decide per-image RNG choices deterministically on main thread so multi-threaded
             # prefetch is 100% deterministic across any --workers setting!
             epoch_jobs = []
-            for cur_idx in range(cursor_begin, len(order)):
-                raw_rec = train_rows[order[cur_idx]]
-                if (
-                    args.latent_logical_prob > 0.0
-                    and (not raw_rec.get("defective"))
-                    and raw_rec.get("ref") is not None
-                    and (probe_rng.random() < args.latent_logical_prob)
-                ):
-                    rec = plan_seam_free_latent_episode(
-                        raw_rec, probe_rng, episode_tag=f"e{epoch}_i{cur_idx}"
-                    )
-                else:
-                    rec = raw_rec
+            for cur_idx in range(cursor_begin, len(epoch_records)):
+                rec = epoch_records[cur_idx]
                 rec_id = str(rec.get("id") or rec["image"])
                 think_flags = [
                     (args.think_prob > 0.0) and (probe_rng.random() < args.think_prob)
@@ -2613,7 +2675,7 @@ def run(args):
                 win_correct.update(st["correct"])
                 win_total.update(st["total"])
 
-                is_last_in_epoch = (last_cursor + 1 == len(order))
+                is_last_in_epoch = (last_cursor + 1 == len(epoch_records))
                 if accum_count >= args.grad_accum or is_last_in_epoch:
                     if accum_count < args.grad_accum:
                         scale_fix = float(args.grad_accum) / float(accum_count)

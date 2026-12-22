@@ -195,12 +195,13 @@ def compute_box_grounding_score(raw_text, record, task):
 
 
 def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=0.0):
-    """Symmetric Null-Hypothesis & Spatial-Consistency Penalty (EGVLR-inspired false-alarm suppression).
+    """Bayes-Symmetric Null-Hypothesis & Spatial-Consistency Penalty (Direct & `<think>` parity).
 
-    - On Normal images (`defective == False`): penalizes affirmative hallucinations — predicting a defect
-      (`is_correct == False`) or fabricating a localized defect `Box: [x1, y1, x2, y2]` when the query matches
-      the normal reference.
-    - On Defective images (`defective == True`): penalizes premature `Box: none` collapse.
+    - On Normal images (`defective == False`): penalizes Type-I false alarms (`is_correct == False`)
+      and hallucinated localized `Box: [x1, y1, x2, y2]` coordinates (`-pen_w` if both, `-0.75 * pen_w` if one).
+    - On Defective images (`defective == True`): symmetrically penalizes Type-II missed defects
+      (`is_correct == False`) and premature `Box: none` collapse (`-pen_w` if both, `-0.75 * pen_w` if one),
+      eliminating Direct-mode `"No."` drift while enforcing `<think>` box-verdict consistency.
     """
     pen_w = float(fp_penalty)
     if pen_w <= 0.0 or not isinstance(record, dict):
@@ -214,8 +215,10 @@ def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=
         if (not bool(is_correct)) or kind == "box":
             return -0.75 * pen_w
         return 0.0
-    if kind == "none":
-        return -0.65 * pen_w
+    if (not bool(is_correct)) and kind == "none":
+        return -pen_w
+    if (not bool(is_correct)) or kind == "none":
+        return -0.75 * pen_w
     return 0.0
 
 
@@ -2064,7 +2067,7 @@ def run(args):
                     args.latent_logical_prob > 0.0
                     and paired_norm_rows
                     and bool(rec_cur.get("defective"))
-                    and mcq_cur["task"] in ("Defect Classification", "Defect Localization", "Defect Description")
+                    and mcq_cur["task"] in ("Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description")
                     and (ep_rng.random() < args.latent_logical_prob)
                 ):
                     norm_src = ep_rng.choice(paired_norm_rows)

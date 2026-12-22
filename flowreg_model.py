@@ -339,6 +339,15 @@ def _resolve_span_grid_hw(thw_row, n_tok):
     return None
 
 
+def _mad_outlier_zscore(vals_1d):
+    """Dimensionless outlier-centered MAD z-score `[N]` (`0` at median; exact `0` when `N < 4`)."""
+    if vals_1d.numel() < 4:
+        return torch.zeros_like(vals_1d)
+    med = vals_1d.median()
+    mad = (vals_1d - med).abs().median()
+    return (vals_1d - med) / (1.4826 * mad + 1e-5)
+
+
 class CrossImageComparisonBlock(nn.Module):
     """Trainable L0 post-ViT Cross-Image Comparison Attention (O(N) Flash/SDPA memory).
 
@@ -475,18 +484,19 @@ class CrossImageComparisonBlock(nn.Module):
                 raw_diff_q = vq_2d - matched_r
                 if self.robust_snr:
                     diff_q = raw_diff_q - raw_diff_q.mean(dim=0, keepdim=True)
+                    mags_q = diff_q.detach().norm(dim=-1)
                     if nq >= 4:
-                        mags = diff_q.detach().norm(dim=-1)
-                        med = mags.median()
-                        mad = (mags - med).abs().median()
-                        z = (mags - med) / (1.4826 * mad + 1e-5)
+                        z_q = _mad_outlier_zscore(mags_q)
                         # Outlier-centered smooth SNR gate (z=0 -> 0.27, z=1 -> 0.50, z=3 -> 0.88):
                         # suppresses background/pose floor while preserving localized anomalies of any scale (<50% area)
-                        snr_gate = torch.sigmoid(z - 1.0).unsqueeze(-1)
+                        snr_gate = torch.sigmoid(z_q - 1.0).unsqueeze(-1)
                         diff_q = diff_q * snr_gate
+                        sal[b, q_idx] = F.softplus(z_q)
+                    else:
+                        sal[b, q_idx] = mags_q
                 else:
                     diff_q = raw_diff_q
-                sal[b, q_idx] = diff_q.detach().norm(dim=-1)
+                    sal[b, q_idx] = diff_q.detach().norm(dim=-1)
                 feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
                 out[b, q_idx] = self.out_proj(feat_q)
 
@@ -500,18 +510,19 @@ class CrossImageComparisonBlock(nn.Module):
                     raw_diff_r = vr_2d - matched_q
                     if self.robust_snr:
                         diff_r = raw_diff_r - raw_diff_r.mean(dim=0, keepdim=True)
+                        mags_r = diff_r.detach().norm(dim=-1)
                         if nr >= 4:
-                            mags_r = diff_r.detach().norm(dim=-1)
-                            med_r = mags_r.median()
-                            mad_r = (mags_r - med_r).abs().median()
-                            z_r = (mags_r - med_r) / (1.4826 * mad_r + 1e-5)
+                            z_r = _mad_outlier_zscore(mags_r)
                             # Symmetric outlier-centered SNR gate on Ref->Query: suppresses 3D pose floor
                             # while lighting up missing/displaced components present in Ref but absent in Query
                             snr_gate_r = torch.sigmoid(z_r - 1.25).unsqueeze(-1)
                             diff_r = diff_r * snr_gate_r
+                            sal[b, r_idx] = F.softplus(z_r)
+                        else:
+                            sal[b, r_idx] = mags_r
                     else:
                         diff_r = raw_diff_r
-                    sal[b, r_idx] = diff_r.detach().norm(dim=-1)
+                        sal[b, r_idx] = diff_r.detach().norm(dim=-1)
                     feat_r = self.fuse_ref(torch.cat([diff_r, diff_r.abs()], dim=-1))
                     out[b, r_idx] = self.out_proj_ref(feat_r)
 
@@ -521,17 +532,35 @@ class CrossImageComparisonBlock(nn.Module):
                     attn_qr = torch.softmax(logits_qr, dim=-1)
                     # Per-head Reference patch mass excess (+1 = duplicated in Query) / deficit (-1 = missing in Query)
                     mass_r = torch.tanh((float(nr) / float(max(1, nq))) * attn_qr.sum(dim=1).transpose(0, 1) - 1.0)
-                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r, mass_r.abs()], dim=-1))
 
                     qr_m = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
                     kq_m = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
                     logits_rq = torch.matmul(qr_m[0], kq_m[0].transpose(-2, -1)) * scale  # [H, N_r, N_q]
                     attn_rq = torch.softmax(logits_rq, dim=-1)
                     mass_q = torch.tanh((float(nq) / float(max(1, nr))) * attn_rq.sum(dim=1).transpose(0, 1) - 1.0)
-                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q, mass_q.abs()], dim=-1))
-                    # Expose mass excess/deficit to Top-K Dual-Focus register mask even when textures match
-                    sal[b, r_idx] = sal[b, r_idx] + 0.5 * mass_r.detach().abs().mean(dim=-1)
-                    sal[b, q_idx] = sal[b, q_idx] + 0.5 * mass_q.detach().abs().mean(dim=-1)
+
+                    if self.robust_snr:
+                        if nr >= 4:
+                            z_mass_r = _mad_outlier_zscore(mass_r.detach().abs().mean(dim=-1))
+                            mass_r_feat = mass_r * torch.sigmoid(z_mass_r - 1.25).unsqueeze(-1)
+                            # Unit-Z saliency parity: 1:1 dimensionless scale between BiSNR appearance & MassL0 count anomalies
+                            sal[b, r_idx] = torch.maximum(sal[b, r_idx], F.softplus(z_mass_r))
+                        else:
+                            mass_r_feat = mass_r
+                        if nq >= 4:
+                            z_mass_q = _mad_outlier_zscore(mass_q.detach().abs().mean(dim=-1))
+                            mass_q_feat = mass_q * torch.sigmoid(z_mass_q - 1.0).unsqueeze(-1)
+                            sal[b, q_idx] = torch.maximum(sal[b, q_idx], F.softplus(z_mass_q))
+                        else:
+                            mass_q_feat = mass_q
+                    else:
+                        mass_r_feat = mass_r
+                        mass_q_feat = mass_q
+                        sal[b, r_idx] = sal[b, r_idx] + 0.5 * mass_r.detach().abs().mean(dim=-1)
+                        sal[b, q_idx] = sal[b, q_idx] + 0.5 * mass_q.detach().abs().mean(dim=-1)
+
+                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r_feat, mass_r_feat.abs()], dim=-1))
+                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q_feat, mass_q_feat.abs()], dim=-1))
                 continue
 
             g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
@@ -2105,6 +2134,17 @@ def build_teacher_inputs(
         rich_ev = str(record.get("rich_evidence") or "").strip()
         slot_facts = record.get("slot_facts")
         if rich_ev and int(num_slots) == 1:
+            bbox_n = record.get("bbox_norm")
+            loc_txt = str(record.get("location") or "").strip()
+            if (
+                record.get("defective")
+                and isinstance(bbox_n, (list, tuple))
+                and len(bbox_n) == 4
+                and not rich_ev.startswith("Box:")
+            ):
+                b4 = [max(0, min(1000, int(round(float(v))))) for v in bbox_n]
+                box_hdr = f"Box: [{b4[0]}, {b4[1]}, {b4[2]}, {b4[3]}]" + (f" ({loc_txt}). " if loc_txt else ". ")
+                rich_ev = box_hdr + rich_ev
             # Tokenize FULL untruncated rich_evidence (zero " . . ." padding, zero DA truncation!)
             full_ids = processor.tokenizer.encode(" " + rich_ev, add_special_tokens=False)[:160]
             if not full_ids:

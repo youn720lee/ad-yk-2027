@@ -848,11 +848,17 @@ class FlowRegGRPOTests(unittest.TestCase):
         # Premature `Box: none` on Defective image -> negative missed-grounding penalty
         self.assertLess(
             fg.compute_null_spatial_penalty(
-                "<think>Box: none. Verdict: (A) No.</think>\nAnswer: A",
+                "<think>Box: none.</think>\nAnswer: A",
                 rec_def, "Anomaly Detection", is_correct=False, fp_penalty=0.45,
             ),
             -0.25,
         )
+        # Direct-mode (`raw_text=""`) Bayes-Symmetric parity: Type-I false alarm == Type-II missed defect!
+        pen_dir_fp = fg.compute_null_spatial_penalty("", rec_norm, "Anomaly Detection", is_correct=False, fp_penalty=0.45)
+        pen_dir_fn = fg.compute_null_spatial_penalty("", rec_def, "Anomaly Detection", is_correct=False, fp_penalty=0.45)
+        self.assertAlmostEqual(pen_dir_fp, -0.75 * 0.45, places=6)
+        self.assertAlmostEqual(pen_dir_fn, pen_dir_fp, places=6)
+        self.assertEqual(fg.compute_null_spatial_penalty("", rec_def, "Anomaly Detection", is_correct=True, fp_penalty=0.45), 0.0)
 
         # Null-Hypothesis Calibration / Local Decoy episode builder
         rng = random.Random(42)
