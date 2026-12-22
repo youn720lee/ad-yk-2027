@@ -399,6 +399,183 @@ class FlowRegEvalFastTests(unittest.TestCase):
         self.assertEqual(len(rows_v), 1)
         self.assertIn(rows_v[0][5], ("A", "B"))
 
+    def test_dual_depth_residual_wise_lora_l0_peak_and_fast_slow_fusion(self):
+        from contextlib import contextmanager
+        from flowreg_model import compute_l0_spatial_peak_ratios
+
+        # 1. Bidirectional Layer-0 Spatial Peak-to-Median Saliency separates physical & MassL0 missing-part
+        #    anomalies (>3x) even when Layer-4 scalar ||Delta R||_rms / ||R_0||_rms is 1.03x flat!
+        sal = torch.ones((3, 40), dtype=torch.float32) * 0.50
+        roles = torch.tensor([[1] * 20 + [2] * 20] * 3, dtype=torch.long)
+        mask = torch.ones((3, 40), dtype=torch.bool)
+        # Item 0: Rotated/glare Normal (diffuse 0.50..0.60 across patches -> low peak-to-median ~1.15)
+        sal[0, 20:40] = 0.55
+        # Item 1: Physical micro-defect (Query patches 22..23 spike to 4.5 -> peak-to-median ~9.0)
+        sal[1, 22:24] = 4.50
+        # Item 2: MVTec-LOCO missing-part logical defect (Query clean 0.50, Reference patches 4..5 spike to 3.8!)
+        sal[2, 4:6] = 3.80
+        flat_delta = torch.ones((3, 6, 16), dtype=torch.float32) * 0.086
+        flat_r0 = torch.ones((3, 6, 16), dtype=torch.float32) * 1.000
+        ctx_l0 = {
+            "vis_saliency": sal,
+            "vis_roles_compact": roles,
+            "vis_mask_compact": mask,
+            "delta_tensor": flat_delta,
+            "captured_reg_before": flat_r0,
+        }
+        l0_peaks = compute_l0_spatial_peak_ratios(ctx_l0)
+        self.assertIsNotNone(l0_peaks)
+        self.assertLess(float(l0_peaks[0].item()), 1.5)
+        self.assertGreater(float(l0_peaks[1].item()), 5.0)
+        self.assertGreater(float(l0_peaks[2].item()), 5.0)
+        # Confirm evaluator selects L0 spatial peak ratios instead of flat 0.086 Layer-4 transport norm
+        extracted = fef._extract_batch_anomaly_ratios(ctx_l0)
+        self.assertTrue(torch.allclose(extracted, l0_peaks))
+
+        # 2. Weight-space WiSE-LoRA scaling (`lora_B` linear damping, zero extra FLOPs)
+        class _MockLoRALinear(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lora_B = nn.ModuleDict({"default": nn.Linear(4, 4, bias=False)})
+                with torch.no_grad():
+                    self.lora_B["default"].weight.fill_(2.0)
+
+        mock_peft = nn.Sequential(_MockLoRALinear(), _MockLoRALinear())
+        self.assertEqual(fef.apply_wise_lora_scale(mock_peft, 1.0), 0)
+        self.assertEqual(fef.apply_wise_lora_scale(mock_peft, 0.65), 2)
+        self.assertTrue(torch.allclose(mock_peft[0].lora_B["default"].weight, torch.full((4, 4), 1.30)))
+
+        # 3. Dual-Depth Perceptual-Semantic Residual breaks the 1D GoodsAD-Normal vs MVTec-LOCO-Defective seesaw!
+        letter_ids = {"A": 10, "B": 11, "C": 12, "D": 13}
+        space_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+        # Item 0 (GoodsAD Rotated Normal, gold=A "No"): Flow mildly says B "Yes" (0.25 vs 0.0), Sem strongly says A "No" (1.30 vs 0.0)
+        # Item 1 (MVTec-LOCO Logical Def, gold=B "Yes"): Flow mildly says A "No" (0.22 vs 0.0), Sem strongly says B "Yes" (0.0 vs 1.30)
+        # Item 2 (Physical Micro-Defect, gold=B "Yes"): Flow sharply says B "Yes" (0.0 vs 2.80), Sem mildly misses (0.35 vs 0.0)
+        # Item 3 (DC "Surface damage", gold=A): Flow prefers B "Dent" (1.00, 1.15, 0.80, 0.10), Sem prefers A "Surface damage" (1.80, 0.60, 0.50, 0.10)
+        flow_l = torch.zeros((4, 32), dtype=torch.float32)
+        sem_l = torch.zeros((4, 32), dtype=torch.float32)
+
+        flow_l[0, 10], flow_l[0, 11] = 0.00, 0.25
+        sem_l[0, 10], sem_l[0, 11] = 1.30, 0.00
+
+        flow_l[1, 10], flow_l[1, 11] = 0.22, 0.00
+        sem_l[1, 10], sem_l[1, 11] = 0.00, 1.30
+
+        flow_l[2, 10], flow_l[2, 11] = 0.00, 2.80
+        sem_l[2, 10], sem_l[2, 11] = 0.35, 0.00
+
+        flow_l[3, 10], flow_l[3, 11], flow_l[3, 12], flow_l[3, 13] = 1.00, 1.15, 0.80, 0.10
+        sem_l[3, 10], sem_l[3, 11], sem_l[3, 12], sem_l[3, 13] = 1.80, 0.60, 0.50, 0.10
+
+        test_items = [
+            {"image": "GoodsAD/box/good/1.jpg", "idx": 0, "ref": "r", "task": "Anomaly Detection", "gold": "A",
+             "options": {"A": "No", "B": "Yes"}, "inputs": {"input_ids": torch.tensor([[1, 2]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)}},
+            {"image": "MVTec-LOCO/screw/logical/1.png", "idx": 1, "ref": "r", "task": "Anomaly Detection", "gold": "B",
+             "options": {"A": "No", "B": "Yes"}, "inputs": {"input_ids": torch.tensor([[1, 3]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)}},
+            {"image": "MVTec-AD/metal/scratch/1.png", "idx": 2, "ref": "r", "task": "Anomaly Detection", "gold": "B",
+             "options": {"A": "No", "B": "Yes"}, "inputs": {"input_ids": torch.tensor([[1, 4]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)}},
+            {"image": "GoodsAD/bottle/surface_damage/1.jpg", "idx": 3, "ref": "r", "task": "Defect Classification", "gold": "A",
+             "options": {"A": "Surface damage", "B": "Dent", "C": "Discoloration", "D": "Crack"},
+             "inputs": {"input_ids": torch.tensor([[1, 5]]), "attention_mask": torch.ones((1, 2), dtype=torch.long)}},
+        ]
+        fused = fef.fuse_dual_depth_option_logits(flow_l, sem_l, test_items, letter_ids, alpha=0.35)
+        preds = [fef.compute_direct_draft_decision(fused[i], test_items[i]["options"], letter_ids)[0] for i in range(4)]
+        # ALL FOUR regimes simultaneously predict their exact gold answers!
+        self.assertEqual(preds, ["A", "B", "B", "A"])
+
+        # 4. Verify Dual-Depth evaluate_direct_as_draft_batch enters/exits disable_adapter() + System-1/2 `<think>` score fusion
+        class _DualMockBase(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+                self.adapter_disabled = False
+                self.disable_calls = 0
+
+            @contextmanager
+            def disable_adapter(self):
+                self.disable_calls += 1
+                self.adapter_disabled = True
+                try:
+                    yield
+                finally:
+                    self.adapter_disabled = False
+
+            def forward(self, input_ids, **kwargs):
+                bsz, slen = input_ids.shape
+                out = sem_l[:bsz].unsqueeze(1).expand(bsz, slen, 32).clone()
+                return SimpleNamespace(logits=out)
+
+        class _DualMockWrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.base_model = _DualMockBase()
+
+            @property
+            def device(self):
+                return self.base_model.dummy.device
+
+            def forward_with_registers(self, inputs, **kwargs):
+                self.assert_adapter_active = not self.base_model.adapter_disabled
+                bsz, slen = inputs["input_ids"].shape
+                out = flow_l[:bsz].unsqueeze(1).expand(bsz, slen, 32).clone()
+                return SimpleNamespace(logits=out), ctx_l0, {}
+
+        dual_wrapper = _DualMockWrapper()
+        dummy_proc = SimpleNamespace(tokenizer=SimpleNamespace())
+        dd_rows = fef.evaluate_direct_as_draft_batch(
+            dual_wrapper, dummy_proc, test_items, pad_token_id=0, letter_ids=letter_ids,
+            adaptive_think_margin=-1.0, max_new_tokens=16, semantic_residual_alpha=0.35,
+        )
+        self.assertEqual(dual_wrapper.base_model.disable_calls, 1)
+        self.assertFalse(dual_wrapper.base_model.adapter_disabled)
+        self.assertEqual([r[5] for r in dd_rows], ["A", "B", "B", "A"])
+
+        # 5. System-2 `<think>` Answer-token option logprob extraction + System-1/2 fusion (`veto_low_conf` vs strong accept)
+        gen_row = torch.tensor([5, 6, 7, 21, 2])  # token 21 == ' B', token 2 == EOS
+        s0 = torch.zeros((1, 32))
+        s_ans_weak = torch.zeros((1, 32))
+        s_ans_weak[0, 20], s_ans_weak[0, 21] = 0.00, 0.06  # weak ' B' (51.5% vs 48.5%)
+        step_scores_weak = (s0, s0, s0, s_ans_weak, s0)
+        lp_weak = fef.extract_thinking_option_logprobs(
+            gen_row, step_scores_weak, 0, {"A": "Darker area", "B": "Peeled surface"}, "B",
+            letter_ids=letter_ids, space_letter_ids=space_ids, pad_token_id=0, eos_token_id=2,
+        )
+        self.assertIsNotNone(lp_weak)
+        # Draft had confident A (63% vs 37%, log-gap +0.53); weak <think> B (51.5%) is vetoed -> keeps A!
+        draft_lp = {"A": -0.46, "B": -0.99}
+        p_weak, tag_weak = fef.fuse_draft_and_think_posteriors("A", "B", draft_lp, lp_weak, think_weight=0.65)
+        self.assertEqual(p_weak, "A")
+        self.assertEqual(tag_weak, "veto_low_conf")
+
+        # Strong <think> spatial localization (95% on B, log-gap +2.94) cleanly overturns mild draft A!
+        s_ans_strong = torch.zeros((1, 32))
+        s_ans_strong[0, 20], s_ans_strong[0, 21] = 0.00, 2.94
+        lp_strong = fef.extract_thinking_option_logprobs(
+            gen_row, (s0, s0, s0, s_ans_strong, s0), 0, {"A": "Center", "B": "Top left"}, "B",
+            letter_ids=letter_ids, space_letter_ids=space_ids, pad_token_id=0, eos_token_id=2,
+        )
+        p_str, tag_str = fef.fuse_draft_and_think_posteriors("A", "B", {"A": -0.60, "B": -0.80}, lp_strong, think_weight=0.65)
+        self.assertEqual(p_str, "B")
+        self.assertEqual(tag_str, "accept_think")
+
+        # 6. FlowRegWrapper.generate() supports `return_dict_in_generate=True` (`GenerateOutput` with `.sequences`)
+        base_g = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=4).eval()
+        orig_gen = base_g.generate
+
+        def _dict_gen(**kw):
+            seqs = orig_gen(**{k: v for k, v in kw.items() if k not in ("return_dict_in_generate", "output_scores")})
+            return SimpleNamespace(sequences=seqs, scores=(torch.zeros((seqs.shape[0], 64)),))
+
+        base_g.generate = _dict_gen
+        mod_g = FlowRegModule(hidden_size=32, num_registers=4, layer_idx=1, mode="flow", flow_dim=16, num_blocks=1, num_heads=4, placeholder_token_id=9).eval()
+        wrap_g = FlowRegWrapper(base_g, mod_g).eval()
+        inp_g = torch.tensor([[1, 11, 10, 10, 12, 20]])
+        out_g = wrap_g.generate(input_ids=inp_g, attention_mask=torch.ones_like(inp_g), max_new_tokens=2, return_dict_in_generate=True, output_scores=True)
+        self.assertTrue(hasattr(out_g, "sequences"))
+        self.assertEqual(out_g.sequences.shape[0], 1)
+        # Register placeholder tokens (id=9) were stripped from GenerateOutput.sequences!
+        self.assertNotIn(9, out_g.sequences[0].tolist())
+
 
 if __name__ == "__main__":
     unittest.main()

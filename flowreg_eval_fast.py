@@ -24,6 +24,7 @@ Why it is ~8-15x faster than `evaluate_full_qwen.py` without compromising fairne
 import argparse
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 import gc
 import hashlib
@@ -44,7 +45,12 @@ import torch
 from tqdm import tqdm
 
 from evaluate_adapter import file_hash
-from flowreg_model import FlowRegModule, FlowRegWrapper, THINKING_INSTRUCTION_SUFFIX
+from flowreg_model import (
+    FlowRegModule,
+    FlowRegWrapper,
+    THINKING_INSTRUCTION_SUFFIX,
+    compute_l0_spatial_peak_ratios,
+)
 
 
 OFFICIAL_MMAD_SHA256 = "c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143"
@@ -354,6 +360,7 @@ def generate_batch_with_oom_fallback(
     model, processor, items, pad_token_id, max_new_tokens,
     max_batch_tokens=98304, adaptive_state=None, thinking=False,
     prompt_lookup_num_tokens=0, routing_stats=None,
+    return_option_logprobs=False, letter_ids=None, space_letter_ids=None,
 ):
     """Run greedy generate() respecting dynamic token budget (+ optional lossless prompt-lookup speculative decoding)."""
     if adaptive_state is None:
@@ -368,7 +375,8 @@ def generate_batch_with_oom_fallback(
                     model, processor, [single_it], pad_token_id, max_new_tokens,
                     max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
                     thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
-                    routing_stats=routing_stats,
+                    routing_stats=routing_stats, return_option_logprobs=return_option_logprobs,
+                    letter_ids=letter_ids, space_letter_ids=space_letter_ids,
                 )
             )
         return sub_rows
@@ -390,7 +398,8 @@ def generate_batch_with_oom_fallback(
                             model, processor, cur, pad_token_id, max_new_tokens,
                             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
                             thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
-                            routing_stats=routing_stats,
+                            routing_stats=routing_stats, return_option_logprobs=return_option_logprobs,
+                            letter_ids=letter_ids, space_letter_ids=space_letter_ids,
                         )
                     )
                     cur, cur_max = [], 0
@@ -402,16 +411,18 @@ def generate_batch_with_oom_fallback(
                         model, processor, cur, pad_token_id, max_new_tokens,
                         max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
                         thinking=thinking, prompt_lookup_num_tokens=prompt_lookup_num_tokens,
-                        routing_stats=routing_stats,
+                        routing_stats=routing_stats, return_option_logprobs=return_option_logprobs,
+                        letter_ids=letter_ids, space_letter_ids=space_letter_ids,
                     )
                 )
             return sub_rows
 
     batch = collate_left_padded(items, pad_token_id)
     device = model.device
-    batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+    batch_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
     prompt_len = batch_gpu["input_ids"].shape[1]
     ids = None
+    step_scores = None
     oom_hit = False
     gen_kwargs = dict(
         do_sample=False,
@@ -419,23 +430,34 @@ def generate_batch_with_oom_fallback(
         max_new_tokens=int(max_new_tokens),
         pad_token_id=pad_token_id,
     )
+    if bool(return_option_logprobs):
+        gen_kwargs["return_dict_in_generate"] = True
+        gen_kwargs["output_scores"] = True
     if int(prompt_lookup_num_tokens) > 0 and len(items) == 1:
         gen_kwargs["prompt_lookup_num_tokens"] = int(prompt_lookup_num_tokens)
     try:
         try:
-            ids = model.generate(**batch_gpu, **gen_kwargs)
+            gen_out = model.generate(**batch_gpu, **gen_kwargs)
         except (TypeError, ValueError):
-            if "prompt_lookup_num_tokens" not in gen_kwargs:
-                raise
             gen_kwargs.pop("prompt_lookup_num_tokens", None)
-            ids = model.generate(**batch_gpu, **gen_kwargs)
+            try:
+                gen_out = model.generate(**batch_gpu, **gen_kwargs)
+            except (TypeError, ValueError):
+                gen_kwargs.pop("return_dict_in_generate", None)
+                gen_kwargs.pop("output_scores", None)
+                gen_out = model.generate(**batch_gpu, **gen_kwargs)
+        if hasattr(gen_out, "sequences"):
+            ids = gen_out.sequences
+            step_scores = getattr(gen_out, "scores", None)
+        else:
+            ids = gen_out
     except torch.cuda.OutOfMemoryError:
         if len(items) == 1:
             raise
         oom_hit = True
 
     if oom_hit:
-        ids = batch_gpu = None
+        ids = step_scores = batch_gpu = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -454,17 +476,19 @@ def generate_batch_with_oom_fallback(
             model, processor, items[:mid], pad_token_id, max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+            return_option_logprobs=return_option_logprobs, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
         )
         right = generate_batch_with_oom_fallback(
             model, processor, items[mid:], pad_token_id, max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state, thinking=thinking,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+            return_option_logprobs=return_option_logprobs, letter_ids=letter_ids, space_letter_ids=space_letter_ids,
         )
         return left + right
 
     gen_ids = ids[:, prompt_len:]
+    eos_id = getattr(processor.tokenizer, "eos_token_id", None)
     if routing_stats is not None:
-        eos_id = getattr(processor.tokenizer, "eos_token_id", None)
         for row_t in gen_ids:
             toks = row_t.tolist()
             if eos_id is not None and int(eos_id) in toks:
@@ -477,9 +501,23 @@ def generate_batch_with_oom_fallback(
     decoded = processor.batch_decode(gen_ids, skip_special_tokens=True)
     rows = []
     parser_fn = parse_thinking_prediction if thinking else parse_prediction
-    for it, raw_txt in zip(items, decoded):
+    for r_i, (it, raw_txt) in enumerate(zip(items, decoded)):
         pred, raw_clean = parser_fn(raw_txt, it["options"])
-        rows.append((it["image"], it["idx"], it["ref"], it["task"], it["gold"], pred, raw_clean))
+        if bool(return_option_logprobs):
+            opt_lp = extract_thinking_option_logprobs(
+                gen_ids[r_i],
+                step_scores,
+                r_i,
+                it["options"],
+                pred,
+                letter_ids=letter_ids,
+                space_letter_ids=space_letter_ids,
+                pad_token_id=pad_token_id,
+                eos_token_id=eos_id,
+            )
+            rows.append(((it["image"], it["idx"], it["ref"], it["task"], it["gold"], pred, raw_clean), opt_lp))
+        else:
+            rows.append((it["image"], it["idx"], it["ref"], it["task"], it["gold"], pred, raw_clean))
     return rows
 
 
@@ -559,6 +597,63 @@ def calibrate_null_contrastive_logits(
     return lp_1 + eff_alpha * (lp_1 - lp_0)
 
 
+def _disable_adapter_ctx(base_model):
+    """Temporarily disable Upper-LoRA adapter on `base_model` to read the exact frozen pretrained VLM."""
+    if hasattr(base_model, "disable_adapter"):
+        return base_model.disable_adapter()
+    return nullcontext()
+
+
+def apply_wise_lora_scale(model, lora_scale):
+    """Weight-space WiSE-LoRA interpolation (`theta = theta_0 + gamma * Delta_theta_LoRA`, zero extra FLOPs)."""
+    scale = float(lora_scale)
+    if abs(scale - 1.0) <= 1e-7:
+        return 0
+    scaled_layers = 0
+    with torch.no_grad():
+        for mod in model.modules():
+            lora_b = getattr(mod, "lora_B", None)
+            if lora_b is None:
+                continue
+            if isinstance(lora_b, dict) or hasattr(lora_b, "values"):
+                for sub in lora_b.values():
+                    w = getattr(sub, "weight", None)
+                    if torch.is_tensor(w):
+                        w.mul_(scale)
+                        scaled_layers += 1
+            else:
+                w = getattr(lora_b, "weight", None)
+                if torch.is_tensor(w):
+                    w.mul_(scale)
+                    scaled_layers += 1
+    return scaled_layers
+
+
+def fuse_dual_depth_option_logits(flow_logits_2d, sem_logits_2d, items, letter_ids, alpha=0.35):
+    """Hierarchical Dual-Depth Perceptual-Semantic Residual Log-Posterior on the valid option simplex.
+
+    Combines Early-Layer Perceptual Flow (`Layer 0-4 FlowReg + LoRA`, sharp on micro-defects & morphology)
+    with the same model's Frozen Deep Semantic Prior (`Layer 36`, viewpoint-invariant & logically consistent):
+        `log p_dual(c | x) = log_softmax((1 - alpha) * log p_flow(c | x, R_1) + alpha * log p_sem(c | x))`
+    Task-agnostic, parameter-free, and automatically inverse-entropy weighted by Bayes' rule.
+    """
+    a = min(1.0, max(0.0, float(alpha)))
+    if a <= 0.0:
+        return flow_logits_2d
+    out = flow_logits_2d.float().clone()
+    for i, it in enumerate(items):
+        valid_letters = [ch for ch in sorted(it["options"].keys()) if ch in letter_ids]
+        if len(valid_letters) < 2:
+            continue
+        ids = [int(letter_ids[ch]) for ch in valid_letters]
+        idx_t = torch.tensor(ids, device=out.device, dtype=torch.long)
+        lp_flow = torch.log_softmax(flow_logits_2d[i, idx_t].float(), dim=0)
+        lp_sem = torch.log_softmax(sem_logits_2d[i, idx_t].float(), dim=0)
+        lp_dual = torch.log_softmax((1.0 - a) * lp_flow + a * lp_sem, dim=0)
+        out[i, idx_t] = lp_dual
+    return out
+
+
 def _extract_batch_transport_ratios(ctx):
     """Compute per-item normalized transport energy `||Delta R||_rms / ||R_0||_rms` from `FlowRegWrapper` context."""
     if not isinstance(ctx, dict):
@@ -572,14 +667,110 @@ def _extract_batch_transport_ratios(ctx):
     return (d_rms / r_rms).detach()
 
 
+def _extract_batch_anomaly_ratios(ctx):
+    """Prefer Bidirectional Layer-0 `BiSNR + MassL0` Spatial Peak Ratio; fall back to Layer-4 transport norm."""
+    l0_peaks = compute_l0_spatial_peak_ratios(ctx)
+    if l0_peaks is not None:
+        return l0_peaks
+    return _extract_batch_transport_ratios(ctx)
+
+
 def resolve_option_letter_ids(tokenizer, letters=("A", "B", "C", "D", "E")):
     """Map single-character MCQ option letters A..E to their exact token IDs."""
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return {}
     out = {}
     for ch in letters:
         toks = tokenizer.encode(ch, add_special_tokens=False)
         if len(toks) == 1:
             out[ch] = int(toks[0])
     return out
+
+
+def resolve_space_option_letter_ids(tokenizer, letters=("A", "B", "C", "D", "E")):
+    """Map leading-space MCQ option letters `' A'..' E'` (emitted after `'Answer:'`) to single token IDs."""
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return {}
+    out = {}
+    for ch in letters:
+        toks = tokenizer.encode(" " + ch, add_special_tokens=False)
+        if len(toks) == 1:
+            out[ch] = int(toks[0])
+    return out
+
+
+def extract_option_logprob_dict(logits_1d, options_dict, letter_ids):
+    """Return normalized `{letter: log_prob}` over valid MCQ options from a 1D vocabulary logit vector."""
+    valid_letters = [ch for ch in sorted(options_dict.keys()) if ch in (letter_ids or {})]
+    if len(valid_letters) < 2:
+        return None
+    cand = torch.stack([logits_1d[letter_ids[ch]].float() for ch in valid_letters], dim=0)
+    lp = torch.log_softmax(cand, dim=0)
+    return {ch: float(lp[j].item()) for j, ch in enumerate(valid_letters)}
+
+
+def extract_thinking_option_logprobs(
+    gen_row_1d,
+    step_scores,
+    row_idx,
+    options_dict,
+    pred_letter,
+    letter_ids=None,
+    space_letter_ids=None,
+    pad_token_id=None,
+    eos_token_id=None,
+):
+    """Extract System-2 `<think>` normalized option log-probabilities `{letter: log_p}` at the `'Answer: X'` step."""
+    if not step_scores or not pred_letter or not torch.is_tensor(gen_row_1d):
+        return None
+    toks = gen_row_1d.tolist()
+    end_t = len(toks)
+    if eos_token_id is not None and int(eos_token_id) in toks:
+        end_t = toks.index(int(eos_token_id))
+    elif pad_token_id is not None:
+        while end_t > 1 and toks[end_t - 1] == int(pad_token_id):
+            end_t -= 1
+    end_t = min(end_t, len(step_scores))
+    if end_t <= 0:
+        return None
+
+    families = []
+    if space_letter_ids and pred_letter in space_letter_ids:
+        families.append(space_letter_ids)
+    if letter_ids and pred_letter in letter_ids:
+        families.append(letter_ids)
+    if not families:
+        return None
+
+    low_t = max(0, end_t - 8)
+    for t in range(end_t - 1, low_t - 1, -1):
+        tid = int(toks[t])
+        for fam in families:
+            valid_letters = [ch for ch in sorted(options_dict.keys()) if ch in fam]
+            if len(valid_letters) >= 2 and pred_letter in fam and tid == int(fam[pred_letter]):
+                step_vec = step_scores[t][row_idx]
+                cand = torch.stack([step_vec[fam[ch]].float() for ch in valid_letters], dim=0)
+                lp = torch.log_softmax(cand, dim=0)
+                return {ch: float(lp[j].item()) for j, ch in enumerate(valid_letters)}
+    return None
+
+
+def fuse_draft_and_think_posteriors(draft_pred, think_pred, draft_lp_dict, think_lp_dict, think_weight=0.65):
+    """Bayesian System-1 (Continuous Draft) + System-2 (`<think>`) Option Log-Posterior Fusion."""
+    if not think_pred:
+        return draft_pred, "veto_empty"
+    if not draft_pred or think_pred == draft_pred:
+        return think_pred, "agree"
+    w = min(1.0, max(0.0, float(think_weight)))
+    if w >= 1.0 or not draft_lp_dict or not think_lp_dict:
+        return think_pred, "accept_think"
+    common = [ch for ch in sorted(draft_lp_dict.keys()) if ch in think_lp_dict]
+    if len(common) < 2:
+        return think_pred, "accept_think"
+    best_ch = max(common, key=lambda ch: (1.0 - w) * float(draft_lp_dict[ch]) + w * float(think_lp_dict[ch]))
+    if best_ch != think_pred:
+        return best_ch, "veto_low_conf"
+    return think_pred, "accept_think"
 
 
 def compute_direct_draft_decision(logits_1d, options_dict, letter_ids, return_top1_prob=False):
@@ -613,11 +804,16 @@ def evaluate_direct_as_draft_batch(
     routing_stats=None,
     null_consistent_verify=True,
     null_anchor_alpha=0.0,
+    semantic_residual_alpha=0.0,
+    think_fusion_weight=0.65,
+    space_letter_ids=None,
 ):
-    """Direct-as-Draft Fast-Slow Self-Speculative Inference with Null-Calibrated Post-Verification."""
+    """Direct-as-Draft Fast-Slow Self-Speculative Inference with Dual-Depth Residual & L0 Spatial Verification."""
     if adaptive_state is None:
         adaptive_state = {"token_cap": int(max_batch_tokens)}
     adaptive_state.setdefault("ratio_history", deque(maxlen=512))
+    if space_letter_ids is None and hasattr(processor, "tokenizer"):
+        space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer)
     token_cap = max(1, int(adaptive_state["token_cap"]))
     if len(items) > 1:
         max_len = max(it["inputs"]["input_ids"].shape[1] for it in items)
@@ -639,6 +835,9 @@ def evaluate_direct_as_draft_batch(
                             routing_stats=routing_stats,
                             null_consistent_verify=null_consistent_verify,
                             null_anchor_alpha=null_anchor_alpha,
+                            semantic_residual_alpha=semantic_residual_alpha,
+                            think_fusion_weight=think_fusion_weight,
+                            space_letter_ids=space_letter_ids,
                         )
                     )
                     cur, cur_max = [], 0
@@ -656,6 +855,9 @@ def evaluate_direct_as_draft_batch(
                         routing_stats=routing_stats,
                         null_consistent_verify=null_consistent_verify,
                         null_anchor_alpha=null_anchor_alpha,
+                        semantic_residual_alpha=semantic_residual_alpha,
+                        think_fusion_weight=think_fusion_weight,
+                        space_letter_ids=space_letter_ids,
                     )
                 )
             return sub_rows
@@ -664,12 +866,18 @@ def evaluate_direct_as_draft_batch(
     device = model.device
     batch_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
     prompt_len = batch_gpu["input_ids"].shape[1]
-    out = ctx = None
+    out = ctx = sem_logits = None
     oom_hit = False
     has_fw_reg = hasattr(model, "forward_with_registers")
+    need_sem_prior = float(semantic_residual_alpha) > 0.0 and has_fw_reg and hasattr(model, "base_model")
     try:
         if has_fw_reg:
             out, ctx, _ = model.forward_with_registers(batch_gpu, use_cache=False, logits_to_keep=1)
+            if need_sem_prior:
+                clean_base_gpu = {k: v for k, v in batch_gpu.items() if not str(k).startswith("_")}
+                with _disable_adapter_ctx(model.base_model):
+                    sem_out = model.base_model(**clean_base_gpu, use_cache=False, logits_to_keep=1)
+                sem_logits = sem_out.logits[:, -1, :].float()
         else:
             out = model(**batch_gpu, use_cache=False, logits_to_keep=1)
     except torch.cuda.OutOfMemoryError:
@@ -678,7 +886,7 @@ def evaluate_direct_as_draft_batch(
         oom_hit = True
 
     if oom_hit:
-        out = ctx = batch_gpu = None
+        out = ctx = sem_logits = batch_gpu = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -692,6 +900,8 @@ def evaluate_direct_as_draft_batch(
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
             null_consistent_verify=null_consistent_verify, null_anchor_alpha=null_anchor_alpha,
+            semantic_residual_alpha=semantic_residual_alpha, think_fusion_weight=think_fusion_weight,
+            space_letter_ids=space_letter_ids,
         )
         right = evaluate_direct_as_draft_batch(
             model, processor, items[mid:], pad_token_id, letter_ids,
@@ -699,11 +909,17 @@ def evaluate_direct_as_draft_batch(
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
             null_consistent_verify=null_consistent_verify, null_anchor_alpha=null_anchor_alpha,
+            semantic_residual_alpha=semantic_residual_alpha, think_fusion_weight=think_fusion_weight,
+            space_letter_ids=space_letter_ids,
         )
         return left + right
 
     last_logits = out.logits[:, -1, :].float()
-    ratios_b = _extract_batch_transport_ratios(ctx)
+    if sem_logits is not None:
+        last_logits = fuse_dual_depth_option_logits(
+            last_logits, sem_logits, items, letter_ids, alpha=semantic_residual_alpha
+        )
+    ratios_b = _extract_batch_anomaly_ratios(ctx)
     hist = adaptive_state["ratio_history"]
     if ratios_b is not None:
         for rv in ratios_b.detach().cpu().tolist():
@@ -761,12 +977,14 @@ def evaluate_direct_as_draft_batch(
                 draft_pred,
                 top1_p,
                 float(ratios_b[i].item()) if ratios_b is not None else None,
+                extract_option_logprob_dict(last_logits[i], it["options"], letter_ids),
             )
             if routing_stats is not None:
                 routing_stats["total"] += 1
                 routing_stats["routed_think"] += 1
 
     if slow_think_items:
+        want_scores = bool(null_consistent_verify) and (0.0 < float(think_fusion_weight) < 1.0)
         slow_rows = generate_batch_with_oom_fallback(
             model,
             processor,
@@ -778,14 +996,25 @@ def evaluate_direct_as_draft_batch(
             thinking=True,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens,
             routing_stats=routing_stats,
+            return_option_logprobs=want_scores,
+            letter_ids=letter_ids,
+            space_letter_ids=space_letter_ids,
         )
-        for orig_i, row_val in zip(slow_indices, slow_rows):
+        for orig_i, slow_entry in zip(slow_indices, slow_rows):
+            if want_scores:
+                row_val, think_lp_dict = slow_entry
+            else:
+                row_val, think_lp_dict = slow_entry, None
             if bool(null_consistent_verify) and orig_i in draft_cache:
-                d_pred, d_top1, r_val = draft_cache[orig_i]
+                d_pred, d_top1, r_val, d_lp_dict = draft_cache[orig_i]
                 im_r, idx_r, ref_r, task_r, gold_r, th_pred, raw_cl = row_val
                 final_pred, gate_tag = verify_latent_spatial_consistency(
                     d_pred, d_top1, th_pred, raw_cl, r_val, med_ratio
                 )
+                if not gate_tag.startswith("veto_") and think_lp_dict is not None:
+                    final_pred, gate_tag = fuse_draft_and_think_posteriors(
+                        d_pred, th_pred, d_lp_dict, think_lp_dict, think_weight=think_fusion_weight
+                    )
                 if gate_tag.startswith("veto_"):
                     if routing_stats is not None:
                         routing_stats["vetoed_think"] = routing_stats.get("vetoed_think", 0) + 1
@@ -920,7 +1149,11 @@ def run_eval(args):
             "ode_steps": args.ode_steps if args.ode_steps is not None else cfg["ode_steps"],
             "solver": args.solver if args.solver is not None else cfg["solver"],
         })
-    use_adaptive = (float(args.adaptive_think_margin) > 0.0) or (float(args.null_anchor_alpha) > 0.0)
+    use_adaptive = (
+        (float(args.adaptive_think_margin) > 0.0)
+        or (float(args.null_anchor_alpha) > 0.0)
+        or (float(args.semantic_residual_alpha) > 0.0)
+    )
     if (args.thinking or float(args.adaptive_think_margin) > 0.0) and args.max_new_tokens < 128:
         args.max_new_tokens = 144
 
@@ -934,6 +1167,9 @@ def run_eval(args):
         d.setdefault("adaptive_think_margin", 0.0)
         d.setdefault("null_consistent_verify", True)
         d.setdefault("null_anchor_alpha", 0.0)
+        d.setdefault("lora_scale", 1.0)
+        d.setdefault("semantic_residual_alpha", 0.0)
+        d.setdefault("think_fusion_weight", 0.65)
         return d
 
     settings_dict = {
@@ -946,6 +1182,9 @@ def run_eval(args):
         "adaptive_think_margin": float(args.adaptive_think_margin),
         "null_consistent_verify": bool(args.null_consistent_verify),
         "null_anchor_alpha": float(args.null_anchor_alpha),
+        "lora_scale": float(args.lora_scale),
+        "semantic_residual_alpha": float(args.semantic_residual_alpha),
+        "think_fusion_weight": float(args.think_fusion_weight),
         "prompt_lookup_tokens": int(args.prompt_lookup_tokens),
         "max_pixels": int(args.max_pixels),
         "template": str(args.template),
@@ -972,14 +1211,22 @@ def run_eval(args):
     already_qas = sum(len(data[im]["conversation"]) for im in target_images if im in done_counts)
 
     if float(args.adaptive_think_margin) > 0.0:
-        v_tag = f", null_verify={args.null_consistent_verify}" + (f", null_a={args.null_anchor_alpha:.2f}" if args.null_anchor_alpha > 0 else "")
+        v_tag = f", null_verify={args.null_consistent_verify}, think_w={args.think_fusion_weight:.2f}"
+        if args.semantic_residual_alpha > 0:
+            v_tag += f", sem_a={args.semantic_residual_alpha:.2f}"
+        if args.null_anchor_alpha > 0:
+            v_tag += f", null_a={args.null_anchor_alpha:.2f}"
         proto_tag = f"DIRECT-AS-DRAFT ADAPTIVE (margin>={args.adaptive_think_margin:.2f}{v_tag} -> 1-tok, else <think>)"
+    elif float(args.semantic_residual_alpha) > 0.0:
+        proto_tag = f"DUAL-DEPTH PERCEPTUAL-SEMANTIC DIRECT (sem_alpha={args.semantic_residual_alpha:.2f})"
     elif float(args.null_anchor_alpha) > 0.0:
         proto_tag = f"DIRECT + NULL-CALIBRATED VERIFY (alpha={args.null_anchor_alpha:.2f})"
     elif args.thinking:
         proto_tag = "THINKING (<think> + Answer)"
     else:
         proto_tag = "DIRECT (1-token official)"
+    if abs(float(args.lora_scale) - 1.0) > 1e-6:
+        proto_tag += f" [WiSE-LoRA={args.lora_scale:.2f}]"
     print("=" * 94, flush=True)
     print(f"  FlowReg Fast B300 MMAD Evaluator | mode={model_info['mode'].upper()} | proto={proto_tag}", flush=True)
     if args.flowreg is not None:
@@ -1046,6 +1293,9 @@ def run_eval(args):
             if lora_dir.is_dir():
                 from peft import PeftModel
                 base_model = PeftModel.from_pretrained(base_model, lora_dir).eval()
+                if abs(float(args.lora_scale) - 1.0) > 1e-6:
+                    n_scaled = apply_wise_lora_scale(base_model, args.lora_scale)
+                    print(f"  WiSE-LoRA Scale Applied : gamma={args.lora_scale:.3f} across {n_scaled} LoRA matrices", flush=True)
             module = FlowRegModule.from_pretrained(ckpt_dir, map_location=device).to(device).eval()
             if args.ode_steps is not None:
                 module.config["ode_steps"] = int(args.ode_steps)
@@ -1152,6 +1402,7 @@ def run_eval(args):
         session_qas = 0
         adaptive_state = {"token_cap": int(args.max_batch_tokens)}
         letter_ids = resolve_option_letter_ids(processor.tokenizer) if use_adaptive else {}
+        space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer) if use_adaptive else {}
         routing_stats = {"total": 0, "draft_accepted": 0, "routed_think": 0, "gen_tokens": 0}
 
         with tqdm(total=total_qas, initial=already_qas, unit="QA", dynamic_ncols=True) as bar:
@@ -1177,6 +1428,9 @@ def run_eval(args):
                             routing_stats=routing_stats,
                             null_consistent_verify=args.null_consistent_verify,
                             null_anchor_alpha=args.null_anchor_alpha,
+                            semantic_residual_alpha=args.semantic_residual_alpha,
+                            think_fusion_weight=args.think_fusion_weight,
+                            space_letter_ids=space_letter_ids,
                         )
                     else:
                         rows = generate_batch_with_oom_fallback(
@@ -1261,6 +1515,12 @@ def main():
     parser.add_argument("--no-null-consistent-verify", dest="null_consistent_verify", action="store_false")
     parser.add_argument("--null-anchor-alpha", type=float, default=0.0,
                         help="Task-agnostic Counterfactual Null-Register (R_1 vs R_0) calibration weight on uncertain items (e.g. 0.25)")
+    parser.add_argument("--lora-scale", type=float, default=1.0,
+                        help="Weight-space WiSE-LoRA damping factor gamma in [0, 1] (default 1.0; e.g. 0.65 relaxes Real-IAD shortcut)")
+    parser.add_argument("--semantic-residual-alpha", type=float, default=0.0,
+                        help="Hierarchical Dual-Depth Perceptual-Semantic Residual weight alpha in [0, 1] combining Layer-4 FlowReg with Layer-36 Frozen VLM")
+    parser.add_argument("--think-fusion-weight", type=float, default=0.65,
+                        help="System-2 `<think>` Answer-token log-posterior weight in [0, 1] when fusing with System-1 continuous draft")
     parser.add_argument("--prompt-lookup-tokens", type=int, default=0,
                         help="Lossless N-gram Prompt-Lookup speculative decoding draft length (e.g. 4 for single-stream speedup; 0=off)")
     parser.add_argument("--max-pixels", type=int, default=1003520,

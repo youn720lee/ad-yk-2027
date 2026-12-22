@@ -602,6 +602,59 @@ class CrossImageComparisonBlock(nn.Module):
         return out
 
 
+def compute_l0_spatial_peak_ratios(ctx):
+    """Compute dimensionless Bidirectional Layer-0 Spatial Peak-to-Median Outlier Ratios `[B]`.
+
+    Uses `vis_saliency` from `CrossImageComparisonBlock` (`BiSNR + MassL0`):
+      - High on localized physical surface defects (Query patch Top-5% >> Query Median).
+      - High on missing/duplicated/misplaced logical anomalies (Ref/Query `BiSNR + MassL0` Top-5% >> Median).
+      - Low on intact or globally rotated/glare normal images where residual is diffuse across patches.
+    Returns `None` when L0 saliency is unavailable so callers cleanly fall back to transport ratios.
+    """
+    if not isinstance(ctx, dict):
+        return None
+    sal = ctx.get("vis_saliency")
+    if not torch.is_tensor(sal) or sal.ndim != 2 or sal.shape[1] < 4:
+        return None
+    roles = ctx.get("vis_roles_compact")
+    mask = ctx.get("vis_mask_compact")
+    bsz, max_v = sal.shape
+    device = sal.device
+    valid = mask.bool() if (torch.is_tensor(mask) and mask.shape == sal.shape) else torch.ones((bsz, max_v), device=device, dtype=torch.bool)
+    has_roles = torch.is_tensor(roles) and roles.shape == sal.shape
+
+    def _span_peak_ratio(vals_1d):
+        n = int(vals_1d.numel())
+        if n < 4:
+            return 0.0
+        vmax = float(vals_1d.max().item())
+        if vmax <= 1e-6:
+            return 0.0
+        k = max(1, min(16, math.ceil(0.05 * n)))
+        top_mean = float(torch.topk(vals_1d, k=k, largest=True, sorted=False).values.mean().item())
+        med = float(vals_1d.median().item())
+        return top_mean / (med + 1e-5)
+
+    ratios = []
+    any_pos = False
+    for b in range(bsz):
+        row_s = sal[b].detach().float()
+        if has_roles:
+            q_vals = row_s[(roles[b] == 2) & valid[b]]
+            r_vals = row_s[(roles[b] == 1) & valid[b]]
+            rq = _span_peak_ratio(q_vals)
+            rr = _span_peak_ratio(r_vals)
+            rb = max(rq, rr) if (q_vals.numel() >= 4 or r_vals.numel() >= 4) else _span_peak_ratio(row_s[valid[b]])
+        else:
+            rb = _span_peak_ratio(row_s[valid[b]])
+        if rb > 0.0:
+            any_pos = True
+        ratios.append(rb)
+    if not any_pos:
+        return None
+    return torch.tensor(ratios, device=device, dtype=torch.float32)
+
+
 def build_dual_focus_visual_mask(vis_mask, vis_saliency, num_registers, topk):
     """Build [B, K, V] attention mask splitting registers into K//2 Global + (K - K//2) Top-K Focus.
 
@@ -2239,6 +2292,7 @@ class FlowRegWrapper(nn.Module):
 
         mode = ctx.get("mode", self.flowreg.config["mode"])
         gate_tensor = None
+        vis_sal = None
         if ctx.get("override_registers") is not None:
             ovr = ctx["override_registers"].to(device=hidden.device)
             injected = ovr.to(dtype=hidden.dtype)
@@ -2388,6 +2442,9 @@ class FlowRegWrapper(nn.Module):
         ctx["delta_tensor"] = delta_tensor
         ctx["gate_tensor"] = gate_tensor
         ctx["gate_mean"] = float(gate_tensor.detach().mean().item()) if gate_tensor is not None else 1.0
+        ctx["vis_saliency"] = vis_sal.detach().float() if torch.is_tensor(vis_sal) else None
+        ctx["vis_roles_compact"] = vis_roles.detach() if torch.is_tensor(vis_roles) else None
+        ctx["vis_mask_compact"] = vis_mask.detach() if torch.is_tensor(vis_mask) else None
         ctx["captured_reg_before"] = h_r.detach().float()
         ctx["captured_reg_after"] = injected.detach().float()
         if ctx.get("track_prefill_once", False):
@@ -2555,5 +2612,8 @@ class FlowRegWrapper(nn.Module):
             track_prefill_once=True,
         )
         with self._hooks(ctx):
-            sequences = self.base_model.generate(**new_inputs)
-        return strip_register_tokens(sequences, meta["reg_slices"])
+            gen_out = self.base_model.generate(**new_inputs)
+        if hasattr(gen_out, "sequences"):
+            gen_out.sequences = strip_register_tokens(gen_out.sequences, meta["reg_slices"])
+            return gen_out
+        return strip_register_tokens(gen_out, meta["reg_slices"])
