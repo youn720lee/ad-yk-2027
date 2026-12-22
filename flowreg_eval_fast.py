@@ -483,6 +483,95 @@ def generate_batch_with_oom_fallback(
     return rows
 
 
+_EVAL_BOX_XYXY_RE = re.compile(
+    r"(?:Box\s*:\s*)?\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
+    re.IGNORECASE,
+)
+_EVAL_BOX_NONE_RE = re.compile(r"Box\s*:\s*none\b", re.IGNORECASE)
+_EVAL_BOX_GLOBAL_RE = re.compile(r"Box\s*:\s*global\b", re.IGNORECASE)
+
+
+def parse_spatial_commitment(raw_think_text):
+    """Extract `<think>` spatial commitment (`'box'`, `'none'`, `'global'`, `'free_text'`, or `'unclosed'`)."""
+    txt = str(raw_think_text or "")
+    if "</think>" not in txt:
+        return "unclosed"
+    body = txt.split("</think>", 1)[0]
+    if _EVAL_BOX_NONE_RE.search(body):
+        return "none"
+    if _EVAL_BOX_GLOBAL_RE.search(body):
+        return "global"
+    if _EVAL_BOX_XYXY_RE.search(body):
+        return "box"
+    return "free_text"
+
+
+def verify_latent_spatial_consistency(
+    draft_pred,
+    draft_top1_prob,
+    think_pred,
+    raw_think_text,
+    transport_ratio,
+    median_transport_ratio,
+):
+    """Task-agnostic post-verification gate between continuous Layer-4 FlowReg energy and `<think>` spatial commitment.
+
+    - Vetoes truncated/unclosed `<think>` outputs (`'unclosed'`).
+    - Vetoes false-negative `Box: none` single-token collapse when continuous FlowReg registered strong
+      visual discrepancy (`transport_ratio > 1.12 * median_transport_ratio`).
+    - Vetoes false-positive localized `Box: [x1,y1,x2,y2]` hallucinations when continuous FlowReg stayed
+      quiet near the Null Equilibrium (`transport_ratio < 0.88 * median_transport_ratio` and `draft_top1 >= 0.55`).
+    """
+    if not think_pred:
+        return draft_pred, "veto_empty"
+    if not draft_pred or think_pred == draft_pred:
+        return think_pred, "agree"
+    kind = parse_spatial_commitment(raw_think_text)
+    if kind == "unclosed":
+        return draft_pred, "veto_unclosed"
+    if transport_ratio is not None and median_transport_ratio is not None and median_transport_ratio > 1e-6:
+        rel = float(transport_ratio) / float(median_transport_ratio)
+        if kind == "none" and rel > 1.12:
+            return draft_pred, "veto_fn_none"
+        if kind == "box" and rel < 0.88 and float(draft_top1_prob) >= 0.55:
+            return draft_pred, "veto_fp_box"
+    return think_pred, "accept_think"
+
+
+def calibrate_null_contrastive_logits(
+    trans_logits_2d,
+    null_logits_2d,
+    transport_ratios_1d,
+    median_ratio,
+    alpha=0.25,
+):
+    """Task-agnostic Counterfactual Null-Register Calibration: amplifies visual transport only when energy > null floor."""
+    if float(alpha) <= 0.0:
+        return trans_logits_2d
+    lp_1 = torch.log_softmax(trans_logits_2d.float(), dim=-1)
+    lp_0 = torch.log_softmax(null_logits_2d.float(), dim=-1)
+    if transport_ratios_1d is not None and median_ratio is not None and float(median_ratio) > 1e-6:
+        med = max(1e-6, float(median_ratio))
+        gate = torch.sigmoid((transport_ratios_1d.float() - med) / (0.20 * med)).unsqueeze(-1)
+    else:
+        gate = 1.0
+    eff_alpha = float(alpha) * gate
+    return lp_1 + eff_alpha * (lp_1 - lp_0)
+
+
+def _extract_batch_transport_ratios(ctx):
+    """Compute per-item normalized transport energy `||Delta R||_rms / ||R_0||_rms` from `FlowRegWrapper` context."""
+    if not isinstance(ctx, dict):
+        return None
+    delta = ctx.get("delta_tensor")
+    r0 = ctx.get("captured_reg_before")
+    if not (torch.is_tensor(delta) and torch.is_tensor(r0)):
+        return None
+    d_rms = delta.detach().float().pow(2).mean(dim=(1, 2)).sqrt()
+    r_rms = r0.detach().float().pow(2).mean(dim=(1, 2)).clamp_min(1e-6).sqrt()
+    return (d_rms / r_rms).detach()
+
+
 def resolve_option_letter_ids(tokenizer, letters=("A", "B", "C", "D", "E")):
     """Map single-character MCQ option letters A..E to their exact token IDs."""
     out = {}
@@ -493,19 +582,20 @@ def resolve_option_letter_ids(tokenizer, letters=("A", "B", "C", "D", "E")):
     return out
 
 
-def compute_direct_draft_decision(logits_1d, options_dict, letter_ids):
+def compute_direct_draft_decision(logits_1d, options_dict, letter_ids, return_top1_prob=False):
     """Compute 1-Token Direct top-1 prediction and top-1 minus top-2 probability margin in [0, 1]."""
     valid_letters = [ch for ch in sorted(options_dict.keys()) if ch in letter_ids]
     if not valid_letters:
-        return "", 0.0
+        return ("", 0.0, 0.0) if return_top1_prob else ("", 0.0)
     if len(valid_letters) == 1:
-        return valid_letters[0], 1.0
+        return (valid_letters[0], 1.0, 1.0) if return_top1_prob else (valid_letters[0], 1.0)
     cand_logits = torch.stack([logits_1d[letter_ids[ch]].float() for ch in valid_letters], dim=0)
     probs = torch.softmax(cand_logits, dim=0)
     top_vals, top_idx = torch.topk(probs, k=2)
     best_letter = valid_letters[int(top_idx[0].item())]
+    top1_p = float(top_vals[0].item())
     margin = float((top_vals[0] - top_vals[1]).item())
-    return best_letter, margin
+    return (best_letter, margin, top1_p) if return_top1_prob else (best_letter, margin)
 
 
 @torch.inference_mode()
@@ -521,15 +611,13 @@ def evaluate_direct_as_draft_batch(
     adaptive_state=None,
     prompt_lookup_num_tokens=0,
     routing_stats=None,
+    null_consistent_verify=True,
+    null_anchor_alpha=0.0,
 ):
-    """Direct-as-Draft Fast-Slow Self-Speculative Inference.
-
-    Runs 1-Token Direct forward (`logits_to_keep=1`, 0 generate loop) across the full batch:
-      - High-confidence items (`p_top1 - p_top2 >= adaptive_think_margin`) accept the 1-token draft immediately.
-      - Ambiguous boundary items (`margin < adaptive_think_margin`) expand full `<think>...</think>\\nAnswer: X`.
-    """
+    """Direct-as-Draft Fast-Slow Self-Speculative Inference with Null-Calibrated Post-Verification."""
     if adaptive_state is None:
         adaptive_state = {"token_cap": int(max_batch_tokens)}
+    adaptive_state.setdefault("ratio_history", deque(maxlen=512))
     token_cap = max(1, int(adaptive_state["token_cap"]))
     if len(items) > 1:
         max_len = max(it["inputs"]["input_ids"].shape[1] for it in items)
@@ -549,6 +637,8 @@ def evaluate_direct_as_draft_batch(
                             adaptive_state=adaptive_state,
                             prompt_lookup_num_tokens=prompt_lookup_num_tokens,
                             routing_stats=routing_stats,
+                            null_consistent_verify=null_consistent_verify,
+                            null_anchor_alpha=null_anchor_alpha,
                         )
                     )
                     cur, cur_max = [], 0
@@ -564,25 +654,31 @@ def evaluate_direct_as_draft_batch(
                         adaptive_state=adaptive_state,
                         prompt_lookup_num_tokens=prompt_lookup_num_tokens,
                         routing_stats=routing_stats,
+                        null_consistent_verify=null_consistent_verify,
+                        null_anchor_alpha=null_anchor_alpha,
                     )
                 )
             return sub_rows
 
     batch = collate_left_padded(items, pad_token_id)
     device = model.device
-    batch_gpu = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+    batch_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
     prompt_len = batch_gpu["input_ids"].shape[1]
-    out = None
+    out = ctx = None
     oom_hit = False
+    has_fw_reg = hasattr(model, "forward_with_registers")
     try:
-        out = model(**batch_gpu, use_cache=False, logits_to_keep=1)
+        if has_fw_reg:
+            out, ctx, _ = model.forward_with_registers(batch_gpu, use_cache=False, logits_to_keep=1)
+        else:
+            out = model(**batch_gpu, use_cache=False, logits_to_keep=1)
     except torch.cuda.OutOfMemoryError:
         if len(items) == 1:
             raise
         oom_hit = True
 
     if oom_hit:
-        out = batch_gpu = None
+        out = ctx = batch_gpu = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -595,22 +691,57 @@ def evaluate_direct_as_draft_batch(
             adaptive_think_margin=adaptive_think_margin, max_new_tokens=max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+            null_consistent_verify=null_consistent_verify, null_anchor_alpha=null_anchor_alpha,
         )
         right = evaluate_direct_as_draft_batch(
             model, processor, items[mid:], pad_token_id, letter_ids,
             adaptive_think_margin=adaptive_think_margin, max_new_tokens=max_new_tokens,
             max_batch_tokens=max_batch_tokens, adaptive_state=adaptive_state,
             prompt_lookup_num_tokens=prompt_lookup_num_tokens, routing_stats=routing_stats,
+            null_consistent_verify=null_consistent_verify, null_anchor_alpha=null_anchor_alpha,
         )
         return left + right
 
     last_logits = out.logits[:, -1, :].float()
+    ratios_b = _extract_batch_transport_ratios(ctx)
+    hist = adaptive_state["ratio_history"]
+    if ratios_b is not None:
+        for rv in ratios_b.detach().cpu().tolist():
+            if rv > 0.0:
+                hist.append(float(rv))
+    med_ratio = (
+        float(torch.tensor(list(hist), dtype=torch.float32).median().item())
+        if len(hist) >= 4
+        else (float(ratios_b.median().item()) if (ratios_b is not None and ratios_b.numel() > 0) else None)
+    )
+
+    if float(null_anchor_alpha) > 0.0 and has_fw_reg:
+        unc_idx = [
+            i for i, it in enumerate(items)
+            if compute_direct_draft_decision(last_logits[i], it["options"], letter_ids)[1] < 0.45
+        ]
+        if unc_idx:
+            sub_cpu = collate_left_padded([items[i] for i in unc_idx], pad_token_id)
+            sub_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in sub_cpu.items()}
+            null_out, _, _ = model.forward_with_registers(
+                sub_gpu, skip_velocity=True, use_cache=False, logits_to_keep=1
+            )
+            sub_r = ratios_b[unc_idx] if ratios_b is not None else None
+            cal_sub = calibrate_null_contrastive_logits(
+                last_logits[unc_idx], null_out.logits[:, -1, :].float(), sub_r, med_ratio, alpha=null_anchor_alpha
+            )
+            last_logits = last_logits.clone()
+            last_logits[unc_idx] = cal_sub
+
     results = [None] * len(items)
     slow_indices = []
     slow_think_items = []
+    draft_cache = {}
 
     for i, it in enumerate(items):
-        draft_pred, margin = compute_direct_draft_decision(last_logits[i], it["options"], letter_ids)
+        draft_pred, margin, top1_p = compute_direct_draft_decision(
+            last_logits[i], it["options"], letter_ids, return_top1_prob=True
+        )
         if draft_pred and margin >= float(adaptive_think_margin):
             results[i] = (
                 it["image"], it["idx"], it["ref"], it["task"], it["gold"],
@@ -626,6 +757,11 @@ def evaluate_direct_as_draft_batch(
                 th_it["inputs"] = it["think_inputs"]
             slow_indices.append(i)
             slow_think_items.append(th_it)
+            draft_cache[i] = (
+                draft_pred,
+                top1_p,
+                float(ratios_b[i].item()) if ratios_b is not None else None,
+            )
             if routing_stats is not None:
                 routing_stats["total"] += 1
                 routing_stats["routed_think"] += 1
@@ -644,6 +780,16 @@ def evaluate_direct_as_draft_batch(
             routing_stats=routing_stats,
         )
         for orig_i, row_val in zip(slow_indices, slow_rows):
+            if bool(null_consistent_verify) and orig_i in draft_cache:
+                d_pred, d_top1, r_val = draft_cache[orig_i]
+                im_r, idx_r, ref_r, task_r, gold_r, th_pred, raw_cl = row_val
+                final_pred, gate_tag = verify_latent_spatial_consistency(
+                    d_pred, d_top1, th_pred, raw_cl, r_val, med_ratio
+                )
+                if gate_tag.startswith("veto_"):
+                    if routing_stats is not None:
+                        routing_stats["vetoed_think"] = routing_stats.get("vetoed_think", 0) + 1
+                    row_val = (im_r, idx_r, ref_r, task_r, gold_r, final_pred, f"[{gate_tag}->Direct:{final_pred}] {raw_cl}")
             results[orig_i] = row_val
     return results
 
@@ -774,8 +920,8 @@ def run_eval(args):
             "ode_steps": args.ode_steps if args.ode_steps is not None else cfg["ode_steps"],
             "solver": args.solver if args.solver is not None else cfg["solver"],
         })
-    use_adaptive = float(args.adaptive_think_margin) > 0.0
-    if (args.thinking or use_adaptive) and args.max_new_tokens < 128:
+    use_adaptive = (float(args.adaptive_think_margin) > 0.0) or (float(args.null_anchor_alpha) > 0.0)
+    if (args.thinking or float(args.adaptive_think_margin) > 0.0) and args.max_new_tokens < 128:
         args.max_new_tokens = 144
 
     def _semantic_settings(cfg_dict):
@@ -786,6 +932,8 @@ def run_eval(args):
         d.setdefault("max_pixels", 0)
         d.setdefault("template", "random")
         d.setdefault("adaptive_think_margin", 0.0)
+        d.setdefault("null_consistent_verify", True)
+        d.setdefault("null_anchor_alpha", 0.0)
         return d
 
     settings_dict = {
@@ -796,6 +944,8 @@ def run_eval(args):
         "per_source": int(args.per_source),
         "thinking": bool(args.thinking),
         "adaptive_think_margin": float(args.adaptive_think_margin),
+        "null_consistent_verify": bool(args.null_consistent_verify),
+        "null_anchor_alpha": float(args.null_anchor_alpha),
         "prompt_lookup_tokens": int(args.prompt_lookup_tokens),
         "max_pixels": int(args.max_pixels),
         "template": str(args.template),
@@ -821,8 +971,11 @@ def run_eval(args):
     pending_images = [im for im in target_images if im not in done_counts]
     already_qas = sum(len(data[im]["conversation"]) for im in target_images if im in done_counts)
 
-    if use_adaptive:
-        proto_tag = f"DIRECT-AS-DRAFT ADAPTIVE (margin>={args.adaptive_think_margin:.2f} -> 1-tok, else <think>)"
+    if float(args.adaptive_think_margin) > 0.0:
+        v_tag = f", null_verify={args.null_consistent_verify}" + (f", null_a={args.null_anchor_alpha:.2f}" if args.null_anchor_alpha > 0 else "")
+        proto_tag = f"DIRECT-AS-DRAFT ADAPTIVE (margin>={args.adaptive_think_margin:.2f}{v_tag} -> 1-tok, else <think>)"
+    elif float(args.null_anchor_alpha) > 0.0:
+        proto_tag = f"DIRECT + NULL-CALIBRATED VERIFY (alpha={args.null_anchor_alpha:.2f})"
     elif args.thinking:
         proto_tag = "THINKING (<think> + Answer)"
     else:
@@ -943,7 +1096,7 @@ def run_eval(args):
                 tok_lock=None,
                 thinking=(args.thinking and not use_adaptive),
                 template=args.template,
-                include_think_inputs=use_adaptive,
+                include_think_inputs=(float(args.adaptive_think_margin) > 0.0),
             )
 
         def _producer():
@@ -1009,18 +1162,21 @@ def run_eval(args):
                         break
                     im_list, batch_items = packet
                     if use_adaptive:
+                        eff_margin = float(args.adaptive_think_margin) if float(args.adaptive_think_margin) > 0.0 else -1.0
                         rows = evaluate_direct_as_draft_batch(
                             model,
                             processor,
                             batch_items,
                             pad_id,
                             letter_ids,
-                            adaptive_think_margin=args.adaptive_think_margin,
+                            adaptive_think_margin=eff_margin,
                             max_new_tokens=args.max_new_tokens,
                             max_batch_tokens=args.max_batch_tokens,
                             adaptive_state=adaptive_state,
                             prompt_lookup_num_tokens=args.prompt_lookup_tokens,
                             routing_stats=routing_stats,
+                            null_consistent_verify=args.null_consistent_verify,
+                            null_anchor_alpha=args.null_anchor_alpha,
                         )
                     else:
                         rows = generate_batch_with_oom_fallback(
@@ -1050,11 +1206,13 @@ def run_eval(args):
             raise err_holder[0]
         if use_adaptive and routing_stats["total"] > 0:
             tot_r = routing_stats["total"]
+            veto_n = routing_stats.get("vetoed_think", 0)
+            veto_str = f" | Null-Consistency Vetoes={veto_n:,}" if veto_n > 0 else ""
             print(
                 f"  Adaptive Routing Summary : 1-tok Draft={100.0 * routing_stats['draft_accepted'] / tot_r:.1f}% "
                 f"({routing_stats['draft_accepted']:,}/{tot_r:,}) | "
                 f"<think> Verified={100.0 * routing_stats['routed_think'] / tot_r:.1f}% "
-                f"({routing_stats['routed_think']:,}/{tot_r:,}) | "
+                f"({routing_stats['routed_think']:,}/{tot_r:,}){veto_str} | "
                 f"Avg Gen Tokens/QA={routing_stats['gen_tokens'] / tot_r:.2f}",
                 flush=True,
             )
@@ -1098,6 +1256,11 @@ def main():
                         help="Evaluate in Thinking mode (<think>...</think> + Answer: X, matching AD-Copilot-Thinking / EMIT / EGVLR)")
     parser.add_argument("--adaptive-think-margin", type=float, default=0.0,
                         help="Direct-as-Draft threshold in (0, 1]: accept 1-token Direct if (p_top1 - p_top2) >= tau, else run <think>")
+    parser.add_argument("--null-consistent-verify", dest="null_consistent_verify", action="store_true", default=True,
+                        help="Task-agnostic Null-Hypothesis & Spatial-Consistency post-verification on routed <think> decisions")
+    parser.add_argument("--no-null-consistent-verify", dest="null_consistent_verify", action="store_false")
+    parser.add_argument("--null-anchor-alpha", type=float, default=0.0,
+                        help="Task-agnostic Counterfactual Null-Register (R_1 vs R_0) calibration weight on uncertain items (e.g. 0.25)")
     parser.add_argument("--prompt-lookup-tokens", type=int, default=0,
                         help="Lossless N-gram Prompt-Lookup speculative decoding draft length (e.g. 4 for single-stream speedup; 0=off)")
     parser.add_argument("--max-pixels", type=int, default=1003520,

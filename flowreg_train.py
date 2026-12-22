@@ -2719,7 +2719,7 @@ def run(args):
                                 format_val_block(step, total_steps, tval_sc, base_think_sc, best_think_val, is_new_think, tval_sec, label="THINKING VAL"),
                                 pbar=pbar,
                             )
-                            primary_now = tval_sc["Macro Avg"]
+                            primary_now = 0.5 * (float(val_sc["Macro Avg"]) + float(tval_sc["Macro Avg"]))
                         else:
                             primary_now = val_sc["Macro Avg"]
 

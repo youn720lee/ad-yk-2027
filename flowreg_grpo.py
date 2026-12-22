@@ -37,6 +37,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import sys
 import time
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -193,6 +194,102 @@ def compute_box_grounding_score(raw_text, record, task):
     return 0.0
 
 
+def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=0.0):
+    """Symmetric Null-Hypothesis & Spatial-Consistency Penalty (EGVLR-inspired false-alarm suppression).
+
+    - On Normal images (`defective == False`): penalizes affirmative hallucinations — predicting a defect
+      (`is_correct == False`) or fabricating a localized defect `Box: [x1, y1, x2, y2]` when the query matches
+      the normal reference.
+    - On Defective images (`defective == True`): penalizes premature `Box: none` collapse.
+    """
+    pen_w = float(fp_penalty)
+    if pen_w <= 0.0 or not isinstance(record, dict):
+        return 0.0
+    if task in ("Object Analysis", "Object Classification"):
+        return 0.0
+    kind, _ = parse_think_box(raw_text)
+    if not record.get("defective"):
+        if (not bool(is_correct)) and kind == "box":
+            return -pen_w
+        if (not bool(is_correct)) or kind == "box":
+            return -0.75 * pen_w
+        return 0.0
+    if kind == "none":
+        return -0.65 * pen_w
+    return 0.0
+
+
+def compute_null_quietness_bonus(delta_norm_g, delta_norm_ref, is_defective, lambda_quiet=0.0):
+    """Reward quieter Layer-4 register displacement (`Delta R -> 0`) on intact Normal images."""
+    w_q = float(lambda_quiet)
+    if w_q <= 0.0 or is_defective is not False:
+        return 0.0
+    ref_n = float(delta_norm_ref)
+    cur_n = float(delta_norm_g)
+    denom = max(0.015, 0.25 * ref_n)
+    return w_q * math.tanh((ref_n - cur_n) / denom)
+
+
+_NULL_DECOY_DEFECT_NOUNS = (
+    "Crack",
+    "Discoloration",
+    "Deformation",
+    "Missing component",
+    "Surface damage",
+    "Leakage",
+    "Loose connection",
+    "Tear",
+    "Contamination",
+    "Misalignment",
+)
+_NULL_DECOY_REGIONS = (
+    "top left", "top center", "top right",
+    "middle left", "center", "middle right",
+    "bottom left", "bottom center", "bottom right",
+)
+
+
+def build_null_verification_episode(record, rng, episode_tag="null"):
+    """Construct an EGVLR-style Null-Hypothesis Verification / Local Decoy MCQ on a real paired Normal image.
+
+    Trains both `FlowReg` and `<think>` (`Box: none`) to reject affirmative defect nouns (`Crack`, `Leakage`,
+    `Tear`, `Missing component`) and false local regions when the query matches the normal reference.
+    """
+    letters = ("A", "B", "C", "D")
+    if rng.random() < 0.65:
+        gold_txt = "No defect; matches the normal reference"
+        distractors = rng.sample(_NULL_DECOY_DEFECT_NOUNS, 3)
+        q_txt = (
+            "Compare the inspected object against the normal reference image. "
+            "Which option accurately identifies the manufacturing defect present, if any?"
+        )
+        task_name = "Anomaly Detection"
+    else:
+        probe_reg = rng.choice(_NULL_DECOY_REGIONS)
+        gold_txt = f"None; the {probe_reg} and all other regions match the normal reference"
+        alt_regs = rng.sample([r for r in _NULL_DECOY_REGIONS if r != probe_reg], 2)
+        distractors = [probe_reg.capitalize(), alt_regs[0].capitalize(), alt_regs[1].capitalize()]
+        q_txt = (
+            f"Inspect the {probe_reg} region and surrounding structure against the normal reference. "
+            "Where is any manufacturing defect located?"
+        )
+        task_name = "Anomaly Detection"
+
+    pool = [gold_txt] + list(distractors)
+    rng.shuffle(pool)
+    opts = {k: v for k, v in zip(letters, pool)}
+    ans = next(k for k, v in opts.items() if v == gold_txt)
+
+    ep = dict(record)
+    base_id = str(record.get("id") or record["image"])
+    ep["id"] = f"{base_id}::nullcal_{episode_tag}"
+    ep["defective"] = False
+    ep["bbox_norm"] = None
+    ep["is_null_calibration"] = True
+    ep["mcqs"] = [{"task": task_name, "question": q_txt, "options": opts, "answer": ans}]
+    return ep
+
+
 def compute_counterfactual_reward(
     is_correct,
     margin_transported,
@@ -202,15 +299,17 @@ def compute_counterfactual_reward(
     format_bonus=0.0,
     box_score=0.0,
     lambda_box=0.0,
+    null_penalty=0.0,
+    quiet_bonus=0.0,
 ):
-    """Answer-Gated Spatial-Counterfactual Coupled Reward (zero external SBERT reward models)."""
+    """Answer-Gated Spatial-Counterfactual & Null-Calibrated Coupled Reward (zero external SBERT models)."""
     acc = 1.0 if bool(is_correct) else 0.0
     gain = 0.0
     if float(alpha_cf) > 0.0:
         tau = max(1e-4, float(tau_margin))
         gain = float(alpha_cf) * math.tanh((float(margin_transported) - float(margin_null)) / tau)
     coupled_box = (float(lambda_box) * float(box_score)) if (bool(is_correct) and float(lambda_box) > 0.0) else 0.0
-    return acc + coupled_box + float(format_bonus) + gain
+    return acc + coupled_box + float(format_bonus) + gain + float(null_penalty) + float(quiet_bonus)
 
 
 def standardize_group_advantages(rewards_list, eps=1e-6, flat_tol=1e-5):
@@ -362,8 +461,9 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
         x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
 
     r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
+    delta_norms_1d = delta_group.pow(2).mean(dim=(1, 2)).sqrt().detach()
     tnorm = float(delta_group.pow(2).mean().sqrt().item())
-    return r1_group, old_flow_logp, sde_traj, tnorm
+    return r1_group, old_flow_logp, sde_traj, tnorm, delta_norms_1d
 
 
 @torch.no_grad()
@@ -385,6 +485,8 @@ def rollout_think_groups_batched(
     tau_margin=1.5,
     format_bonus_weight=0.15,
     lambda_box=0.0,
+    fp_penalty=0.0,
+    lambda_quiet=0.0,
 ):
     """Batched multi-prompt `<think>` rollout: runs M*G autoregressive sequences in ONE B300 generate() call."""
     if not prepared_think_prompts:
@@ -401,6 +503,7 @@ def rollout_think_groups_batched(
                 sde_decay=sde_decay, branch_steps=branch_steps, alpha_cf=alpha_cf,
                 tau_margin=tau_margin, format_bonus_weight=format_bonus_weight,
                 record=p0.get("record"), lambda_box=lambda_box,
+                fp_penalty=fp_penalty, lambda_quiet=lambda_quiet,
             )
         ]
 
@@ -442,7 +545,7 @@ def rollout_think_groups_batched(
         m_null = compute_option_gold_margin(null_logits_m[i], valid_ids, gold_id, prior_offsets=p["prior_offsets"])
 
         l4_i = slice_single_l4_context(l4_m, i)
-        r1_i, old_lp_i, traj_i, tnorm_i = _sample_sde_registers_from_l4(
+        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i = _sample_sde_registers_from_l4(
             wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps
         )
         per_prompt_meta.append({
@@ -458,6 +561,7 @@ def rollout_think_groups_batched(
             "old_flow_logp": old_lp_i,
             "sde_traj": traj_i,
             "tnorm": tnorm_i,
+            "delta_norms": dnorms_i,
             "think_inp_cpu": p["think_inputs"],
         })
         r1_chunks.append(r1_i)
@@ -526,7 +630,13 @@ def rollout_think_groups_batched(
             pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
             is_ok = (pred_letter == meta["gold_letter"])
             fmt_ok = check_clean_thinking_format(raw_txt)
-            b_sc = compute_box_grounding_score(raw_txt, meta.get("record"), mcq["task"])
+            rec_meta = meta.get("record")
+            is_def_meta = bool(rec_meta["defective"]) if (isinstance(rec_meta, dict) and "defective" in rec_meta) else None
+            b_sc = compute_box_grounding_score(raw_txt, rec_meta, mcq["task"])
+            null_pen = compute_null_spatial_penalty(raw_txt, rec_meta, mcq["task"], is_ok, fp_penalty=fp_penalty)
+            q_bon = compute_null_quietness_bonus(
+                float(meta["delta_norms"][g].item()), meta["tnorm"], is_def_meta, lambda_quiet=lambda_quiet
+            )
             m_g = compute_option_gold_margin(
                 dir_logits_all[flat_idx], meta["valid_ids"], meta["gold_id"], prior_offsets=meta["prior_offsets"]
             )
@@ -539,6 +649,8 @@ def rollout_think_groups_batched(
                 format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
                 box_score=b_sc,
                 lambda_box=lambda_box,
+                null_penalty=null_pen,
+                quiet_bonus=q_bon,
             )
             rewards.append(rew)
             correct_flags.append(int(is_ok))
@@ -578,6 +690,11 @@ def _score_direct_trajectory_group(
     alpha_cf=0.35,
     tau_margin=1.5,
     action_temp=1.0,
+    is_defective=None,
+    delta_norms=None,
+    base_tnorm=None,
+    fp_penalty=0.0,
+    lambda_quiet=0.0,
 ):
     """Compute zero-variance Rao-Blackwellized Flow rewards + unbiased discrete Token rewards."""
     g_sz = int(logits_g.shape[0])
@@ -585,6 +702,10 @@ def _score_direct_trajectory_group(
     temp = max(1e-3, float(action_temp))
     tau_m = max(1e-4, float(tau_margin))
     a_cf = float(alpha_cf)
+    fp_w = float(fp_penalty) if (is_defective is False) else 0.0
+    ref_tn = float(base_tnorm) if (base_tnorm is not None) else (
+        float(delta_norms.mean().item()) if torch.is_tensor(delta_norms) else 0.0
+    )
 
     rewards_flow = []
     rewards_tok = []
@@ -613,11 +734,18 @@ def _score_direct_trajectory_group(
 
         m_g = compute_option_gold_margin(row_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
         cf_bonus = (a_cf * math.tanh((m_g - float(m_null)) / tau_m)) if a_cf > 0.0 else 0.0
+        q_bonus = (
+            compute_null_quietness_bonus(float(delta_norms[g].item()), ref_tn, is_defective, lambda_quiet=lambda_quiet)
+            if torch.is_tensor(delta_norms)
+            else 0.0
+        )
+        fp_flow_pen = -fp_w * (1.0 - p_gold) if fp_w > 0.0 else 0.0
+        fp_tok_pen = (-fp_w if (fp_w > 0.0 and not act_ok) else 0.0)
 
         # Rao-Blackwellized zero-coin-flip reward for continuous Layer-0/4 Flow-SDE velocity update
-        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus
+        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + fp_flow_pen
         # Unbiased discrete sample reward for Upper-LoRA token policy update
-        r_tok = (1.0 if act_ok else 0.0) + cf_bonus
+        r_tok = (1.0 if act_ok else 0.0) + cf_bonus + fp_tok_pen
 
         rewards_flow.append(r_flow)
         rewards_tok.append(r_tok)
@@ -626,10 +754,12 @@ def _score_direct_trajectory_group(
         p_golds.append(p_gold)
         cf_gains.append(m_g - float(m_null))
 
-    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G)
-    # and damp small-std division on high-confidence (`>=0.80`) items so micro-jitter never explodes.
+    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G),
+    # except when `lambda_quiet > 0` on Normal images still wants quieter register displacement!
+    has_quiet_drive = (is_defective is False) and (float(lambda_quiet) > 0.0) and (delta_norms is not None)
     is_saturated = (
-        all(greedy_flags)
+        (not has_quiet_drive)
+        and all(greedy_flags)
         and min(p_golds) >= 0.92
         and (max(p_golds) - min(p_golds)) < 0.04
     )
@@ -674,6 +804,8 @@ def rollout_direct_groups_batched(
     tau_margin=1.5,
     action_temp=1.0,
     readout_chunk_size=24,
+    fp_penalty=0.0,
+    lambda_quiet=0.0,
 ):
     """Batched multi-prompt 1-Token Direct Flow-SDE rollout across M*G trajectories on B300."""
     if not prepared_direct_prompts:
@@ -686,7 +818,8 @@ def rollout_direct_groups_batched(
                 wrapper, d_gpu, p0["mcq"], letter_ids, p0["prior_offsets"],
                 group_size=group_size, sde_eta=sde_eta, sde_decay=sde_decay,
                 branch_steps=branch_steps, alpha_cf=alpha_cf, tau_margin=tau_margin,
-                action_temp=action_temp,
+                action_temp=action_temp, record=p0.get("record"),
+                fp_penalty=fp_penalty, lambda_quiet=lambda_quiet,
             )
         ]
 
@@ -718,11 +851,18 @@ def rollout_direct_groups_batched(
         m_null = compute_option_gold_margin(null_logits_m[i], valid_ids, gold_id, prior_offsets=p["prior_offsets"])
 
         l4_i = slice_single_l4_context(l4_m, i)
-        r1_i, old_lp_i, traj_i, tnorm_i = _sample_sde_registers_from_l4(
+        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i = _sample_sde_registers_from_l4(
             wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps
+        )
+        rec_i = p.get("record")
+        is_def_i = (
+            bool(rec_i["defective"])
+            if (isinstance(rec_i, dict) and "defective" in rec_i and mcq["task"] not in ("Object Analysis", "Object Classification"))
+            else None
         )
         per_meta.append({
             "mcq": mcq,
+            "is_defective": is_def_i,
             "prior_offsets": p["prior_offsets"],
             "gold_id": gold_id,
             "valid_ids": valid_ids,
@@ -732,6 +872,7 @@ def rollout_direct_groups_batched(
             "old_flow_logp": old_lp_i,
             "sde_traj": traj_i,
             "tnorm": tnorm_i,
+            "delta_norms": dnorms_i,
             "direct_inp_cpu": p["dir_inputs"],
         })
         r1_chunks.append(r1_i)
@@ -782,6 +923,11 @@ def rollout_direct_groups_batched(
             alpha_cf=alpha_cf,
             tau_margin=tau_margin,
             action_temp=action_temp,
+            is_defective=meta["is_defective"],
+            delta_norms=meta["delta_norms"],
+            base_tnorm=meta["tnorm"],
+            fp_penalty=fp_penalty,
+            lambda_quiet=lambda_quiet,
         )
         results.append({
             "kind": "direct",
@@ -811,6 +957,9 @@ def rollout_direct_group(
     alpha_cf=0.35,
     tau_margin=1.5,
     action_temp=1.0,
+    record=None,
+    fp_penalty=0.0,
+    lambda_quiet=0.0,
 ):
     """Roll out 1 Null baseline + G Antithetic Flow-SDE trajectories for a 1-Token Direct VQA prompt."""
     wrapper.flowreg.eval()
@@ -834,7 +983,7 @@ def rollout_direct_group(
     m_null = compute_option_gold_margin(null_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
 
     # 2. Vectorized Antithetic Early-Branching Flow-SDE rollout at Layer 4
-    r1_group, old_flow_logp, sde_traj, tnorm = _sample_sde_registers_from_l4(
+    r1_group, old_flow_logp, sde_traj, tnorm, dnorms = _sample_sde_registers_from_l4(
         wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps
     )
 
@@ -847,6 +996,11 @@ def rollout_direct_group(
         logits_to_keep=1,
     )
     logits_g = grp_out.logits[:, -1, :].float()  # [G, V]
+    is_def = (
+        bool(record["defective"])
+        if (isinstance(record, dict) and "defective" in record and mcq["task"] not in ("Object Analysis", "Object Classification"))
+        else None
+    )
 
     sc = _score_direct_trajectory_group(
         logits_g,
@@ -857,6 +1011,11 @@ def rollout_direct_group(
         alpha_cf=alpha_cf,
         tau_margin=tau_margin,
         action_temp=action_temp,
+        is_defective=is_def,
+        delta_norms=dnorms,
+        base_tnorm=tnorm,
+        fp_penalty=fp_penalty,
+        lambda_quiet=lambda_quiet,
     )
     return {
         "kind": "direct",
@@ -893,6 +1052,8 @@ def rollout_think_group(
     format_bonus_weight=0.15,
     record=None,
     lambda_box=0.0,
+    fp_penalty=0.0,
+    lambda_quiet=0.0,
 ):
     """Roll out G coupled (Flow-SDE register + `<think>` token sequence) trajectories."""
     wrapper.flowreg.eval()
@@ -956,6 +1117,7 @@ def rollout_think_group(
         x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
 
     r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
+    delta_norms_1d = delta_group.pow(2).mean(dim=(1, 2)).sqrt().detach()
     tnorm = float(delta_group.pow(2).mean().sqrt().item())
 
     # Ground-truth visual-evidence margin gain of the sampled registers (immune to text gaming!)
@@ -1001,7 +1163,12 @@ def rollout_think_group(
         pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
         is_ok = (pred_letter == gold_letter)
         fmt_ok = check_clean_thinking_format(raw_txt)
+        is_def_rec = bool(record["defective"]) if (isinstance(record, dict) and "defective" in record) else None
         b_sc = compute_box_grounding_score(raw_txt, record, mcq["task"])
+        null_pen = compute_null_spatial_penalty(raw_txt, record, mcq["task"], is_ok, fp_penalty=fp_penalty)
+        q_bon = compute_null_quietness_bonus(
+            float(delta_norms_1d[g].item()), tnorm, is_def_rec, lambda_quiet=lambda_quiet
+        )
         m_g = compute_option_gold_margin(dir_logits_g[g], valid_ids, gold_id, prior_offsets=prior_offsets)
         rew = compute_counterfactual_reward(
             is_ok,
@@ -1012,6 +1179,8 @@ def rollout_think_group(
             format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
             box_score=b_sc,
             lambda_box=lambda_box,
+            null_penalty=null_pen,
+            quiet_bonus=q_bon,
         )
         rewards.append(rew)
         correct_flags.append(int(is_ok))
@@ -1181,6 +1350,7 @@ def update_bilevel_policy(
         ep_tok_cnt = 0
 
         # 1. Layer-0/4 Flow-SDE Policy Gradient + Exact Closed-Form Gaussian Velocity KL
+        scale_nd = math.sqrt(float(cfg["num_registers"] * cfg["hidden_size"]))
         for grp in flow_active_groups:
             l4 = grp["l4_context"]
             new_lp, f_kl = vnet.evaluate_sde_logprob(
@@ -1200,7 +1370,7 @@ def update_bilevel_policy(
             adv = grp.get("advantages_flow", grp["advantages"])
             ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
             surr_f = torch.minimum(ratio_f * adv, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv)
-            grp_flow_loss = (-surr_f + beta_flow * f_kl).mean() / n_active_groups
+            grp_flow_loss = (-surr_f + (beta_flow * scale_nd) * f_kl).mean() / n_active_groups
             grp_flow_loss.backward()
             ep_loss_flow += float(grp_flow_loss.detach().item())
             ep_flow_kl += float(f_kl.detach().mean().item()) / n_active_groups
@@ -1310,6 +1480,10 @@ def options():
                    help="Fraction of paired normal RL prompts converted to seam-free latent compositional anomalies")
     p.add_argument("--box-coupled-think", action="store_true", default=False,
                    help="Unified §3.3 Box-Coupled Bilevel Flow-GRPO preset (<think> + Direct + unseen RL pool)")
+    p.add_argument("--null-calibrated-rl", action="store_true", default=False,
+                   help="EGVLR-inspired Null-Hypothesis & Spatial-Elimination Flow-GRPO preset (1:1 AD parity + FP penalty + null quietness)")
+    p.add_argument("--null-verify-prob", type=float, default=0.0,
+                   help="Fraction of prompts allocated to Null-Hypothesis Calibration / Local Decoy MCQs on paired normal images")
     p.add_argument("--out", type=Path, default=None)
 
     # Tight-KL Latent-First Rollout Budget (B300 Batched Multi-Prompt Direct Rollouts + DAPO Active Fill)
@@ -1333,6 +1507,10 @@ def options():
     p.add_argument("--alpha-cf", type=float, default=0.35)
     p.add_argument("--lambda-box", type=float, default=0.0,
                    help="Answer-gated spatial box IoU / normal-none coupling weight in <think> reward")
+    p.add_argument("--fp-penalty", type=float, default=0.0,
+                   help="Symmetric Null-Hypothesis penalty on normal-image false alarms/boxes & defective Box:none collapse")
+    p.add_argument("--lambda-quiet", type=float, default=0.0,
+                   help="Null-Equilibrium register quietness reward weight on intact normal images")
     p.add_argument("--tau-margin", type=float, default=1.5)
     p.add_argument("--format-bonus", type=float, default=0.15)
     p.add_argument("--prior-tau", type=float, default=0.0,
@@ -1359,29 +1537,56 @@ def options():
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=17)
     args = p.parse_args()
-    if args.box_coupled_think:
-        args.steps = 180
-        args.eval_every = 60
-        args.direct_prompts_per_step = 4
-        args.group_size_direct = 6
-        args.think_prompts_per_step = 4
-        args.group_size_think = 4
-        args.max_new_tokens = 80
-        args.lambda_box = 0.45
-        args.alpha_cf = 0.25
-        args.format_bonus = 0.10
-        args.latent_logical_prob = 0.18
-        args.flow_lr = 1.5e-5
-        args.lora_lr = 2.5e-6
-        args.beta_flow = 0.08
-        args.beta_tok = 0.25
-        args.prior_tau = 0.0
+    explicit_cli = {arg.split("=")[0] for arg in sys.argv[1:] if arg.startswith("--")}
+    def _set_preset(attr, flag, val):
+        if flag not in explicit_cli:
+            setattr(args, attr, val)
+
+    if args.null_calibrated_rl:
+        _set_preset("steps", "--steps", 120)
+        _set_preset("eval_every", "--eval-every", 40)
+        _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
+        _set_preset("group_size_direct", "--group-size-direct", 6)
+        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 4)
+        _set_preset("group_size_think", "--group-size-think", 4)
+        _set_preset("max_new_tokens", "--max-new-tokens", 80)
+        _set_preset("lambda_box", "--lambda-box", 0.45)
+        _set_preset("fp_penalty", "--fp-penalty", 0.45)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.25)
+        _set_preset("null_verify_prob", "--null-verify-prob", 0.25)
+        _set_preset("alpha_cf", "--alpha-cf", 0.25)
+        _set_preset("format_bonus", "--format-bonus", 0.10)
+        _set_preset("latent_logical_prob", "--latent-logical-prob", 0.18)
+        _set_preset("flow_lr", "--flow-lr", 2.0e-5)
+        _set_preset("lora_lr", "--lora-lr", 4.0e-7)
+        _set_preset("beta_flow", "--beta-flow", 0.06)
+        _set_preset("beta_tok", "--beta-tok", 0.60)
+        _set_preset("prior_tau", "--prior-tau", 0.0)
+    elif args.box_coupled_think:
+        _set_preset("steps", "--steps", 180)
+        _set_preset("eval_every", "--eval-every", 60)
+        _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
+        _set_preset("group_size_direct", "--group-size-direct", 6)
+        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 4)
+        _set_preset("group_size_think", "--group-size-think", 4)
+        _set_preset("max_new_tokens", "--max-new-tokens", 80)
+        _set_preset("lambda_box", "--lambda-box", 0.45)
+        _set_preset("alpha_cf", "--alpha-cf", 0.25)
+        _set_preset("format_bonus", "--format-bonus", 0.10)
+        _set_preset("latent_logical_prob", "--latent-logical-prob", 0.18)
+        _set_preset("flow_lr", "--flow-lr", 1.5e-5)
+        _set_preset("lora_lr", "--lora-lr", 2.5e-6)
+        _set_preset("beta_flow", "--beta-flow", 0.08)
+        _set_preset("beta_tok", "--beta-tok", 0.25)
+        _set_preset("prior_tau", "--prior-tau", 0.0)
 
     args.init_ckpt = args.init_ckpt.resolve()
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     if args.out is None:
-        if args.box_coupled_think or args.lambda_box > 0.0:
+        if args.null_calibrated_rl or args.fp_penalty > 0.0:
+            suffix = "NullCalFlowGRPO"
+        elif args.box_coupled_think or args.lambda_box > 0.0:
             suffix = "BoxFlowGRPO"
         elif args.think_prompts_per_step == 0:
             suffix = "LatentFlowGRPO"
@@ -1715,7 +1920,8 @@ def run(args):
         flush=True,
     )
     print(
-        f"  Reward : Box-Coupled Counterfactual (box_w={args.lambda_box}, alpha_cf={args.alpha_cf}, tau_m={args.tau_margin}, fmt={args.format_bonus}) | "
+        f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, fp_pen={args.fp_penalty}, "
+        f"quiet_w={args.lambda_quiet}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
         f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | unseen_pool={len(unseen_rows):,} | lat_log={args.latent_logical_prob:.2f}",
         flush=True,
     )
@@ -1829,6 +2035,7 @@ def run(args):
             return list(pool_exec.map(_prep_prompt_job, jobs_list))
         return [_prep_prompt_job(jb) for jb in jobs_list]
 
+    paired_norm_rows = [r for r in train_rows if (not r.get("defective")) and r.get("ref") is not None]
     try:
         for step in range(start_step + 1, args.steps + 1):
             t_step = time.monotonic()
@@ -1841,17 +2048,32 @@ def run(args):
                 r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
                 prompt_cursor += 1
                 rec_cur = train_rows[r_idx]
+                mcq_cur = rec_cur["mcqs"][m_idx]
+                is_think_slot = (i >= n_dir)
+                # Strict 1:1 Null-Hypothesis Protection: NEVER convert a Normal AD ("No.") slot into a Defective episode!
                 if (
+                    args.null_verify_prob > 0.0
+                    and paired_norm_rows
+                    and mcq_cur["task"] not in ("Anomaly Detection", "Object Analysis", "Object Classification")
+                    and (ep_rng.random() < args.null_verify_prob)
+                ):
+                    norm_src = ep_rng.choice(paired_norm_rows)
+                    rec_null = build_null_verification_episode(norm_src, ep_rng, episode_tag=f"nc{step}_{i}")
+                    jobs.append((rec_null, 0, is_think_slot))
+                elif (
                     args.latent_logical_prob > 0.0
-                    and (not rec_cur.get("defective"))
-                    and rec_cur.get("ref") is not None
+                    and paired_norm_rows
+                    and bool(rec_cur.get("defective"))
+                    and mcq_cur["task"] in ("Defect Classification", "Defect Localization", "Defect Description")
                     and (ep_rng.random() < args.latent_logical_prob)
                 ):
-                    rec_ep = plan_seam_free_latent_episode(rec_cur, ep_rng, episode_tag=f"rl{step}_{i}")
-                    m_ep = ep_rng.randrange(len(rec_ep["mcqs"]))
-                    jobs.append((rec_ep, m_ep, i >= n_dir))
+                    norm_src = ep_rng.choice(paired_norm_rows)
+                    rec_ep = plan_seam_free_latent_episode(norm_src, ep_rng, episode_tag=f"rl{step}_{i}")
+                    match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == mcq_cur["task"]]
+                    m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
+                    jobs.append((rec_ep, m_ep, is_think_slot))
                 else:
-                    jobs.append((rec_cur, m_idx, i >= n_dir))
+                    jobs.append((rec_cur, m_idx, is_think_slot))
 
             prepped = _prep_many(jobs)
             dir_prepped = [p for p in prepped if not p["is_think"]]
@@ -1872,6 +2094,8 @@ def run(args):
                     alpha_cf=args.alpha_cf,
                     tau_margin=args.tau_margin,
                     action_temp=args.action_temp,
+                    fp_penalty=args.fp_penalty,
+                    lambda_quiet=args.lambda_quiet,
                 )
                 for ro in dir_ros:
                     rollouts.append(ro)
@@ -1896,6 +2120,8 @@ def run(args):
                     tau_margin=args.tau_margin,
                     format_bonus_weight=args.format_bonus,
                     lambda_box=args.lambda_box,
+                    fp_penalty=args.fp_penalty,
+                    lambda_quiet=args.lambda_quiet,
                 )
                 for ro in th_ros:
                     rollouts.append(ro)
@@ -1930,6 +2156,8 @@ def run(args):
                         alpha_cf=args.alpha_cf,
                         tau_margin=args.tau_margin,
                         action_temp=args.action_temp,
+                        fp_penalty=args.fp_penalty,
+                        lambda_quiet=args.lambda_quiet,
                     )
                     for ro_ex in ex_ros:
                         rollouts.append(ro_ex)

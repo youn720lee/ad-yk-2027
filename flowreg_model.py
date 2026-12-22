@@ -1098,7 +1098,9 @@ class RegisterVelocityNet(nn.Module):
                     eps = torch.randn(x.shape, dtype=torch.float32, device=x.device, generator=generator)
                 x_next = mu + sigma * sqrt_dt * eps
                 var = (sigma.pow(2) * dt).clamp_min(1e-12)
-                lp_step = -0.5 * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
+                # CLT unit-variance normalization (1 / sqrt(K * D)) prevents 1/(K*D) gradient vanishing
+                scale_nd = math.sqrt(float(x.shape[1] * x.shape[2]))
+                lp_step = -0.5 * scale_nd * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
                 step_logps.append(lp_step)
                 trajectory.append({
                     "step": int(step),
@@ -1218,6 +1220,7 @@ class RegisterVelocityNet(nn.Module):
 
         step_logps = []
         step_kls = []
+        scale_nd = math.sqrt(float(k_len * trajectory[0]["x_cur"].shape[2]))
         for tr in trajectory:
             s_idx = int(tr["step"])
             x_cur = tr["x_cur"].float()
@@ -1228,7 +1231,7 @@ class RegisterVelocityNet(nn.Module):
                 x_cur, s_idx, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
                 gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
             )
-            lp = -0.5 * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
+            lp = -0.5 * scale_nd * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
             step_logps.append(lp)
             if ref_ctx is not None:
                 with torch.no_grad():

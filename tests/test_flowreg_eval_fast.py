@@ -307,6 +307,98 @@ class FlowRegEvalFastTests(unittest.TestCase):
         self.assertEqual(stats["routed_think"], 1)
         self.assertEqual(stats["gen_tokens"], 4)  # 1 draft token + 3 generated <think> tokens
 
+    def test_null_calibrated_and_spatial_consistent_post_verification(self):
+        # 1. Spatial commitment parser & latent-spatial consistency vetoes
+        self.assertEqual(fef.parse_spatial_commitment("<think>Box: [100, 120, 300, 360] (top left).</think>\nAnswer: B"), "box")
+        self.assertEqual(fef.parse_spatial_commitment("<think>Box: none. Cue: matches reference.</think>\nAnswer: A"), "none")
+        self.assertEqual(fef.parse_spatial_commitment("<think>Box: global. Cue: intact object.</think>\nAnswer: C"), "global")
+        self.assertEqual(fef.parse_spatial_commitment("<think>truncated mid-sentence without close"), "unclosed")
+
+        # False-negative `Box: none` veto when continuous FlowReg transport ratio is strong (0.35 > 1.12 * 0.22)
+        p_fn, tag_fn = fef.verify_latent_spatial_consistency(
+            draft_pred="B",
+            draft_top1_prob=0.58,
+            think_pred="A",
+            raw_think_text="<think>Box: none. Cue: looks fine. Verdict: (A) No.</think>\nAnswer: A",
+            transport_ratio=0.35,
+            median_transport_ratio=0.22,
+        )
+        self.assertEqual(p_fn, "B")
+        self.assertEqual(tag_fn, "veto_fn_none")
+
+        # False-positive `Box: [...]` hallucination veto when continuous FlowReg transport is quiet (0.12 < 0.88 * 0.22)
+        p_fp, tag_fp = fef.verify_latent_spatial_consistency(
+            draft_pred="A",
+            draft_top1_prob=0.58,
+            think_pred="B",
+            raw_think_text="<think>Box: [200, 200, 400, 400] (center). Cue: minor glare. Verdict: (B) Yes.</think>\nAnswer: B",
+            transport_ratio=0.12,
+            median_transport_ratio=0.22,
+        )
+        self.assertEqual(p_fp, "A")
+        self.assertEqual(tag_fp, "veto_fp_box")
+
+        # Consistent grounded `Box: [...]` accepted when FlowReg transport is active (0.32 vs median 0.22)
+        p_ok, tag_ok = fef.verify_latent_spatial_consistency(
+            draft_pred="A",
+            draft_top1_prob=0.53,
+            think_pred="C",
+            raw_think_text="<think>Box: [140, 220, 380, 490] (middle left). Cue: discoloration. Verdict: (C) Discoloration.</think>\nAnswer: C",
+            transport_ratio=0.32,
+            median_transport_ratio=0.22,
+        )
+        self.assertEqual(p_ok, "C")
+        self.assertEqual(tag_ok, "accept_think")
+
+        # 2. Counterfactual Null-Register Calibration (amplifies R_1 - R_0 visual evidence only on high-energy items)
+        # Option A = language-prior favorite (high in R_0), Option B = visual-transport supported (rises in R_1)
+        trans_l = torch.tensor([[2.00, 1.96, 0.0, 0.0], [2.00, 1.96, 0.0, 0.0]], dtype=torch.float32)
+        null_l = torch.tensor([[2.40, 1.20, 0.0, 0.0], [2.40, 1.20, 0.0, 0.0]], dtype=torch.float32)
+        ratios = torch.tensor([0.36, 0.06], dtype=torch.float32)  # item 0 = high anomaly energy, item 1 = quiet normal
+        cal = fef.calibrate_null_contrastive_logits(trans_l, null_l, ratios, median_ratio=0.20, alpha=0.30)
+        # Item 0 (high visual transport): Option B overtakes language-prior Option A!
+        self.assertEqual(int(cal[0, :4].argmax().item()), 1)
+        # Item 1 (quiet normal floor): gate ~ 0 -> Option A remains top-1 without noise amplification!
+        self.assertEqual(int(cal[1, :4].argmax().item()), 0)
+
+        # 3. End-to-end FlowRegWrapper batch with null_consistent_verify + null_anchor_alpha
+        torch.manual_seed(303)
+        base = _MaskAwareMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=5).eval()
+        mod = FlowRegModule(
+            hidden_size=32, num_registers=6, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2, placeholder_token_id=9,
+        ).eval()
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.25)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.08)
+        wrapper = FlowRegWrapper(base, mod).eval()
+        letter_ids = {"A": 31, "B": 32, "C": 33, "D": 34}
+        s_in = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 20, 21]])
+        s_th = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 20, 21, 25]])
+
+        class _BoxVerifyTok:
+            eos_token_id = 2
+            def batch_decode(self, gen_ids, skip_special_tokens=True):
+                return ["<think>Box: [100, 100, 300, 300] (top left). Cue: crack. Verdict: (B) Crack.</think>\nAnswer: B" for _ in range(gen_ids.shape[0])]
+
+        proc_v = SimpleNamespace(tokenizer=_BoxVerifyTok(), batch_decode=_BoxVerifyTok().batch_decode)
+        items_v = [
+            {
+                "image": "MVTec-AD/x.png", "idx": 0, "ref": "r.png", "task": "Defect Classification",
+                "gold": "B", "options": {"A": "Stain", "B": "Crack"},
+                "inputs": {"input_ids": s_in.clone(), "attention_mask": torch.ones_like(s_in)},
+                "think_inputs": {"input_ids": s_th.clone(), "attention_mask": torch.ones_like(s_th)},
+            }
+        ]
+        st_v = {"total": 0, "draft_accepted": 0, "routed_think": 0, "gen_tokens": 0}
+        rows_v = fef.evaluate_direct_as_draft_batch(
+            wrapper, proc_v, items_v, pad_token_id=0, letter_ids=letter_ids,
+            adaptive_think_margin=0.99, max_new_tokens=6, routing_stats=st_v,
+            null_consistent_verify=True, null_anchor_alpha=0.25,
+        )
+        self.assertEqual(len(rows_v), 1)
+        self.assertIn(rows_v[0][5], ("A", "B"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -777,6 +777,116 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertEqual(parsed_bc.val_think_images, 72)
         self.assertTrue(str(parsed_bc.out).endswith("-BoxFlowGRPO"))
 
+    def test_unit_variance_flow_sde_and_null_calibrated_egvlr_grpo(self):
+        from pathlib import Path
+        import random
+        import sys
+        import tempfile
+
+        # 1. Verify CLT unit-variance (1 / sqrt(K * D)) Flow-SDE scaling prevents high-D gradient vanishing
+        torch.manual_seed(2027)
+        stds = []
+        for k_reg, h_dim in ((4, 16), (24, 128)):
+            mod_s = FlowRegModule(
+                hidden_size=h_dim, num_registers=k_reg, layer_idx=2, mode="flow",
+                flow_dim=32, num_blocks=1, num_heads=4, ode_steps=2,
+            )
+            x0 = torch.randn(32, k_reg, h_dim) * 0.4
+            hv = torch.randn(1, 8, h_dim)
+            vr = torch.tensor([[1, 1, 1, 1, 2, 2, 2, 2]], dtype=torch.long)
+            vm = torch.ones((1, 8), dtype=torch.bool)
+            _, old_lp, traj, _ = mod_s.velocity_net.rollout_sde(
+                x0, h_vis=hv, vis_roles=vr, vis_mask=vm, steps=2, solver="euler",
+                sde_eta=0.16, branch_steps=(0,), antithetic=False,
+            )
+            with torch.no_grad():
+                mod_s.velocity_net.out_proj.weight.normal_(0.0, 0.04)
+            new_lp, _ = mod_s.velocity_net.evaluate_sde_logprob(
+                traj, h_vis=hv, vis_roles=vr, vis_mask=vm, steps=2, solver="euler",
+            )
+            stds.append(float((new_lp - old_lp).std().item()))
+        # Both low-D (64) and 48x larger high-D (3,072) achieve O(1) non-vanishing log-prob spread!
+        self.assertGreater(stds[0], 0.02)
+        self.assertGreater(stds[1], 0.02)
+        self.assertLess(max(stds) / max(1e-6, min(stds)), 4.0)
+
+        # 2. EGVLR-style Symmetric Null-Hypothesis Penalty, Register Quietness Bonus & Null-Verification Episodes
+        rec_norm = {"id": "n1", "image": "n1.png", "defective": False, "bbox_norm": None}
+        rec_def = {"id": "d1", "image": "d1.png", "defective": True, "bbox_norm": [100, 100, 300, 300]}
+
+        # False alarm + hallucinated box on Normal image -> -0.45 penalty
+        self.assertAlmostEqual(
+            fg.compute_null_spatial_penalty(
+                "<think>Box: [100, 100, 250, 250]. Verdict: (B) Yes.</think>\nAnswer: B",
+                rec_norm, "Anomaly Detection", is_correct=False, fp_penalty=0.45,
+            ),
+            -0.45,
+            places=6,
+        )
+        # Contradictory box on Normal image even when verdict says No -> -0.3375 penalty
+        self.assertLess(
+            fg.compute_null_spatial_penalty(
+                "<think>Box: [100, 100, 250, 250]. Verdict: (A) No.</think>\nAnswer: A",
+                rec_norm, "Anomaly Detection", is_correct=True, fp_penalty=0.45,
+            ),
+            -0.30,
+        )
+        # Clean Normal rejection (`Box: none` + `No`) -> 0.0 penalty + positive quietness bonus when delta_g < delta_ref!
+        self.assertEqual(
+            fg.compute_null_spatial_penalty(
+                "<think>Box: none. Verdict: (A) No.</think>\nAnswer: A",
+                rec_norm, "Anomaly Detection", is_correct=True, fp_penalty=0.45,
+            ),
+            0.0,
+        )
+        q_quieter = fg.compute_null_quietness_bonus(0.04, 0.09, is_defective=False, lambda_quiet=0.25)
+        q_noisier = fg.compute_null_quietness_bonus(0.14, 0.09, is_defective=False, lambda_quiet=0.25)
+        self.assertGreater(q_quieter, 0.15)
+        self.assertLess(q_noisier, -0.15)
+        self.assertEqual(fg.compute_null_quietness_bonus(0.04, 0.09, is_defective=True, lambda_quiet=0.25), 0.0)
+
+        # Premature `Box: none` on Defective image -> negative missed-grounding penalty
+        self.assertLess(
+            fg.compute_null_spatial_penalty(
+                "<think>Box: none. Verdict: (A) No.</think>\nAnswer: A",
+                rec_def, "Anomaly Detection", is_correct=False, fp_penalty=0.45,
+            ),
+            -0.25,
+        )
+
+        # Null-Hypothesis Calibration / Local Decoy episode builder
+        rng = random.Random(42)
+        for ep_i in range(8):
+            ep_null = fg.build_null_verification_episode(rec_norm, rng, episode_tag=f"u{ep_i}")
+            self.assertFalse(ep_null["defective"])
+            self.assertIsNone(ep_null["bbox_norm"])
+            self.assertTrue(ep_null["is_null_calibration"])
+            mcq_n = ep_null["mcqs"][0]
+            self.assertEqual(len(mcq_n["options"]), 4)
+            self.assertIn("normal reference", mcq_n["options"][mcq_n["answer"]].lower())
+
+        # 3. Verify --null-calibrated-rl preset & explicit CLI override protection
+        with tempfile.TemporaryDirectory() as ckpt_tmp:
+            ckpt_dir = Path(ckpt_tmp) / "best_direct"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "flowreg_weights.pt").write_bytes(b"pt")
+            old_argv = sys.argv
+            try:
+                sys.argv = [
+                    "flowreg_grpo.py", "--init-ckpt", str(ckpt_dir),
+                    "--null-calibrated-rl", "--steps", "80",
+                ]
+                parsed_nc = fg.options()
+            finally:
+                sys.argv = old_argv
+        self.assertEqual(parsed_nc.steps, 80)  # Explicit CLI `--steps 80` was NOT overwritten by preset!
+        self.assertAlmostEqual(parsed_nc.fp_penalty, 0.45)
+        self.assertAlmostEqual(parsed_nc.lambda_quiet, 0.25)
+        self.assertAlmostEqual(parsed_nc.null_verify_prob, 0.25)
+        self.assertAlmostEqual(parsed_nc.lora_lr, 4.0e-7)
+        self.assertAlmostEqual(parsed_nc.beta_tok, 0.60)
+        self.assertTrue(str(parsed_nc.out).endswith("-NullCalFlowGRPO"))
+
 
 if __name__ == "__main__":
     unittest.main()
