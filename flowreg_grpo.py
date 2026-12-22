@@ -698,6 +698,7 @@ def _score_direct_trajectory_group(
     base_tnorm=None,
     fp_penalty=0.0,
     lambda_quiet=0.0,
+    quiet_norm_tol=0.14,
 ):
     """Compute zero-variance Rao-Blackwellized Flow rewards + unbiased discrete Token rewards."""
     g_sz = int(logits_g.shape[0])
@@ -705,7 +706,8 @@ def _score_direct_trajectory_group(
     temp = max(1e-3, float(action_temp))
     tau_m = max(1e-4, float(tau_margin))
     a_cf = float(alpha_cf)
-    fp_w = float(fp_penalty) if (is_defective is False) else 0.0
+    # Bayes-Symmetric Type-I / Type-II error sensitivity across Normal (False) and Defective (True)
+    err_w = float(fp_penalty) if (is_defective is not None) else 0.0
     ref_tn = float(base_tnorm) if (base_tnorm is not None) else (
         float(delta_norms.mean().item()) if torch.is_tensor(delta_norms) else 0.0
     )
@@ -742,13 +744,13 @@ def _score_direct_trajectory_group(
             if torch.is_tensor(delta_norms)
             else 0.0
         )
-        fp_flow_pen = -fp_w * (1.0 - p_gold) if fp_w > 0.0 else 0.0
-        fp_tok_pen = (-fp_w if (fp_w > 0.0 and not act_ok) else 0.0)
+        err_flow_pen = -err_w * (1.0 - p_gold) if err_w > 0.0 else 0.0
+        err_tok_pen = (-err_w if (err_w > 0.0 and not act_ok) else 0.0)
 
         # Rao-Blackwellized zero-coin-flip reward for continuous Layer-0/4 Flow-SDE velocity update
-        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + fp_flow_pen
+        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + err_flow_pen
         # Unbiased discrete sample reward for Upper-LoRA token policy update
-        r_tok = (1.0 if act_ok else 0.0) + cf_bonus + fp_tok_pen
+        r_tok = (1.0 if act_ok else 0.0) + cf_bonus + err_tok_pen
 
         rewards_flow.append(r_flow)
         rewards_tok.append(r_tok)
@@ -757,9 +759,14 @@ def _score_direct_trajectory_group(
         p_golds.append(p_gold)
         cf_gains.append(m_g - float(m_null))
 
-    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G),
-    # except when `lambda_quiet > 0` on Normal images still wants quieter register displacement!
-    has_quiet_drive = (is_defective is False) and (float(lambda_quiet) > 0.0) and (delta_norms is not None)
+    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G);
+    # only keep solved Normal items active if register displacement still exceeds `quiet_norm_tol` (avoids 4:1 global v_theta damping!).
+    has_quiet_drive = (
+        (is_defective is False)
+        and (float(lambda_quiet) > 0.0)
+        and (delta_norms is not None)
+        and (ref_tn > float(quiet_norm_tol))
+    )
     is_saturated = (
         (not has_quiet_drive)
         and all(greedy_flags)
@@ -1451,7 +1458,22 @@ def update_bilevel_policy(
                     ep_tok_cnt += 1
                 chunk_loss.backward()
 
-        last_grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0, error_if_nonfinite=True).item())
+        # Subsystem-decoupled gradient norm clipping: prevents fine-scale (1 / eta_3) Flow-SDE gradients
+        # from attenuating Upper-LoRA token gradients via a shared global norm denominator!
+        flow_id_set = {id(p) for p in wrapper.flowreg.parameters()}
+        flow_sub = [p for p in trainable_params if id(p) in flow_id_set and p.grad is not None]
+        lora_sub = [p for p in trainable_params if id(p) not in flow_id_set and p.grad is not None]
+        gn_flow = (
+            float(torch.nn.utils.clip_grad_norm_(flow_sub, 1.0, error_if_nonfinite=True).item())
+            if flow_sub
+            else 0.0
+        )
+        gn_lora = (
+            float(torch.nn.utils.clip_grad_norm_(lora_sub, 1.0, error_if_nonfinite=True).item())
+            if lora_sub
+            else 0.0
+        )
+        last_grad_norm = float(math.hypot(gn_flow, gn_lora))
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
@@ -1474,7 +1496,7 @@ def update_bilevel_policy(
 def options():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
-    p.add_argument("--init-ckpt", type=Path, required=True, help="Stage-1 FlowReg checkpoint dir (e.g. best_direct)")
+    p.add_argument("--init-ckpt", type=Path, default=None, help="Stage-1 FlowReg checkpoint dir (e.g. best_direct)")
     p.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v3/data"))
     p.add_argument("--extra-unseen-jsonl", type=Path, default=Path("runs/flowreg-v2/data/train.jsonl"),
                    help="Disjoint real non-MMAD image manifest for unseen RL generalization (auto-used if present)")
@@ -1485,6 +1507,16 @@ def options():
                    help="Unified §3.3 Box-Coupled Bilevel Flow-GRPO preset (<think> + Direct + unseen RL pool)")
     p.add_argument("--null-calibrated-rl", action="store_true", default=False,
                    help="EGVLR-inspired Null-Hypothesis & Spatial-Elimination Flow-GRPO preset (1:1 AD parity + FP penalty + null quietness)")
+    p.add_argument("--cascade-rl", action="store_true", default=False,
+                   help="Manifold-Anchored Scale-Cascaded Flow-GRPO (Coarse Equilibrium -> Spatial Grounding -> Fine Morphology with chained pi_ref)")
+    p.add_argument("--cascade-order", choices=("coarse_to_fine", "fine_to_coarse"), default="coarse_to_fine",
+                   help="Perceptual scale ordering for Cascade RL ('fine_to_coarse' provides controlled order-reversal ablation)")
+    p.add_argument("--cascade-replay", type=float, default=0.25,
+                   help="Fraction of prompts per step in Stages >=2 anchored on prior-stage tasks (prevents forgetting & normal starvation)")
+    p.add_argument("--cascade-only-stage", type=int, choices=(0, 1, 2, 3), default=0,
+                   help="0 = full 3-stage cascade; 1/2/3 = train single scale stage for controlled Euclidean Task-Soup merging ablation")
+    p.add_argument("--merge-ckpts", type=Path, nargs="+", default=None,
+                   help="Euclidean parameter + SVD-exact LoRA soup merger across >=2 checkpoints (writes merged checkpoint to --out and exits)")
     p.add_argument("--null-verify-prob", type=float, default=0.0,
                    help="Fraction of prompts allocated to Null-Hypothesis Calibration / Local Decoy MCQs on paired normal images")
     p.add_argument("--out", type=Path, default=None)
@@ -1545,7 +1577,43 @@ def options():
         if flag not in explicit_cli:
             setattr(args, attr, val)
 
-    if args.null_calibrated_rl:
+    if args.merge_ckpts:
+        if len(args.merge_ckpts) < 2:
+            p.error("--merge-ckpts requires at least 2 checkpoint directories")
+        for c_dir in args.merge_ckpts:
+            if not (c_dir.resolve() / "flowreg_weights.pt").is_file():
+                p.error(f"Missing flowreg_weights.pt in --merge-ckpts entry: {c_dir}")
+        if args.out is None:
+            p.error("--out is required when using --merge-ckpts")
+        args.out = args.out.resolve()
+        args.merge_ckpts = [c.resolve() for c in args.merge_ckpts]
+        return args
+
+    if args.init_ckpt is None:
+        p.error("the following arguments are required: --init-ckpt")
+
+    if args.cascade_rl:
+        _set_preset("steps", "--steps", 180)
+        _set_preset("eval_every", "--eval-every", 50)
+        _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
+        _set_preset("group_size_direct", "--group-size-direct", 6)
+        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 4)
+        _set_preset("group_size_think", "--group-size-think", 4)
+        _set_preset("max_new_tokens", "--max-new-tokens", 80)
+        _set_preset("sde_eta", "--sde-eta", 0.16)
+        _set_preset("lambda_box", "--lambda-box", 0.45)
+        _set_preset("fp_penalty", "--fp-penalty", 0.35)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.20)
+        _set_preset("null_verify_prob", "--null-verify-prob", 0.25)
+        _set_preset("alpha_cf", "--alpha-cf", 0.25)
+        _set_preset("format_bonus", "--format-bonus", 0.10)
+        _set_preset("latent_logical_prob", "--latent-logical-prob", 0.20)
+        _set_preset("flow_lr", "--flow-lr", 2.0e-5)
+        _set_preset("lora_lr", "--lora-lr", 1.0e-6)
+        _set_preset("beta_flow", "--beta-flow", 0.06)
+        _set_preset("beta_tok", "--beta-tok", 0.40)
+        _set_preset("prior_tau", "--prior-tau", 0.0)
+    elif args.null_calibrated_rl:
         _set_preset("steps", "--steps", 120)
         _set_preset("eval_every", "--eval-every", 40)
         _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
@@ -1587,7 +1655,14 @@ def options():
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     if args.out is None:
-        if args.null_calibrated_rl or args.fp_penalty > 0.0:
+        if args.cascade_rl:
+            if int(args.cascade_only_stage) in (1, 2, 3):
+                suffix = f"CascadeStage{int(args.cascade_only_stage)}FlowGRPO"
+            elif args.cascade_order == "fine_to_coarse":
+                suffix = "RevCascadeFlowGRPO"
+            else:
+                suffix = "CascadeFlowGRPO"
+        elif args.null_calibrated_rl or args.fp_penalty > 0.0:
             suffix = "NullCalFlowGRPO"
         elif args.box_coupled_think or args.lambda_box > 0.0:
             suffix = "BoxFlowGRPO"
@@ -1733,6 +1808,377 @@ def build_stratified_prompt_pool(train_rows, seed=17):
             bucket = by_task[t]
             pool.append(bucket[step_i % len(bucket)])
     return pool
+
+
+CASCADE_SCALE_SPECS = (
+    {
+        "name": "C1_equilibrium",
+        "label": "C1:Equilibrium(OA+OC+AD)",
+        "target_weights": {"Object Classification": 1, "Object Analysis": 1, "Anomaly Detection": 2},
+        "step_share": 50.0 / 180.0,
+        "eta_mult": 1.00,
+    },
+    {
+        "name": "C2_spatial",
+        "label": "C2:Spatial(2xDL+AD)",
+        "target_weights": {"Defect Localization": 2, "Anomaly Detection": 1},
+        "step_share": 50.0 / 180.0,
+        "eta_mult": 0.6875,
+    },
+    {
+        "name": "C3_morphology",
+        "label": "C3:Morphology(2xDC+DD+DA)",
+        "target_weights": {"Defect Classification": 2, "Defect Description": 1, "Defect Analysis": 1},
+        "step_share": 80.0 / 180.0,
+        "eta_mult": 0.4375,
+    },
+)
+
+
+def build_cascade_schedule(
+    total_steps,
+    base_eta=0.16,
+    replay_ratio=0.25,
+    order="coarse_to_fine",
+    only_stage=0,
+):
+    """Partition `total_steps` contiguously across perceptual margin scales with exact step conservation."""
+    tot = int(total_steps)
+    if tot < 1:
+        raise ValueError(f"total_steps must be >= 1, got {tot}")
+    base_eta = float(base_eta)
+    rep = max(0.0, min(0.50, float(replay_ratio)))
+    only_idx = int(only_stage or 0)
+
+    if only_idx in (1, 2, 3):
+        spec = CASCADE_SCALE_SPECS[only_idx - 1]
+        prior_tasks = {}
+        if only_idx >= 2:
+            for prev_sp in CASCADE_SCALE_SPECS[: only_idx - 1]:
+                for t_name in prev_sp["target_weights"]:
+                    prior_tasks[t_name] = 1
+        return [
+            {
+                "stage_idx": 0,
+                "name": spec["name"],
+                "label": spec["label"],
+                "start_step": 1,
+                "end_step": tot,
+                "num_steps": tot,
+                "sde_eta": round(base_eta * float(spec["eta_mult"]), 6),
+                "target_weights": dict(spec["target_weights"]),
+                "anchor_weights": prior_tasks,
+                "replay_ratio": rep if prior_tasks else 0.0,
+            }
+        ]
+
+    if order == "fine_to_coarse":
+        specs = list(reversed(CASCADE_SCALE_SPECS))
+    elif order == "coarse_to_fine":
+        specs = list(CASCADE_SCALE_SPECS)
+    else:
+        raise ValueError(f"Unsupported cascade order: {order}")
+
+    if tot < len(specs):
+        specs = specs[:tot]
+
+    total_share = sum(float(s["step_share"]) for s in specs)
+    raw_alloc = [tot * (float(s["step_share"]) / total_share) for s in specs]
+    counts = [max(1, int(math.floor(x))) for x in raw_alloc]
+    diff = tot - sum(counts)
+    if diff > 0:
+        rema = sorted(range(len(specs)), key=lambda i: (raw_alloc[i] - counts[i]), reverse=True)
+        for k in range(diff):
+            counts[rema[k % len(rema)]] += 1
+    elif diff < 0:
+        shrink = sorted(range(len(specs)), key=lambda i: (counts[i], counts[i] - raw_alloc[i]), reverse=True)
+        k = 0
+        while diff < 0 and k < 1000:
+            idx = shrink[k % len(shrink)]
+            if counts[idx] > 1:
+                counts[idx] -= 1
+                diff += 1
+            k += 1
+
+    schedule = []
+    cur = 1
+    seen_prior_tasks = {}
+    for st_i, (sp, n_st) in enumerate(zip(specs, counts)):
+        anchor_w = dict(seen_prior_tasks) if (st_i > 0 and rep > 0.0) else {}
+        schedule.append({
+            "stage_idx": st_i,
+            "name": sp["name"],
+            "label": sp["label"],
+            "start_step": cur,
+            "end_step": cur + n_st - 1,
+            "num_steps": n_st,
+            "sde_eta": round(base_eta * float(sp["eta_mult"]), 6),
+            "target_weights": dict(sp["target_weights"]),
+            "anchor_weights": anchor_w,
+            "replay_ratio": rep if anchor_w else 0.0,
+        })
+        for t_name in sp["target_weights"]:
+            seen_prior_tasks[t_name] = 1
+        cur += n_st
+    return schedule
+
+
+def cascade_lr_multiplier(step, cur_stage, total_steps, warmup_steps):
+    """Stage-local warmup + cosine annealing so every Cascade stage converges cleanly before Pi_ref handoff.
+
+    Guarantees:
+      1. Stage 3 (`DC + DD + DA`) receives full learning-rate capacity instead of tail-of-cosine starvation.
+      2. Stages 1 & 2 anneal smoothly to `0.15x` equilibrium right before `Pi_ref^(k+1) <- Pi_theta^(k)`.
+      3. Exact stage LR-integral invariance between `coarse_to_fine` and `fine_to_coarse` order ablations.
+    """
+    if cur_stage is None:
+        return lr_multiplier(int(step) - 1, int(total_steps), int(warmup_steps))
+    n_st = max(1, int(cur_stage["num_steps"]))
+    idx_st = max(0, min(n_st - 1, int(step) - int(cur_stage["start_step"])))
+    if n_st < 4:
+        return 1.0
+    scaled_w = int(round(float(warmup_steps) * (float(n_st) / float(max(1, int(total_steps))))))
+    w_st = min(max(1, n_st // 4), max(2, scaled_w)) if int(warmup_steps) > 0 else 0
+    if w_st > 0 and idx_st < w_st:
+        return float(idx_st + 1) / float(w_st)
+    denom = max(1, n_st - 1 - w_st)
+    prog = min(1.0, max(0.0, float(idx_st - w_st) / float(denom)))
+    return 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
+def build_weighted_task_pool(train_rows, task_weights, seed=17):
+    """Build a binary-1:1-balanced, distinct-cursor weighted task schedule (never empty if train_rows has MCQs)."""
+    raw_by_task = defaultdict(list)
+    for r_idx, rec in enumerate(train_rows):
+        for m_idx, mcq in enumerate(rec.get("mcqs", ())):
+            raw_by_task[mcq["task"]].append((r_idx, m_idx))
+    if not raw_by_task:
+        return []
+
+    active_weights = {
+        t: max(1, int(round(float(w))))
+        for t, w in (task_weights or {}).items()
+        if float(w) > 0 and raw_by_task.get(t)
+    }
+    if not active_weights:
+        active_weights = {t: 1 for t in sorted(raw_by_task.keys())}
+
+    rng = random.Random(seed)
+    by_task = {
+        t: _interleave_binary_bucket(raw_by_task[t], train_rows, rng)
+        for t in sorted(active_weights.keys())
+    }
+    ring_template = [t for t in sorted(active_weights.keys()) for _ in range(active_weights[t])]
+    cursors = {t: 0 for t in active_weights}
+    n_cycles = max(
+        math.ceil(len(by_task[t]) / float(active_weights[t]))
+        for t in active_weights
+    )
+    pool = []
+    for _ in range(max(1, n_cycles)):
+        ring = list(ring_template)
+        rng.shuffle(ring)
+        for t in ring:
+            bucket = by_task[t]
+            pool.append(bucket[cursors[t] % len(bucket)])
+            cursors[t] += 1
+    return pool
+
+
+def materialize_rl_prompt_episode(
+    rec_cur,
+    m_idx,
+    is_think_slot,
+    paired_norm_rows,
+    ep_rng,
+    null_verify_prob=0.0,
+    latent_logical_prob=0.0,
+    tag_prefix="s0",
+):
+    """Materialize one RL prompt while strictly preserving Normal:Defective parity and task membership.
+
+    - Intact Normal `Anomaly Detection` slots upgrade with probability `null_verify_prob` into 4-way
+      Null-Hypothesis Decoy Verification episodes (`defective == False`, task stays `Anomaly Detection`).
+    - Defective `AD / DL / DC / DD` slots upgrade with probability `latent_logical_prob` into matching-task
+      seam-free post-ViT compositional episodes (`defective == True`, task stays identical).
+    """
+    mcq_cur = rec_cur["mcqs"][m_idx]
+    task = mcq_cur["task"]
+    is_def = bool(rec_cur.get("defective"))
+
+    if (
+        float(null_verify_prob) > 0.0
+        and paired_norm_rows
+        and (not is_def)
+        and task == "Anomaly Detection"
+        and (ep_rng.random() < float(null_verify_prob))
+    ):
+        norm_src = rec_cur if (rec_cur.get("ref") is not None) else ep_rng.choice(paired_norm_rows)
+        rec_null = build_null_verification_episode(norm_src, ep_rng, episode_tag=f"nc_{tag_prefix}")
+        return (rec_null, 0, bool(is_think_slot))
+
+    if (
+        float(latent_logical_prob) > 0.0
+        and paired_norm_rows
+        and is_def
+        and task in ("Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description")
+        and (ep_rng.random() < float(latent_logical_prob))
+    ):
+        norm_src = ep_rng.choice(paired_norm_rows)
+        rec_ep = plan_seam_free_latent_episode(norm_src, ep_rng, episode_tag=f"rl_{tag_prefix}")
+        match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == task]
+        m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
+        return (rec_ep, m_ep, bool(is_think_slot))
+
+    return (rec_cur, int(m_idx), bool(is_think_slot))
+
+
+@torch.no_grad()
+def chain_reference_policy(
+    flowreg_live,
+    flowreg_ref,
+    base_model_live=None,
+    ref_lora_tensors=None,
+    optimizer=None,
+    momentum_keep=0.25,
+):
+    """Update chained statistical-manifold reference policy Pi_ref^(k+1) <- Pi_theta^(k) atomically."""
+    flowreg_ref.load_state_dict(flowreg_live.state_dict())
+    flowreg_ref.eval()
+    for p in flowreg_ref.parameters():
+        p.requires_grad_(False)
+
+    flow_max_diff = 0.0
+    for (_, p_l), (_, p_r) in zip(flowreg_live.state_dict().items(), flowreg_ref.state_dict().items()):
+        if torch.is_floating_point(p_l):
+            flow_max_diff = max(flow_max_diff, float((p_l.detach().float() - p_r.detach().float()).abs().max().item()))
+
+    lora_max_diff = 0.0
+    if base_model_live is not None and ref_lora_tensors:
+        live_map = dict(base_model_live.named_parameters())
+        for name, ref_t in ref_lora_tensors.items():
+            p_live = live_map.get(name)
+            if p_live is not None:
+                ref_t.copy_(p_live.detach())
+                lora_max_diff = max(lora_max_diff, float((p_live.detach().float() - ref_t.float()).abs().max().item()))
+
+    if optimizer is not None:
+        keep = float(momentum_keep)
+        for st in optimizer.state.values():
+            if isinstance(st, dict) and torch.is_tensor(st.get("exp_avg")):
+                st["exp_avg"].mul_(keep)
+
+    return {"flow_max_diff": flow_max_diff, "lora_max_diff": lora_max_diff}
+
+
+@torch.no_grad()
+def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
+    """Steel-manned Euclidean Task-Soup Merger: averages FlowReg weights + SVD-exact functional LoRA Delta-W."""
+    dirs = [Path(d).resolve() for d in ckpt_dirs]
+    if len(dirs) < 2:
+        raise ValueError("merge_checkpoints_euclidean requires at least 2 checkpoints")
+    if weights is None:
+        w_norm = [1.0 / float(len(dirs))] * len(dirs)
+    else:
+        if len(weights) != len(dirs):
+            raise ValueError("weights length must match ckpt_dirs")
+        w_sum = float(sum(weights))
+        if w_sum <= 0.0:
+            raise ValueError("sum(weights) must be > 0")
+        w_norm = [float(w) / w_sum for w in weights]
+
+    mods = [FlowRegModule.from_pretrained(d, map_location="cpu") for d in dirs]
+    ref_cfg = mods[0].config
+    for m in mods[1:]:
+        for k_chk in ("hidden_size", "num_registers", "layer_idx"):
+            if m.config.get(k_chk) != ref_cfg.get(k_chk):
+                raise ValueError(f"Incompatible FlowReg config key {k_chk}: {m.config.get(k_chk)} vs {ref_cfg.get(k_chk)}")
+
+    merged_mod = copy.deepcopy(mods[0])
+    merged_sd = merged_mod.state_dict()
+    all_sds = [m.state_dict() for m in mods]
+    for key, t0 in merged_sd.items():
+        if torch.is_floating_point(t0):
+            acc = torch.zeros_like(t0, dtype=torch.float32)
+            for w_k, sd_k in zip(w_norm, all_sds):
+                acc.add_(sd_k[key].float(), alpha=w_k)
+            merged_sd[key] = acc.to(dtype=t0.dtype)
+        else:
+            merged_sd[key] = t0.clone()
+    merged_mod.load_state_dict(merged_sd)
+
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    merged_mod.save_pretrained(out_p)
+
+    lora_dirs = [d / "lora_adapter" for d in dirs]
+    lora_merged_count = 0
+    if all(ld.is_dir() for ld in lora_dirs):
+        def _load_lora_sd(ld):
+            st_p = ld / "adapter_model.safetensors"
+            if st_p.is_file():
+                from safetensors.torch import load_file
+                return load_file(str(st_p)), True
+            bin_p = ld / "adapter_model.bin"
+            if bin_p.is_file():
+                return torch.load(bin_p, map_location="cpu", weights_only=True), False
+            raise FileNotFoundError(f"No adapter_model.safetensors or adapter_model.bin in {ld}")
+
+        loaded_loras = [_load_lora_sd(ld) for ld in lora_dirs]
+        lora_sds = [x[0] for x in loaded_loras]
+        use_safetensors = loaded_loras[0][1]
+        keys0 = list(lora_sds[0].keys())
+        out_lora_sd = {}
+        handled = set()
+
+        for k_name in keys0:
+            if k_name in handled:
+                continue
+            if ".lora_A." in k_name:
+                b_name = k_name.replace(".lora_A.", ".lora_B.")
+                if b_name in lora_sds[0]:
+                    a0 = lora_sds[0][k_name]
+                    b0 = lora_sds[0][b_name]
+                    rank = int(a0.shape[0])
+                    delta_avg = torch.zeros((b0.shape[0], a0.shape[1]), dtype=torch.float32)
+                    for w_k, lsd_k in zip(w_norm, lora_sds):
+                        delta_avg.add_(lsd_k[b_name].float() @ lsd_k[k_name].float(), alpha=w_k)
+                    u, s_vals, vh = torch.linalg.svd(delta_avg, full_matrices=False)
+                    r_eff = min(rank, int(s_vals.numel()))
+                    sqrt_s = s_vals[:r_eff].clamp_min(0.0).sqrt()
+                    b_new = torch.zeros_like(b0, dtype=torch.float32)
+                    a_new = torch.zeros_like(a0, dtype=torch.float32)
+                    b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
+                    a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
+                    out_lora_sd[b_name] = b_new.to(dtype=b0.dtype).contiguous()
+                    out_lora_sd[k_name] = a_new.to(dtype=a0.dtype).contiguous()
+                    handled.add(k_name)
+                    handled.add(b_name)
+                    lora_merged_count += 1
+                    continue
+            t_base = lora_sds[0][k_name]
+            if torch.is_floating_point(t_base):
+                acc_l = torch.zeros_like(t_base, dtype=torch.float32)
+                for w_k, lsd_k in zip(w_norm, lora_sds):
+                    acc_l.add_(lsd_k[k_name].float(), alpha=w_k)
+                out_lora_sd[k_name] = acc_l.to(dtype=t_base.dtype).contiguous()
+            else:
+                out_lora_sd[k_name] = t_base.clone()
+            handled.add(k_name)
+
+        out_ld = out_p / "lora_adapter"
+        out_ld.mkdir(parents=True, exist_ok=True)
+        for meta_fn in ("adapter_config.json", "README.md"):
+            src_m = lora_dirs[0] / meta_fn
+            if src_m.is_file():
+                shutil.copy2(src_m, out_ld / meta_fn)
+        if use_safetensors:
+            from safetensors.torch import save_file
+            save_file(out_lora_sd, str(out_ld / "adapter_model.safetensors"))
+        else:
+            torch.save(out_lora_sd, out_ld / "adapter_model.bin")
+
+    return {"out_dir": str(out_p), "num_ckpts": len(dirs), "lora_pairs_merged": lora_merged_count}
 
 
 def run(args):
@@ -1906,11 +2352,111 @@ def run(args):
     metrics_dir.mkdir(exist_ok=True)
     prompt_pool = build_stratified_prompt_pool(train_rows, seed=args.seed)
 
+    cascade_stages = None
+    if getattr(args, "cascade_rl", False):
+        cascade_stages = build_cascade_schedule(
+            args.steps,
+            base_eta=args.sde_eta,
+            replay_ratio=args.cascade_replay,
+            order=args.cascade_order,
+            only_stage=args.cascade_only_stage,
+        )
+        for st_info in cascade_stages:
+            st_idx = int(st_info["stage_idx"])
+            st_info["target_pool"] = build_weighted_task_pool(
+                train_rows, st_info["target_weights"], seed=args.seed + 101 * st_idx
+            )
+            st_info["anchor_pool"] = (
+                build_weighted_task_pool(train_rows, st_info["anchor_weights"], seed=args.seed + 503 * st_idx)
+                if st_info["anchor_weights"]
+                else []
+            )
+            st_info["target_cursor"] = 0
+            st_info["anchor_cursor"] = 0
+            st_info["extra_cursor"] = 0
+
+    def _stage_for_step(step_num):
+        if not cascade_stages:
+            return None
+        for st_info in cascade_stages:
+            if int(st_info["start_step"]) <= int(step_num) <= int(st_info["end_step"]):
+                return st_info
+        return cascade_stages[-1]
+
+    def _draw_cascade_step_slots(st_info, n_dir_slots, n_th_slots):
+        tot_slots = int(n_dir_slots) + int(n_th_slots)
+        t_pool = st_info["target_pool"]
+        a_pool = st_info["anchor_pool"]
+        rep_r = float(st_info["replay_ratio"])
+        if a_pool and rep_r > 0.0 and tot_slots >= 2:
+            n_rep = max(1, min(tot_slots - 1, int(round(tot_slots * rep_r))))
+            n_rep_th = min(int(n_th_slots), int(round(n_rep * (float(n_th_slots) / float(tot_slots)))))
+            n_rep_dir = min(int(n_dir_slots), n_rep - n_rep_th)
+            while (n_rep_dir + n_rep_th) < n_rep and n_rep_th < int(n_th_slots):
+                n_rep_th += 1
+        else:
+            n_rep_dir = 0
+            n_rep_th = 0
+
+        picked = []
+        for _ in range(int(n_dir_slots) - n_rep_dir):
+            pair = t_pool[st_info["target_cursor"] % len(t_pool)]
+            st_info["target_cursor"] += 1
+            picked.append((pair[0], pair[1], False))
+        for _ in range(n_rep_dir):
+            pair = a_pool[st_info["anchor_cursor"] % len(a_pool)]
+            st_info["anchor_cursor"] += 1
+            picked.append((pair[0], pair[1], False))
+        for _ in range(int(n_th_slots) - n_rep_th):
+            pair = t_pool[st_info["target_cursor"] % len(t_pool)]
+            st_info["target_cursor"] += 1
+            picked.append((pair[0], pair[1], True))
+        for _ in range(n_rep_th):
+            pair = a_pool[st_info["anchor_cursor"] % len(a_pool)]
+            st_info["anchor_cursor"] += 1
+            picked.append((pair[0], pair[1], True))
+        return picked
+
+    # On resume inside Cascade Stage >= 2, fast-forward deterministic stage cursors & restore chained Pi_ref!
+    if cascade_stages and start_step > 0:
+        for s_prev in range(1, min(start_step, args.steps) + 1):
+            st_prev = _stage_for_step(s_prev)
+            _draw_cascade_step_slots(st_prev, args.direct_prompts_per_step, args.think_prompts_per_step)
+        if start_step < args.steps:
+            nxt_stage = _stage_for_step(start_step + 1)
+            if int(nxt_stage["stage_idx"]) > 0:
+                anch_dir = args.out / f"stage_{int(nxt_stage['stage_idx'])}_anchor"
+                if (anch_dir / "flowreg_weights.pt").is_file():
+                    flowreg_ref = FlowRegModule.from_pretrained(anch_dir, map_location=device).to(device).eval()
+                    for p in flowreg_ref.parameters():
+                        p.requires_grad_(False)
+                    if train_lora and (anch_dir / "lora_adapter").is_dir():
+                        from peft import PeftModel
+                        ref_tmp = Qwen3VLForConditionalGeneration.from_pretrained(
+                            args.base, dtype=torch.bfloat16, attn_implementation="sdpa",
+                            device_map="cpu", local_files_only=True,
+                        ).eval()
+                        ref_tmp = PeftModel.from_pretrained(ref_tmp, anch_dir / "lora_adapter", is_trainable=False)
+                        live_names = {n for n, p in base_model.named_parameters() if p.requires_grad}
+                        ref_lora_tensors = {
+                            n: p.detach().to(device).clone()
+                            for n, p in ref_tmp.named_parameters()
+                            if n in live_names
+                        }
+                        del ref_tmp
+                        gc.collect()
+                    print(f"[Resume] Restored chained Cascade reference Pi_ref from {anch_dir.name}", flush=True)
+
     def _atomic_save_named(tag_name):
         save_checkpoint(args.out / tag_name, flowreg, base_model=base_model)
 
+    title_banner = (
+        f"Manifold-Anchored Scale-Cascaded Flow-GRPO ({args.cascade_order})"
+        if cascade_stages
+        else "Coupled Bilevel Flow-GRPO (CF-FlowGRPO)"
+    )
     print("=" * 112, flush=True)
-    print(f"  Coupled Bilevel Flow-GRPO (CF-FlowGRPO) | GPU={torch.cuda.get_device_name(0)}", flush=True)
+    print(f"  {title_banner} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
         f"  Init   : {args.init_ckpt} (L={flowreg.config['layer_idx']}, K={flowreg.config['num_registers']}, "
         f"S={flowreg.config['ode_steps']}/{flowreg.config['solver']}, trust_r={flowreg.config.get('max_transport_ratio', 0.0)})",
@@ -1922,6 +2468,12 @@ def run(args):
         f"Think={args.think_prompts_per_step}xG{args.group_size_think} (max_tok={args.max_new_tokens})",
         flush=True,
     )
+    if cascade_stages:
+        casc_desc = " -> ".join(
+            f"{s['label']}[{s['start_step']}..{s['end_step']}, eta={s['sde_eta']:.3f}, rep={int(round(100*s['replay_ratio']))}%]"
+            for s in cascade_stages
+        )
+        print(f"  Cascade: {casc_desc}", flush=True)
     print(
         f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, fp_pen={args.fp_penalty}, "
         f"quiet_w={args.lambda_quiet}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
@@ -1951,7 +2503,11 @@ def run(args):
         write_json(val0_path, dict(step=0, **base_val_sc))
         print(format_val_block(0, args.steps, base_val_sc, None, base_val_sc["Macro Avg"], True, v0_sec, label="PRE-RL DIRECT VAL"), flush=True)
 
-    best_direct_val = float(base_val_sc["Macro Avg"])
+    prior_dir_scores = [
+        float(json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0))
+        for p in metrics_dir.glob("val-[0-9]*.json")
+    ]
+    best_direct_val = max([float(base_val_sc["Macro Avg"]), *prior_dir_scores])
     if not (args.out / "best_direct" / "flowreg_weights.pt").is_file():
         _atomic_save_named("best_direct")
 
@@ -1972,7 +2528,11 @@ def run(args):
             tv0_sec = time.monotonic() - t0
             write_json(tval0_path, dict(step=0, **base_think_sc))
             print(format_val_block(0, args.steps, base_think_sc, None, base_think_sc["Macro Avg"], True, tv0_sec, label="PRE-RL THINK VAL"), flush=True)
-        best_think_val = float(base_think_sc["Macro Avg"])
+        prior_th_scores = [
+            float(json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0))
+            for p in metrics_dir.glob("val-think-*.json")
+        ]
+        best_think_val = max([float(base_think_sc["Macro Avg"]), *prior_th_scores])
         if not (args.out / "best_think" / "flowreg_weights.pt").is_file():
             _atomic_save_named("best_think")
 
@@ -2042,41 +2602,36 @@ def run(args):
     try:
         for step in range(start_step + 1, args.steps + 1):
             t_step = time.monotonic()
+            cur_stage = _stage_for_step(step)
+            active_sde_eta = float(cur_stage["sde_eta"]) if cur_stage is not None else float(args.sde_eta)
             n_dir = int(args.direct_prompts_per_step)
             n_th = int(args.think_prompts_per_step)
             target_total = n_dir + n_th
             jobs = []
             ep_rng = random.Random(args.seed * 10007 + step)
-            for i in range(target_total):
-                r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
-                prompt_cursor += 1
-                rec_cur = train_rows[r_idx]
-                mcq_cur = rec_cur["mcqs"][m_idx]
-                is_think_slot = (i >= n_dir)
-                # Strict 1:1 Null-Hypothesis Protection: NEVER convert a Normal AD ("No.") slot into a Defective episode!
-                if (
-                    args.null_verify_prob > 0.0
-                    and paired_norm_rows
-                    and mcq_cur["task"] not in ("Anomaly Detection", "Object Analysis", "Object Classification")
-                    and (ep_rng.random() < args.null_verify_prob)
-                ):
-                    norm_src = ep_rng.choice(paired_norm_rows)
-                    rec_null = build_null_verification_episode(norm_src, ep_rng, episode_tag=f"nc{step}_{i}")
-                    jobs.append((rec_null, 0, is_think_slot))
-                elif (
-                    args.latent_logical_prob > 0.0
-                    and paired_norm_rows
-                    and bool(rec_cur.get("defective"))
-                    and mcq_cur["task"] in ("Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description")
-                    and (ep_rng.random() < args.latent_logical_prob)
-                ):
-                    norm_src = ep_rng.choice(paired_norm_rows)
-                    rec_ep = plan_seam_free_latent_episode(norm_src, ep_rng, episode_tag=f"rl{step}_{i}")
-                    match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == mcq_cur["task"]]
-                    m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
-                    jobs.append((rec_ep, m_ep, is_think_slot))
-                else:
-                    jobs.append((rec_cur, m_idx, is_think_slot))
+
+            if cur_stage is not None:
+                raw_slots = _draw_cascade_step_slots(cur_stage, n_dir, n_th)
+            else:
+                raw_slots = []
+                for i in range(target_total):
+                    r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
+                    prompt_cursor += 1
+                    raw_slots.append((r_idx, m_idx, i >= n_dir))
+
+            for i, (r_idx, m_idx, is_think_slot) in enumerate(raw_slots):
+                jobs.append(
+                    materialize_rl_prompt_episode(
+                        train_rows[r_idx],
+                        m_idx,
+                        is_think_slot,
+                        paired_norm_rows,
+                        ep_rng,
+                        null_verify_prob=args.null_verify_prob,
+                        latent_logical_prob=args.latent_logical_prob,
+                        tag_prefix=f"s{step}_{i}",
+                    )
+                )
 
             prepped = _prep_many(jobs)
             dir_prepped = [p for p in prepped if not p["is_think"]]
@@ -2091,7 +2646,7 @@ def run(args):
                     group_size=args.group_size_direct,
                     pad_token_id=pad_token_id,
                     device=device,
-                    sde_eta=args.sde_eta,
+                    sde_eta=active_sde_eta,
                     sde_decay=args.sde_decay,
                     branch_steps=branch_steps,
                     alpha_cf=args.alpha_cf,
@@ -2116,7 +2671,7 @@ def run(args):
                     device=device,
                     max_new_tokens=args.max_new_tokens,
                     think_temp=args.think_temp,
-                    sde_eta=args.sde_eta,
+                    sde_eta=active_sde_eta,
                     sde_decay=args.sde_decay,
                     branch_steps=branch_steps,
                     alpha_cf=args.alpha_cf,
@@ -2130,8 +2685,7 @@ def run(args):
                     rollouts.append(ro)
                     win_acc[ro["task"]].append(ro["correct_mean"])
 
-            # DAPO Task-Agnostic Dynamic Fill: if too many sampled groups were flat (100% solved),
-            # draw up to `max_extra_groups` additional Direct boundary prompts so every step trains!
+            # DAPO Dynamic Boundary Fill: draw strictly from the active Cascade stage pool & active scale `active_sde_eta`!
             n_active_now = sum(
                 1 for r in rollouts if not (r.get("is_flat_flow", r["is_flat"]) if not train_lora else r["is_flat"])
             )
@@ -2140,10 +2694,26 @@ def run(args):
             if n_active_now < min_want and extra_budget > 0:
                 need_more = min(extra_budget, min_want - n_active_now)
                 extra_jobs = []
-                for _ in range(need_more):
-                    r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
-                    prompt_cursor += 1
-                    extra_jobs.append((train_rows[r_idx], m_idx, False))
+                for ex_i in range(need_more):
+                    if cur_stage is not None:
+                        t_pool = cur_stage["target_pool"]
+                        r_idx, m_idx = t_pool[cur_stage["extra_cursor"] % len(t_pool)]
+                        cur_stage["extra_cursor"] += 1
+                    else:
+                        r_idx, m_idx = prompt_pool[prompt_cursor % len(prompt_pool)]
+                        prompt_cursor += 1
+                    extra_jobs.append(
+                        materialize_rl_prompt_episode(
+                            train_rows[r_idx],
+                            m_idx,
+                            False,
+                            paired_norm_rows,
+                            ep_rng,
+                            null_verify_prob=args.null_verify_prob,
+                            latent_logical_prob=args.latent_logical_prob,
+                            tag_prefix=f"ex{step}_{ex_i}",
+                        )
+                    )
                 ex_prepped = _prep_many(extra_jobs)
                 if ex_prepped:
                     ex_ros = rollout_direct_groups_batched(
@@ -2153,7 +2723,7 @@ def run(args):
                         group_size=args.group_size_direct,
                         pad_token_id=pad_token_id,
                         device=device,
-                        sde_eta=args.sde_eta,
+                        sde_eta=active_sde_eta,
                         sde_decay=args.sde_decay,
                         branch_steps=branch_steps,
                         alpha_cf=args.alpha_cf,
@@ -2166,7 +2736,7 @@ def run(args):
                         rollouts.append(ro_ex)
                         win_acc[ro_ex["task"]].append(ro_ex["correct_mean"])
 
-            mult = lr_multiplier(step - 1, args.steps, args.warmup_steps)
+            mult = cascade_lr_multiplier(step, cur_stage, args.steps, args.warmup_steps)
             for group in optimizer.param_groups:
                 group["lr"] = group["base_lr"] * mult
 
@@ -2194,6 +2764,8 @@ def run(args):
 
             log_row = dict(
                 step=step,
+                cascade_stage=(cur_stage["name"] if cur_stage is not None else "joint"),
+                sde_eta=active_sde_eta,
                 flow_lr=optimizer.param_groups[0]["lr"],
                 reward_mean=sum(all_rews) / max(1, len(all_rews)),
                 cf_gain=sum(cf_gains) / max(1, len(cf_gains)),
@@ -2235,8 +2807,9 @@ def run(args):
                     f"{sh}:{100.0 * sum(win_acc[full]) / len(win_acc[full]):3.0f}%"
                     for sh, full in short_map if win_acc.get(full)
                 )
+                st_tag = f"[{cur_stage['label'].split(':')[0]} eta={active_sde_eta:.3f}] " if cur_stage is not None else ""
                 msg = (
-                    f"[GRPO {step:3d}/{args.steps}] rew={log_row['reward_mean']:.3f} "
+                    f"[GRPO {step:3d}/{args.steps}] {st_tag}rew={log_row['reward_mean']:.3f} "
                     f"(cf={log_row['cf_gain']:+.2f}, box={box_rate:.2f}, fmt={100.0 * fmt_rate:3.0f}%, "
                     f"act={log_row['active_groups']}/{log_row['total_groups']}) | "
                     f"fkl={log_row['flow_kl']:.4f} tkl={log_row['tok_kl']:.4f} | "
@@ -2249,7 +2822,8 @@ def run(args):
                     print(msg, flush=True)
                 win_acc.clear()
 
-            if step % args.eval_every == 0 or step == args.steps:
+            is_stage_boundary = (cur_stage is not None and step == int(cur_stage["end_step"]))
+            if step % args.eval_every == 0 or step == args.steps or is_stage_boundary:
                 tv = time.monotonic()
                 val_sc = evaluate_validation(
                     wrapper, processor, val_subset, letter_ids, device,
@@ -2261,7 +2835,8 @@ def run(args):
                 if is_new_dir:
                     best_direct_val = float(val_sc["Macro Avg"])
                     _atomic_save_named("best_direct")
-                blk = format_val_block(step, args.steps, val_sc, base_val_sc, best_direct_val, is_new_dir, v_sec, label="DIRECT VAL")
+                dir_lbl = f"DIRECT VAL [{cur_stage['label']}]" if is_stage_boundary else "DIRECT VAL"
+                blk = format_val_block(step, args.steps, val_sc, base_val_sc, best_direct_val, is_new_dir, v_sec, label=dir_lbl)
                 if pbar is not None:
                     pbar.write(blk)
                 else:
@@ -2280,7 +2855,8 @@ def run(args):
                     if is_new_th:
                         best_think_val = float(tval_sc["Macro Avg"])
                         _atomic_save_named("best_think")
-                    tblk = format_val_block(step, args.steps, tval_sc, base_think_sc, best_think_val, is_new_th, tv_sec, label="THINKING VAL")
+                    th_lbl = f"THINKING VAL [{cur_stage['label']}]" if is_stage_boundary else "THINKING VAL"
+                    tblk = format_val_block(step, args.steps, tval_sc, base_think_sc, best_think_val, is_new_th, tv_sec, label=th_lbl)
                     if pbar is not None:
                         pbar.write(tblk)
                     else:
@@ -2292,6 +2868,29 @@ def run(args):
                 if joint_now > best_val:
                     best_val = joint_now
                     _atomic_save_named("best")
+
+                if is_stage_boundary and step < args.steps:
+                    # Save stage anchor BEFORE checkpointing trainer.pt so resume always finds `stage_{k}_anchor`
+                    next_st = _stage_for_step(step + 1)
+                    anchor_tag = f"stage_{int(next_st['stage_idx'])}_anchor"
+                    _atomic_save_named(anchor_tag)
+                    ch_stats = chain_reference_policy(
+                        flowreg,
+                        flowreg_ref,
+                        base_model_live=base_model,
+                        ref_lora_tensors=ref_lora_tensors,
+                        optimizer=optimizer,
+                        momentum_keep=0.25,
+                    )
+                    ch_msg = (
+                        f"  [Cascade Handoff @ Step {step}] Saved {anchor_tag} & Chained Pi_ref <- Pi_theta "
+                        f"(flow_diff={ch_stats['flow_max_diff']:.2e}, lora_diff={ch_stats['lora_max_diff']:.2e}) "
+                        f"-> Next: {next_st['label']} (eta={next_st['sde_eta']:.3f}, replay={int(round(100*next_st['replay_ratio']))}%)"
+                    )
+                    if pbar is not None:
+                        pbar.write(ch_msg)
+                    else:
+                        print(ch_msg, flush=True)
 
                 ckpt_dir = args.out / f"checkpoint-{step:07d}"
                 if not ckpt_dir.exists():
@@ -2320,6 +2919,14 @@ def run(args):
 
 def main():
     args = options()
+    if getattr(args, "merge_ckpts", None):
+        res = merge_checkpoints_euclidean(args.merge_ckpts, args.out)
+        print(
+            f"[Euclidean Task-Soup Merged] {res['num_ckpts']} checkpoints "
+            f"({res['lora_pairs_merged']} LoRA matrix pairs SVD-refactored) -> {res['out_dir']}",
+            flush=True,
+        )
+        return
     args.out.mkdir(parents=True, exist_ok=True)
     try:
         import fcntl

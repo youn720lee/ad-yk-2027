@@ -893,6 +893,297 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertAlmostEqual(parsed_nc.beta_tok, 0.60)
         self.assertTrue(str(parsed_nc.out).endswith("-NullCalFlowGRPO"))
 
+    def test_manifold_scale_cascaded_grpo_and_euclidean_soup_invariants(self):
+        import json
+        from pathlib import Path
+        import random
+        import sys
+        import tempfile
+        from PIL import Image
+
+        # 1. Exact step conservation & monotonic scale refinement across arbitrary step budgets
+        for tot_s in (1, 2, 3, 7, 19, 180):
+            sched = fg.build_cascade_schedule(tot_s, base_eta=0.16, replay_ratio=0.25, order="coarse_to_fine")
+            self.assertEqual(sum(s["num_steps"] for s in sched), tot_s)
+            self.assertEqual(sched[0]["start_step"], 1)
+            self.assertEqual(sched[-1]["end_step"], tot_s)
+            for k_i in range(len(sched)):
+                self.assertGreaterEqual(sched[k_i]["num_steps"], 1)
+                if k_i > 0:
+                    self.assertEqual(sched[k_i]["start_step"], sched[k_i - 1]["end_step"] + 1)
+                    self.assertLess(sched[k_i]["sde_eta"], sched[k_i - 1]["sde_eta"])
+                    self.assertGreater(sched[k_i]["replay_ratio"], 0.0)
+
+        sched_180 = fg.build_cascade_schedule(180, base_eta=0.16, replay_ratio=0.25, order="coarse_to_fine")
+        self.assertEqual([s["num_steps"] for s in sched_180], [50, 50, 80])
+        self.assertAlmostEqual(sched_180[0]["sde_eta"], 0.16, places=5)
+        self.assertAlmostEqual(sched_180[1]["sde_eta"], 0.11, places=5)
+        self.assertAlmostEqual(sched_180[2]["sde_eta"], 0.07, places=5)
+
+        rev_180 = fg.build_cascade_schedule(180, base_eta=0.16, replay_ratio=0.25, order="fine_to_coarse")
+        self.assertEqual([s["num_steps"] for s in rev_180], [80, 50, 50])
+        self.assertEqual(rev_180[0]["name"], "C3_morphology")
+        self.assertEqual(rev_180[-1]["name"], "C1_equilibrium")
+
+        # 2. Stage-local cosine LR integral invariance: Stage C3 gets identical LR budget in forward vs reverse order!
+        c3_fwd = sched_180[2]
+        c3_rev = rev_180[0]
+        lrs_fwd = [fg.cascade_lr_multiplier(s, c3_fwd, 180, 20) for s in range(c3_fwd["start_step"], c3_fwd["end_step"] + 1)]
+        lrs_rev = [fg.cascade_lr_multiplier(s, c3_rev, 180, 20) for s in range(c3_rev["start_step"], c3_rev["end_step"] + 1)]
+        self.assertGreater(max(lrs_fwd), 0.95)  # Never starved at tail!
+        self.assertAlmostEqual(lrs_fwd[-1], 0.15, places=5)  # Clean convergence right before stage handoff!
+        self.assertAlmostEqual(sum(lrs_fwd), sum(lrs_rev), places=10)
+
+        # 3. Weighted task pool: 2x DC concentration, distinct items per ring, 1:1 AD parity, and non-empty fallback
+        rows_7 = []
+        for idx in range(12):
+            is_d = (idx % 2 == 1)
+            mcqs = [
+                {
+                    "task": "Anomaly Detection",
+                    "options": {"A": "Yes.", "B": "No."},
+                    "answer": "A" if is_d else "B",
+                },
+                {"task": "Object Analysis", "options": {"A": "Metal", "B": "Plastic"}, "answer": "A"},
+                {"task": "Object Classification", "options": {"A": "Pin", "B": "Nut"}, "answer": "A"},
+            ]
+            if is_d:
+                mcqs.extend([
+                    {"task": "Defect Localization", "options": {"A": "Center", "B": "Top"}, "answer": "A"},
+                    {"task": "Defect Classification", "options": {"A": "Crack", "B": "Dent"}, "answer": "A"},
+                    {"task": "Defect Description", "options": {"A": "Long crack", "B": "Dot"}, "answer": "A"},
+                    {"task": "Defect Analysis", "options": {"A": "Short circuit", "B": "None"}, "answer": "A"},
+                ])
+            rows_7.append({"id": f"r{idx}", "defective": is_d, "mcqs": mcqs})
+
+        pool_c3 = fg.build_weighted_task_pool(rows_7, sched_180[2]["target_weights"], seed=17)
+        self.assertGreater(len(pool_c3), 0)
+        c3_tasks = [rows_7[r]["mcqs"][m]["task"] for r, m in pool_c3[:24]]
+        self.assertEqual(c3_tasks.count("Defect Classification"), 12)  # Exact 50% (2 / 4) share!
+        self.assertEqual(c3_tasks.count("Defect Description"), 6)
+        self.assertEqual(c3_tasks.count("Defect Analysis"), 6)
+        # Verify the two DC draws inside each 4-slot ring come from DISTINCT records (no duplicate-cursor bug!)
+        for ring_st in range(0, 24, 4):
+            dc_recs = [r for r, m in pool_c3[ring_st : ring_st + 4] if rows_7[r]["mcqs"][m]["task"] == "Defect Classification"]
+            self.assertEqual(len(dc_recs), 2)
+            self.assertNotEqual(dc_recs[0], dc_recs[1])
+
+        # Sparse 1-task dataset fallback never crashes or returns empty
+        sparse_rows = [{"id": "s0", "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]}]
+        self.assertEqual(len(fg.build_weighted_task_pool(sparse_rows, {"Defect Classification": 2}, seed=17)), 1)
+
+        # 4. Parity-preserving episode materializer activates Null-Decoy in Stage 1 AND Latent-Logical on Defective AD/DC
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            im_p = tmp_p / "norm.png"
+            im_n = Image.new("RGB", (64, 64), (35, 38, 42))
+            for yy in range(20, 44):
+                for xx in range(20, 44):
+                    im_n.putpixel((xx, yy), (210, 190, 150))
+            im_n.save(im_p)
+
+            norm_ad_rec = {
+                "id": "norm_0", "image": str(im_p), "ref": str(im_p), "defective": False,
+                "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}],
+            }
+            def_ad_rec = {
+                "id": "def_0", "image": str(im_p), "ref": str(im_p), "defective": True,
+                "mcqs": [
+                    {"task": "Anomaly Detection", "options": {"A": "Yes.", "B": "No."}, "answer": "A"},
+                    {"task": "Defect Classification", "options": {"A": "Scratch", "B": "Dent", "C": "Crack", "D": "Pit"}, "answer": "A"},
+                ],
+            }
+            ep_null, m_null_i, _ = fg.materialize_rl_prompt_episode(
+                norm_ad_rec, 0, False, [norm_ad_rec], random.Random(7),
+                null_verify_prob=1.0, latent_logical_prob=1.0, tag_prefix="t0",
+            )
+            self.assertFalse(ep_null["defective"])
+            self.assertTrue(ep_null.get("is_null_calibration", False))
+            self.assertEqual(ep_null["mcqs"][m_null_i]["task"], "Anomaly Detection")
+            self.assertEqual(len(ep_null["mcqs"][m_null_i]["options"]), 4)
+
+            ep_lat_ad, m_lat_ad, _ = fg.materialize_rl_prompt_episode(
+                def_ad_rec, 0, False, [norm_ad_rec], random.Random(8),
+                null_verify_prob=1.0, latent_logical_prob=1.0, tag_prefix="t1",
+            )
+            self.assertTrue(ep_lat_ad["defective"])
+            self.assertTrue(ep_lat_ad.get("is_latent_logical", False))
+            self.assertEqual(ep_lat_ad["mcqs"][m_lat_ad]["task"], "Anomaly Detection")
+
+            ep_lat_dc, m_lat_dc, _ = fg.materialize_rl_prompt_episode(
+                def_ad_rec, 1, True, [norm_ad_rec], random.Random(9),
+                null_verify_prob=1.0, latent_logical_prob=1.0, tag_prefix="t2",
+            )
+            self.assertTrue(ep_lat_dc["defective"])
+            self.assertEqual(ep_lat_dc["mcqs"][m_lat_dc]["task"], "Defect Classification")
+
+        # 5. Quietness Saturation Gate: quiet & solved Normal saturates (0 grad), noisy Normal stays active!
+        sat_norm_logits = torch.zeros(4, 30)
+        sat_norm_logits[:, 20] = 5.0  # p_gold ~ 0.993
+        quiet_dnorms = torch.tensor([0.04, 0.05, 0.06, 0.05])
+        sc_quiet = fg._score_direct_trajectory_group(
+            sat_norm_logits, [20, 21], gold_id=20, m_null=5.0,
+            is_defective=False, delta_norms=quiet_dnorms, base_tnorm=0.05,
+            fp_penalty=0.35, lambda_quiet=0.20, quiet_norm_tol=0.14,
+        )
+        self.assertTrue(sc_quiet["is_flat_flow"])
+        self.assertEqual(float(sc_quiet["advantages_flow"].abs().max().item()), 0.0)
+
+        noisy_dnorms = torch.tensor([0.16, 0.28, 0.18, 0.30])
+        sc_noisy = fg._score_direct_trajectory_group(
+            sat_norm_logits, [20, 21], gold_id=20, m_null=5.0,
+            is_defective=False, delta_norms=noisy_dnorms, base_tnorm=0.23,
+            fp_penalty=0.35, lambda_quiet=0.20, quiet_norm_tol=0.14,
+        )
+        self.assertFalse(sc_noisy["is_flat_flow"])
+        # Quieter trajectory (0.16) receives strictly higher advantage than noisier trajectory (0.30)!
+        self.assertGreater(float(sc_noisy["advantages_flow"][0].item()), float(sc_noisy["advantages_flow"][3].item()))
+
+        # 6. Bilevel Chained Reference Policy (Pi_ref^(k+1) <- Pi_theta^(k)) + Decoupled Clipping across all 3 scales
+        torch.manual_seed(2026)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        mod = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.2)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+        mod.register_embeds.requires_grad_(False)
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        ref_lora = {n: p.detach().clone() for n, p in base.named_parameters() if p.requires_grad}
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        trainable = [p for p in list(mod.parameters()) + list(base.parameters()) if p.requires_grad]
+        opt = torch.optim.AdamW(trainable, lr=2e-3)
+        s_d = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        prepped_d = [
+            {
+                "mcq": {"task": "Defect Classification", "options": {"A": "Crack", "B": "Deformation"}, "answer": "B"},
+                "record": {"defective": True},
+                "dir_inputs": {"input_ids": s_d, "attention_mask": torch.ones_like(s_d)},
+                "prior_offsets": None,
+            }
+        ]
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+
+        for stage_eta in (0.16, 0.11, 0.07):
+            flow_before = mod.velocity_net.out_proj.weight.detach().clone()
+            lora_name0, lora_p0 = next((n, p) for n, p in base.named_parameters() if p.requires_grad)
+            lora_before = lora_p0.detach().clone()
+
+            ros_st = fg.rollout_direct_groups_batched(
+                wrapper, prepped_d, letter_ids, group_size=6, pad_token_id=0,
+                device=torch.device("cpu"), sde_eta=stage_eta, branch_steps=(0, 1),
+            )
+            # Force non-flat synthetic advantages so BOTH Flow and LoRA update at every scale (including fine eta=0.07!)
+            ros_st[0]["is_flat"] = False
+            ros_st[0]["is_flat_flow"] = False
+            ros_st[0]["is_flat_tok"] = False
+            ros_st[0]["advantages_flow"] = torch.tensor([1.2, -1.2, 0.8, -0.8, 0.4, -0.4], dtype=torch.float32)
+            ros_st[0]["advantages"] = torch.tensor([1.2, -1.2, 0.8, -0.8, 0.4, -0.4], dtype=torch.float32)
+            ros_st[0]["action_ids"] = torch.tensor([21, 20, 21, 20, 21, 20], dtype=torch.long)
+
+            upd_st = fg.update_bilevel_policy(
+                wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors=ref_lora,
+                rollouts=ros_st, optimizer=opt, trainable_params=trainable,
+                pad_token_id=0,
+                args=SimpleNamespace(ppo_epochs=2, clip_eps=0.20, beta_flow=0.06, beta_tok=0.40, token_micro_batch=8),
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(upd_st["updated"], 1)
+            self.assertGreater(upd_st["flow_kl"], 0.0)
+            self.assertGreater(upd_st["tok_kl"], 0.0)
+            # Verify NEITHER Flow NOR Upper-LoRA was zeroed out at any scale!
+            self.assertFalse(torch.equal(mod.velocity_net.out_proj.weight, flow_before))
+            self.assertFalse(torch.equal(lora_p0, lora_before))
+
+            # Chain Pi_ref^(k+1) <- Pi_theta^(k): KL drops to exact 0.000000 & exp_avg is damped by 0.25 while exp_avg_sq is preserved!
+            exp_avg_before = opt.state[lora_p0]["exp_avg"].detach().clone()
+            exp_sq_before = opt.state[lora_p0]["exp_avg_sq"].detach().clone()
+            ch = fg.chain_reference_policy(
+                mod, ref_mod, base_model_live=base, ref_lora_tensors=ref_lora, optimizer=opt, momentum_keep=0.25
+            )
+            self.assertEqual(ch["flow_max_diff"], 0.0)
+            self.assertEqual(ch["lora_max_diff"], 0.0)
+            self.assertTrue(torch.allclose(opt.state[lora_p0]["exp_avg"], 0.25 * exp_avg_before))
+            self.assertTrue(torch.equal(opt.state[lora_p0]["exp_avg_sq"], exp_sq_before))
+
+            # Confirm exact 0.000000 Flow KL right after chaining!
+            l4_c = ros_st[0]["l4_context"]
+            _, kl_after_chain = mod.velocity_net.evaluate_sde_logprob(
+                ros_st[0]["sde_traj"], h_vis=l4_c["h_vis"], vis_roles=l4_c["vis_roles"],
+                vis_mask=l4_c["vis_mask"], q_summary=l4_c["q_summary"], h_vis_l0=l4_c["h_vis_l0"],
+                span_grids=l4_c["span_grids"], q_tokens=l4_c["q_tokens"], q_mask=l4_c["q_mask"],
+                steps=2, solver="euler", ref_velocity_net=ref_mod.velocity_net,
+            )
+            self.assertLess(float(kl_after_chain.abs().max().item()), 1e-12)
+
+        # 7. Steel-Manned SVD-Exact Euclidean Task-Soup Merger + CLI verification
+        with tempfile.TemporaryDirectory() as soup_tmp:
+            sp = Path(soup_tmp)
+            c_dirs = []
+            a_list, b_list, v_list = [], [], []
+            for k in range(3):
+                d_k = sp / f"c{k}"
+                m_k = copy.deepcopy(mod)
+                v_w = torch.randn_like(m_k.velocity_net.out_proj.weight)
+                with torch.no_grad():
+                    m_k.velocity_net.out_proj.weight.copy_(v_w)
+                m_k.save_pretrained(d_k)
+                ld_k = d_k / "lora_adapter"
+                ld_k.mkdir()
+                (ld_k / "adapter_config.json").write_text('{"r": 4, "lora_alpha": 8}', encoding="utf-8")
+                # Use rank-1 orthogonal components so sum of 3 rank-1 matrices has rank <= 3 <= r=4 -> SVD reconstruction is EXACT!
+                u_vec = torch.zeros(12, 1)
+                v_vec = torch.zeros(1, 10)
+                u_vec[2 * k : 2 * k + 2, 0] = float(k + 1)
+                v_vec[0, 3 * k : 3 * k + 2] = 1.5
+                a_k = torch.cat([v_vec, torch.zeros(3, 10)], dim=0)  # [4, 10]
+                b_k = torch.cat([u_vec, torch.zeros(12, 3)], dim=1)  # [12, 4]
+                torch.save({"base.layer.lora_A.weight": a_k, "base.layer.lora_B.weight": b_k}, ld_k / "adapter_model.bin")
+                c_dirs.append(d_k)
+                a_list.append(a_k)
+                b_list.append(b_k)
+                v_list.append(v_w)
+
+            merged_dir = sp / "merged_soup"
+            m_res = fg.merge_checkpoints_euclidean(c_dirs, merged_dir)
+            self.assertEqual(m_res["num_ckpts"], 3)
+            self.assertEqual(m_res["lora_pairs_merged"], 1)
+
+            m_loaded = FlowRegModule.from_pretrained(merged_dir, map_location="cpu")
+            expected_v = sum(v_list) / 3.0
+            self.assertTrue(torch.allclose(m_loaded.velocity_net.out_proj.weight, expected_v, atol=1e-6))
+
+            merged_lora_sd = torch.load(merged_dir / "lora_adapter" / "adapter_model.bin", map_location="cpu", weights_only=True)
+            recon_dw = merged_lora_sd["base.layer.lora_B.weight"] @ merged_lora_sd["base.layer.lora_A.weight"]
+            true_dw = sum(b_k @ a_k for b_k, a_k in zip(b_list, a_list)) / 3.0
+            naive_dw = (sum(b_list) / 3.0) @ (sum(a_list) / 3.0)
+            # SVD-refactored LoRA reproduces exact functional 1/3 sum (error < 1e-5), beating naive (1/3 sum B)(1/3 sum A) which has 3x shrinkage error!
+            self.assertLess(float((recon_dw - true_dw).abs().max().item()), 1e-5)
+            self.assertGreater(float((naive_dw - true_dw).abs().max().item()), 0.5)
+
+            old_argv = sys.argv
+            try:
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--cascade-rl"]
+                p_casc = fg.options()
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--cascade-rl", "--cascade-order", "fine_to_coarse"]
+                p_rev = fg.options()
+                sys.argv = ["flowreg_grpo.py", "--merge-ckpts", str(c_dirs[0]), str(c_dirs[1]), "--out", str(sp / "m2")]
+                p_mrg = fg.options()
+            finally:
+                sys.argv = old_argv
+            self.assertTrue(p_casc.cascade_rl)
+            self.assertEqual(p_casc.steps, 180)
+            self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
+            self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
+            self.assertEqual(len(p_mrg.merge_ckpts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
