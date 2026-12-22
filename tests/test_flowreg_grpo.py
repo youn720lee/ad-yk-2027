@@ -1184,6 +1184,64 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
             self.assertEqual(len(p_mrg.merge_ckpts), 2)
 
+        # 8. Verify repeat_single_input broadcasts `_latent_op` across ALL G trajectories & RL DC 2x2 prior neutrality
+        lat_spec = {"op": "omission", "dst_box": [0, 0, 340, 340], "src_box": [660, 660, 1000, 1000]}
+        seq_1 = torch.tensor([[1, 11] + [10] * 9 + [12, 3, 11] + [10] * 9 + [12, 18, 19]])
+        grid_1 = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        rep_lat = fg.repeat_single_input(
+            {"input_ids": seq_1, "attention_mask": torch.ones_like(seq_1), "image_grid_thw": grid_1, "_latent_op": lat_spec},
+            repeats=4,
+        )
+        self.assertNotIn("_latent_op", rep_lat)
+        self.assertEqual(len(rep_lat["_latent_ops"]), 4)
+        _, ctx_rep, _ = wrapper.forward_with_registers(rep_lat, capture_l4_context=True, stop_at_l4=True, use_cache=False)
+        h_vis_rep = ctx_rep["l4_context"]["h_vis_l0"]
+        # All 4 trajectories must receive the identical perturbed L0 visual representation (not just b=0)!
+        for g_i in range(1, 4):
+            self.assertTrue(torch.allclose(h_vis_rep[0], h_vis_rep[g_i], atol=1e-6))
+
+        with tempfile.TemporaryDirectory() as rl_dc_tmp:
+            im_p = Path(rl_dc_tmp) / "p.png"
+            from PIL import Image
+            Image.new("RGB", (48, 48), (90, 90, 90)).save(im_p)
+            norm_r = {"id": "n0", "image": str(im_p), "ref": str(im_p), "defective": False, "mcqs": []}
+            phys_dc_rec = {
+                "id": "p0",
+                "image": str(im_p),
+                "ref": str(im_p),
+                "defective": True,
+                "defect_type": "scratch",
+                "mcqs": [{
+                    "task": "Defect Classification",
+                    "question": "What defect?",
+                    "options": {"A": "Scratch", "B": "Dent", "C": "Crack", "D": "Stain"},
+                    "answer": "A",
+                }],
+            }
+            rl_rng = random.Random(2027)
+            rl_eps = []
+            for s_k in range(2400):
+                r_m, m_k, _ = fg.materialize_rl_prompt_episode(
+                    phys_dc_rec, 0, False, [norm_r], rl_rng,
+                    null_verify_prob=0.25, latent_logical_prob=0.20, tag_prefix=f"dc{s_k}",
+                )
+                mcq_m = r_m["mcqs"][m_k]
+                self.assertEqual(mcq_m["task"], "Defect Classification")
+                ans_u = str(mcq_m["answer"]).strip().upper()
+                wrong_u = [
+                    fg.normalize_option_concept(v) for ko, v in mcq_m["options"].items() if str(ko).strip().upper() != ans_u
+                ]
+                if r_m.get("is_latent_logical"):
+                    self.assertNotIn("logical anomaly", wrong_u)
+                else:
+                    self.assertNotIn("physical defect", wrong_u)
+                rl_eps.append(dict(r_m, mcqs=[mcq_m]))
+            rl_stats = fg.build_corpus_option_stats(rl_eps)
+            la_wr = rl_stats["gold"]["logical anomaly"] / float(max(1, rl_stats["appear"]["logical anomaly"]))
+            pd_wr = rl_stats["gold"]["physical defect"] / float(max(1, rl_stats["appear"]["physical defect"]))
+            self.assertAlmostEqual(la_wr, 0.25, delta=0.05)
+            self.assertAlmostEqual(pd_wr, 0.25, delta=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

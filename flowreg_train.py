@@ -390,6 +390,67 @@ _LATENT_PHYSICAL_TAXONOMY = (
     "Blister or bulge", "Tear or cut", "Burr or excess flash",
 )
 
+_LOGICAL_SUBTYPE_TAXONOMY = (
+    "Missing component",
+    "Incomplete assembly",
+    "Extra component",
+    "Misalignment",
+)
+
+_COMPOSITIONAL_DEFECT_KEYWORDS = (
+    "logical", "missing", "misalign", "extra", "incomplete",
+    "assembly", "omission", "duplicat", "misplace",
+)
+
+
+def _is_surface_physical_record(record):
+    """True when `record` is a real non-compositional physical surface anomaly (`0%` logical ambiguity)."""
+    if not isinstance(record, dict) or not bool(record.get("defective")):
+        return False
+    if bool(record.get("is_latent_logical")) or str(record.get("anomaly_regime") or "").lower() == "logical":
+        return False
+    dtype = str(record.get("defect_type") or "").casefold()
+    if any(kw in dtype for kw in _COMPOSITIONAL_DEFECT_KEYWORDS):
+        return False
+    for m in record.get("mcqs", ()):
+        if m.get("task") == "Defect Classification":
+            opts = m.get("options") or {}
+            ans = str(m.get("answer") or "").strip().upper()
+            g_txt = str(opts.get(ans) or "").casefold()
+            if any(kw in g_txt for kw in _COMPOSITIONAL_DEFECT_KEYWORDS):
+                return False
+    return True
+
+
+def _build_umbrella_physical_dc_mcq(rng):
+    """Build a head-to-head `'Physical defect'` vs `'Logical anomaly'` DC MCQ for a surface-physical image."""
+    return _build_shuffled_mcq(
+        "Defect Classification",
+        "There is a defect in the object. What is the type of the defect?",
+        "Physical defect",
+        ["Logical anomaly", *rng.sample(_LOGICAL_SUBTYPE_TAXONOMY, 2)],
+        rng,
+    )
+
+
+def _inject_logical_negative_into_dc_mcq(mcq, rng):
+    """Clone `mcq` and replace 1 non-gold distractor with `'Logical anomaly'` (if not already present)."""
+    opts = mcq.get("options") or {}
+    if len(opts) < 2:
+        return None
+    if any(normalize_option_concept(v) == "logical anomaly" for v in opts.values()):
+        return None
+    ans = str(mcq.get("answer") or "").strip().upper()
+    wrong_keys = [k for k in sorted(opts.keys()) if str(k).strip().upper() != ans]
+    if not wrong_keys:
+        return None
+    rep_k = rng.choice(wrong_keys)
+    new_opts = dict(opts)
+    new_opts[rep_k] = "Logical anomaly"
+    new_mcq = dict(mcq)
+    new_mcq["options"] = new_opts
+    return new_mcq
+
 
 def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
     """Create a zero-pixel-seam post-ViT latent compositional anomaly episode from a real paired normal record."""
@@ -442,16 +503,17 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
         [r.capitalize() for r in alt_locs],
         rng,
     )
-    # Keep 1:3 gold-to-distractor balance across OPEN_DEFECT_TAXONOMY & 'Logical anomaly' (zero LA skew!)
+    # Semantic Hypernym Consistency: NEVER put 'Logical anomaly' as a wrong distractor on a logical episode!
+    # Contrast 'Logical anomaly' (and subtypes) against 'Physical defect' + concrete physical defects;
+    # 1:3 corpus prior neutrality is paired symmetrically onto real surface-physical records.
     if use_umbrella_logical:
-        dc_distractors = list(rng.sample(_LATENT_PHYSICAL_TAXONOMY, 3))
+        dc_distractors = ["Physical defect", *rng.sample(_LATENT_PHYSICAL_TAXONOMY, 2)]
     else:
-        comp_distractor = "Logical anomaly"
         phys_two = rng.sample(_LATENT_PHYSICAL_TAXONOMY, 2)
-        if rng.random() < 0.5:
-            dc_distractors = [comp_distractor, rng.choice(other_logical), phys_two[0]]
+        if rng.random() < (2.0 / 3.0):
+            dc_distractors = ["Physical defect", rng.choice(other_logical), phys_two[0]]
         else:
-            dc_distractors = [comp_distractor, phys_two[0], phys_two[1]]
+            dc_distractors = [rng.choice(other_logical), phys_two[0], phys_two[1]]
     dc_mcq = _build_shuffled_mcq(
         "Defect Classification",
         "There is a defect in the object. What is the type of the defect?",
@@ -506,15 +568,59 @@ def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0):
         return [train_rows[idx] for idx in order]
 
     records = []
+    n_umbrella_logical = 0
     for idx in order:
         raw_rec = train_rows[idx]
         records.append(raw_rec)
         if (not raw_rec.get("defective")) and raw_rec.get("ref") is not None:
             twin_rng = random.Random(int(seed) * 10007 + int(epoch) * 997 + int(idx))
             if twin_rng.random() < prob:
-                records.append(
-                    plan_seam_free_latent_episode(raw_rec, twin_rng, episode_tag=f"e{epoch}_r{idx}")
-                )
+                tw = plan_seam_free_latent_episode(raw_rec, twin_rng, episode_tag=f"e{epoch}_r{idx}")
+                records.append(tw)
+                for m_tw in tw.get("mcqs", ()):
+                    if m_tw.get("task") == "Defect Classification":
+                        g_tw = m_tw["options"].get(str(m_tw["answer"]).strip().upper(), "")
+                        if normalize_option_concept(g_tw) == "logical anomaly":
+                            n_umbrella_logical += 1
+
+    # Symmetric 2x2 Physical-vs-Logical Contrast Pairing (without mutating `train_rows` or adding extra images):
+    #   - M surface-physical records receive a paired `'Physical defect'` vs `'Logical anomaly'` umbrella DC MCQ.
+    #   - 2M surface-physical records receive `'Logical anomaly'` as a genuinely-false DC distractor.
+    # Guarantees ~25% (1:3, 0.000-nat) corpus win rate for BOTH `'Logical anomaly'` and `'Physical defect'`
+    # with 0.00% semantic hypernym contradiction!
+    if n_umbrella_logical > 0:
+        phys_cands = [
+            r_i for r_i, rec_i in enumerate(records)
+            if _is_surface_physical_record(rec_i)
+            and any(m.get("task") == "Defect Classification" for m in rec_i.get("mcqs", ()))
+        ]
+        ep_rng.shuffle(phys_cands)
+        n_umb_phys = min(n_umbrella_logical, len(phys_cands))
+        for r_i in phys_cands[:n_umb_phys]:
+            rec_orig = records[r_i]
+            rec_clone = dict(rec_orig)
+            rec_clone["mcqs"] = list(rec_orig["mcqs"]) + [_build_umbrella_physical_dc_mcq(ep_rng)]
+            records[r_i] = rec_clone
+
+        injected_neg = 0
+        want_neg = 2 * n_umbrella_logical
+        for r_i in phys_cands[n_umb_phys:]:
+            if injected_neg >= want_neg:
+                break
+            rec_orig = records[r_i]
+            dc_idxs = [k for k, m in enumerate(rec_orig["mcqs"]) if m.get("task") == "Defect Classification"]
+            if not dc_idxs:
+                continue
+            dc_k = dc_idxs[0]
+            mod_mcq = _inject_logical_negative_into_dc_mcq(rec_orig["mcqs"][dc_k], ep_rng)
+            if mod_mcq is not None:
+                rec_clone = dict(rec_orig)
+                mcqs_clone = list(rec_orig["mcqs"])
+                mcqs_clone[dc_k] = mod_mcq
+                rec_clone["mcqs"] = mcqs_clone
+                records[r_i] = rec_clone
+                injected_neg += 1
+
     ep_rng.shuffle(records)
     return records
 
@@ -1195,7 +1301,7 @@ def options():
         args.mass_l0 = True
         args.pos2d = True
         if "--saliency-topk" not in explicit_cli:
-            args.saliency_topk = 0
+            args.saliency_topk = 64
         if "--teacher-mode" not in explicit_cli:
             args.teacher_mode = "visual_semantic"
         if "--no-multi-scale-teacher" not in explicit_cli:

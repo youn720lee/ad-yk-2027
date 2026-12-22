@@ -34,6 +34,7 @@ from flowreg_train import (
     build_thinking_rationale,
     compute_mcq_prior_offsets,
     compute_universal_focal_ce,
+    normalize_option_concept,
     options,
     plan_seam_free_latent_episode,
 )
@@ -1154,7 +1155,7 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed_gf.bidirectional_l0)
         self.assertTrue(parsed_gf.mass_l0)
         self.assertTrue(parsed_gf.grounded_think)
-        self.assertEqual(parsed_gf.saliency_topk, 0)
+        self.assertEqual(parsed_gf.saliency_topk, 64)
         self.assertEqual(parsed_gf.teacher_mode, "visual_semantic")
         self.assertTrue(parsed_gf.multi_scale_teacher)
         self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.20)
@@ -1165,12 +1166,12 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertEqual(parsed_ovr.saliency_topk, 32)
         self.assertAlmostEqual(parsed_ovr.think_prob, 0.25)
 
-        # 5. Verify build_epoch_records preserves 100% of intact Normals and calibrates epoch LA prior exactly
+        # 5. Verify build_epoch_records preserves 100% of intact Normals, 0% hypernym contradiction, and 2x2 LA prior neutrality
         with tempfile.TemporaryDirectory() as tmp2:
             im2 = Path(tmp2) / "norm.png"
             Image.new("RGB", (48, 48), (60, 70, 80)).save(im2)
             base_rows = []
-            for idx_n in range(20):
+            for idx_n in range(80):
                 base_rows.append({
                     "id": f"n_{idx_n}",
                     "image": str(im2),
@@ -1178,36 +1179,60 @@ class FlowRegUniversalTests(unittest.TestCase):
                     "defective": False,
                     "mcqs": [{"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}],
                 })
-            for idx_d in range(25):
+            for idx_d in range(100):
                 base_rows.append({
                     "id": f"d_{idx_d}",
                     "image": str(im2),
                     "ref": str(im2),
                     "defective": True,
-                    "mcqs": [{"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "Yes.", "B": "No."}, "answer": "A"}],
+                    "defect_type": "scratch",
+                    "mcqs": [
+                        {"task": "Anomaly Detection", "question": "Defect?", "options": {"A": "Yes.", "B": "No."}, "answer": "A"},
+                        {
+                            "task": "Defect Classification",
+                            "question": "What defect?",
+                            "options": {"A": "Scratch", "B": "Dent", "C": "Crack", "D": "Stain"},
+                            "answer": "A",
+                        },
+                    ],
                 })
+            orig_dc_opts_snapshot = [dict(r["mcqs"][1]["options"]) for r in base_rows[80:]]
             ep_recs = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
             ep_recs_repeat = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
             self.assertEqual([r["id"] for r in ep_recs], [r["id"] for r in ep_recs_repeat])
-            # All 20 intact Normal records remain untouched (`defective == False`)!
+            # Confirm 0% in-place mutation of `base_rows`
+            self.assertEqual([dict(r["mcqs"][1]["options"]) for r in base_rows[80:]], orig_dc_opts_snapshot)
+            # All 80 intact Normal records remain untouched (`defective == False`)!
             n_intact_norm = sum(not r["defective"] for r in ep_recs)
             n_twins = sum(bool(r.get("is_latent_logical")) for r in ep_recs)
-            self.assertEqual(n_intact_norm, 20)
-            self.assertGreater(n_twins, 4)
-            self.assertEqual(len(ep_recs), 45 + n_twins)
+            self.assertEqual(n_intact_norm, 80)
+            self.assertGreater(n_twins, 15)
+            self.assertEqual(len(ep_recs), 180 + n_twins)
 
-            # Epoch-calibrated option_stats tracks the true post-twin Yes:No ratio (zero unaccounted +0.37 nat drift!)
-            ep_stats = build_corpus_option_stats(ep_recs)
-            self.assertEqual(ep_stats["gold"]["no"], 20)
-            self.assertEqual(ep_stats["gold"]["yes"], 25 + n_twins)
-            # And 'logical anomaly' has ~1:3 gold-to-distractor balance across twins (never 100% win-rate penalty!)
-            many_twins = [plan_seam_free_latent_episode(base_rows[0], random.Random(900 + k), f"m{k}") for k in range(120)]
+            # Verify 0% semantic hypernym contradiction across 200 latent logical episodes:
+            # 'Logical anomaly' NEVER appears as a wrong distractor on ANY logical anomaly episode!
+            many_twins = [plan_seam_free_latent_episode(base_rows[0], random.Random(900 + k), f"m{k}") for k in range(200)]
+            for tw in many_twins:
+                dc_m = next(m for m in tw["mcqs"] if m["task"] == "Defect Classification")
+                ans_k = str(dc_m["answer"]).strip().upper()
+                wrong_concepts = [
+                    normalize_option_concept(v) for k_opt, v in dc_m["options"].items() if str(k_opt).strip().upper() != ans_k
+                ]
+                self.assertNotIn("logical anomaly", wrong_concepts)
             twin_stats = build_corpus_option_stats(many_twins)
-            la_app = twin_stats["appear"]["logical anomaly"]
-            la_win = twin_stats["gold"]["logical anomaly"]
-            self.assertEqual(la_app, 120)
-            self.assertGreaterEqual(la_win, 18)
-            self.assertLessEqual(la_win, 42)
+            self.assertEqual(twin_stats["gold"]["logical anomaly"], twin_stats["appear"]["logical anomaly"])
+            self.assertEqual(twin_stats["gold"]["physical defect"], 0)
+            self.assertGreaterEqual(twin_stats["appear"]["physical defect"], 120)
+
+            # Across the full epoch (Normals + Physicals + Twins), BOTH 'logical anomaly' and 'physical defect'
+            # achieve balanced ~25% (1:3) win rate via genuine physical-vs-logical visual contrast!
+            ep_stats = build_corpus_option_stats(ep_recs)
+            self.assertEqual(ep_stats["gold"]["no"], 80)
+            self.assertEqual(ep_stats["gold"]["yes"], 100 + n_twins)
+            la_win_rate = ep_stats["gold"]["logical anomaly"] / float(max(1, ep_stats["appear"]["logical anomaly"]))
+            pd_win_rate = ep_stats["gold"]["physical defect"] / float(max(1, ep_stats["appear"]["physical defect"]))
+            self.assertAlmostEqual(la_win_rate, 0.25, delta=0.05)
+            self.assertAlmostEqual(pd_win_rate, 0.25, delta=0.10)
 
 
 if __name__ == "__main__":

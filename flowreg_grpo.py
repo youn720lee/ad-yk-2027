@@ -54,6 +54,9 @@ from flowreg_model import (
 )
 from flowreg_oracle_check import TASKS, option_token_ids, select_eval_subset
 from flowreg_train import (
+    _build_umbrella_physical_dc_mcq,
+    _inject_logical_negative_into_dc_mcq,
+    _is_surface_physical_record,
     _make_pbar,
     build_corpus_option_stats,
     compute_mcq_prior_offsets,
@@ -334,7 +337,12 @@ def repeat_single_input(inp_dict, repeats):
         return dict(inp_dict)
     out = {}
     for k, v in inp_dict.items():
-        if not torch.is_tensor(v):
+        if k == "_latent_op":
+            if v is not None:
+                out["_latent_ops"] = [v] * repeats
+        elif k == "_latent_ops" and isinstance(v, list) and len(v) == 1:
+            out["_latent_ops"] = list(v) * repeats
+        elif not torch.is_tensor(v):
             out[k] = v
         elif k in ("pixel_values", "image_grid_thw"):
             out[k] = v.repeat(repeats, *([1] * (v.ndim - 1)))
@@ -2017,18 +2025,34 @@ def materialize_rl_prompt_episode(
         rec_null = build_null_verification_episode(norm_src, ep_rng, episode_tag=f"nc_{tag_prefix}")
         return (rec_null, 0, bool(is_think_slot))
 
+    p_lat = float(latent_logical_prob)
     if (
-        float(latent_logical_prob) > 0.0
+        p_lat > 0.0
         and paired_norm_rows
         and is_def
         and task in ("Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description")
-        and (ep_rng.random() < float(latent_logical_prob))
     ):
-        norm_src = ep_rng.choice(paired_norm_rows)
-        rec_ep = plan_seam_free_latent_episode(norm_src, ep_rng, episode_tag=f"rl_{tag_prefix}")
-        match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == task]
-        m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
-        return (rec_ep, m_ep, bool(is_think_slot))
+        if ep_rng.random() < p_lat:
+            norm_src = ep_rng.choice(paired_norm_rows)
+            rec_ep = plan_seam_free_latent_episode(norm_src, ep_rng, episode_tag=f"rl_{tag_prefix}")
+            match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == task]
+            m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
+            return (rec_ep, m_ep, bool(is_think_slot))
+        if task == "Defect Classification" and _is_surface_physical_record(rec_cur):
+            # Symmetric 1:3 prior neutrality for BOTH 'Logical anomaly' and 'Physical defect' on real physical images
+            q_umb = min(0.25, (0.25 * p_lat) / max(1e-6, 1.0 - p_lat))
+            q_neg = min(0.50, 2.0 * q_umb)
+            u_phys = ep_rng.random()
+            if u_phys < q_umb:
+                rec_umb = dict(rec_cur)
+                rec_umb["mcqs"] = [_build_umbrella_physical_dc_mcq(ep_rng)]
+                return (rec_umb, 0, bool(is_think_slot))
+            if u_phys < (q_umb + q_neg):
+                mod_mcq = _inject_logical_negative_into_dc_mcq(mcq_cur, ep_rng)
+                if mod_mcq is not None:
+                    rec_neg = dict(rec_cur)
+                    rec_neg["mcqs"] = [mod_mcq]
+                    return (rec_neg, 0, bool(is_think_slot))
 
     return (rec_cur, int(m_idx), bool(is_think_slot))
 

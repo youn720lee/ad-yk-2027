@@ -2577,7 +2577,7 @@ class FlowRegWrapper(nn.Module):
         latent_ops = inputs_clean.pop("_latent_ops", None)
         single_op = inputs_clean.pop("_latent_op", None)
         if latent_ops is None and single_op is not None:
-            latent_ops = [single_op]
+            latent_ops = [single_op] * int(inputs_clean["input_ids"].shape[0])
         new_inputs, meta = insert_register_tokens(
             inputs_clean,
             self._placeholder_ids(),
@@ -2631,7 +2631,7 @@ class FlowRegWrapper(nn.Module):
         latent_ops = inputs_clean.pop("_latent_ops", None)
         single_op = inputs_clean.pop("_latent_op", None)
         if latent_ops is None and single_op is not None:
-            latent_ops = [single_op]
+            latent_ops = [single_op] * int(inputs_clean["input_ids"].shape[0])
         new_inputs, meta = insert_register_tokens(
             inputs_clean,
             self._placeholder_ids(),
