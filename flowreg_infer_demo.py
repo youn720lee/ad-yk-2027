@@ -83,26 +83,62 @@ DEFAULT_DL_OPTIONS = {
     "E": "In the bottom-right region.",
 }
 
-OPEN_DIAGNOSIS_PROMPTS = {
-    "en_with_ref": (
-        "Compare the product image to inspect against the normal reference image. "
-        "Identify the object, state clearly whether it is normal or defective, and if defective, "
-        "describe the anomaly's exact location, visual appearance, and defect type in 2-3 concise sentences."
-    ),
-    "en_no_ref": (
-        "Inspect this industrial product image carefully. "
-        "Identify the object, state clearly whether it appears normal or defective, and if defective, "
-        "describe the anomaly's exact location, visual appearance, and defect type in 2-3 concise sentences."
-    ),
-    "ko_with_ref": (
-        "정상 기준 이미지와 검사 대상 이미지를 비교하여, (1) 부품 종류, (2) 정상/불량 여부, "
-        "(3) 불량이 있다면 정확한 위치·외형 특징·불량 종류를 한국어 2~3문장으로 간결하게 진단하세요."
-    ),
-    "ko_no_ref": (
-        "이 산업용 부품 검사 이미지를 확인하여, (1) 부품 종류, (2) 정상/불량 여부, "
-        "(3) 불량이 있다면 정확한 위치·외형 특징·불량 종류를 한국어 2~3문장으로 간결하게 진단하세요."
-    ),
-}
+def build_grounded_diagnosis_prompt(
+    is_defective,
+    ad_direct,
+    ad_thinking,
+    dl_direct=None,
+    has_ref=True,
+    lang="ko",
+):
+    """Build a verdict-locked synthesis prompt grounded on Stage 1-3 FlowReg/Cascaded-FlowGRPO visual evidence."""
+    p_def = 100.0 * float(ad_direct["probs"].get("B", 0.0))
+    p_norm = 100.0 * float(ad_direct["probs"].get("A", 0.0))
+    cue_raw = str(ad_thinking.get("rationale") or "").strip()
+    boxes_px = ad_thinking.get("boxes_px") or []
+    dl_txt = str(dl_direct.get("pred_text") or "").strip() if isinstance(dl_direct, dict) else ""
+    is_ko = str(lang).lower().startswith("ko")
+
+    if is_ko:
+        ref_ctx = "정상 기준 이미지 및 검사 대상 이미지를" if has_ref else "검사 대상 이미지를"
+        if is_defective:
+            loc_str = f"영역={dl_txt or '미지정'}, 픽셀좌표={boxes_px if boxes_px else '미검출'}"
+            return (
+                f"{ref_ctx} 확인하고, 아래 잠재 레지스터 검사 모듈의 확정 판정 결과를 바탕으로 한국어 종합 소견을 작성하세요.\n"
+                f"- 확정 판정: 불량 (DEFECTIVE, 불량 확률 {p_def:.1f}%)\n"
+                f"- 검출 위치: {loc_str}\n"
+                f"- 시각적 불량 근거: {cue_raw}\n"
+                f"출력 형식(확정 판정을 절대 번복하지 말 것):\n"
+                f"(1) 부품 종류: [이미지에서 관찰되는 부품/재질 1줄]\n"
+                f"(2) 최종 판정: 불량 (확신도 {p_def:.1f}%)\n"
+                f"(3) 검출 소견: [위 검출 위치와 시각적 불량 근거를 자연스러운 한국어 1~2문장으로 요약]"
+            )
+        return (
+            f"{ref_ctx} 확인하고, 아래 잠재 레지스터 검사 모듈의 확정 판정 결과를 바탕으로 한국어 종합 소견을 작성하세요.\n"
+            f"- 확정 판정: 정상 (NORMAL, 정상 확률 {p_norm:.1f}%)\n"
+            f"- 시각적 확인 근거: {cue_raw}\n"
+            f"출력 형식(확정 판정을 절대 번복하지 말 것):\n"
+            f"(1) 부품 종류: [이미지에서 관찰되는 부품/재질 1줄]\n"
+            f"(2) 최종 판정: 정상 (확신도 {p_norm:.1f}%)\n"
+            f"(3) 검출 소견: [정상 외형 유지 상태를 한국어 1문장으로 요약]"
+        )
+
+    if is_defective:
+        loc_str = f"region={dl_txt or 'unspecified'}, box_px={boxes_px if boxes_px else 'none'}"
+        return (
+            f"Inspect the image(s) and summarize the verified anomaly inspection findings concisely.\n"
+            f"- Verified Verdict: DEFECTIVE ({p_def:.1f}% confidence)\n"
+            f"- Detected Location: {loc_str}\n"
+            f"- Visual Evidence: {cue_raw}\n"
+            f"Write 3 concise lines: (1) Component type, (2) Final Verdict: DEFECTIVE ({p_def:.1f}%), "
+            f"(3) Anomaly Summary integrating the detected location and visual evidence without contradicting the verdict."
+        )
+    return (
+        f"Inspect the image(s) and summarize the verified anomaly inspection findings concisely.\n"
+        f"- Verified Verdict: NORMAL ({p_norm:.1f}% confidence)\n"
+        f"Write 3 concise lines: (1) Component type, (2) Final Verdict: NORMAL ({p_norm:.1f}%), "
+        f"(3) Brief confirmation that the component surface and structure appear intact."
+    )
 
 _BOX_COORD_RE = re.compile(
     r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
@@ -303,48 +339,64 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs):
     enc0 = processor(text=[prompt_strs[0]], images=imgs, return_tensors="pt")
     encoded_list = [{k: v for k, v in enc0.items()}]
 
-    if len(prompt_strs) > 1:
-        prefix0_str, _ = _split_after_last_vision_end(prompt_strs[0])
-        ve_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
-        ids0 = enc0["input_ids"][0]
-        ve_positions = (ids0 == ve_id).nonzero(as_tuple=False) if ve_id is not None else torch.empty((0, 1))
-        can_reuse = (
-            prefix0_str is not None
-            and ve_positions.numel() >= expected_ve
-            and hasattr(processor, "tokenizer")
-        )
+    prefix0_str, _ = _split_after_last_vision_end(prompt_strs[0])
+    ve_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+    ids0 = enc0["input_ids"][0]
+    ve_positions = (ids0 == ve_id).nonzero(as_tuple=False) if ve_id is not None else torch.empty((0, 1))
+    can_reuse = (
+        prefix0_str is not None
+        and ve_positions.numel() >= expected_ve
+        and hasattr(processor, "tokenizer")
+    )
+    if can_reuse:
+        cut_tok = int(ve_positions[-1].item()) + 1
+        prefix_ids = ids0[:cut_tok]
+        extra_seq_keys = [k for k in ("mm_token_type_ids", "token_type_ids") if k in enc0]
+        prefix_extras = {k: enc0[k][0, :cut_tok] for k in extra_seq_keys}
+        pv = enc0.get("pixel_values")
+        grid = enc0.get("image_grid_thw")
+    else:
+        prefix_ids = None
+        extra_seq_keys = []
+        prefix_extras = {}
+        pv = None
+        grid = None
+
+    def _encode_prompt_str(p_s):
         if can_reuse:
-            cut_tok = int(ve_positions[-1].item()) + 1
-            prefix_ids = ids0[:cut_tok]
-            extra_seq_keys = [k for k in ("mm_token_type_ids", "token_type_ids") if k in enc0]
-            prefix_extras = {k: enc0[k][0, :cut_tok] for k in extra_seq_keys}
-            pv = enc0.get("pixel_values")
-            grid = enc0.get("image_grid_thw")
-            for p_s in prompt_strs[1:]:
-                p_pre, suf_str = _split_after_last_vision_end(p_s)
-                if p_pre == prefix0_str and suf_str is not None:
-                    suf_ids = processor.tokenizer.encode(suf_str, add_special_tokens=False)
-                    suf_t = torch.tensor(suf_ids, dtype=prefix_ids.dtype)
-                    full_ids = torch.cat([prefix_ids, suf_t], dim=0).unsqueeze(0)
-                    inp_d = {
-                        "input_ids": full_ids,
-                        "attention_mask": torch.ones_like(full_ids),
-                    }
-                    if pv is not None:
-                        inp_d["pixel_values"] = pv
-                    if grid is not None:
-                        inp_d["image_grid_thw"] = grid
-                    for k in extra_seq_keys:
-                        pe = prefix_extras[k]
-                        inp_d[k] = torch.cat([pe, pe.new_zeros(suf_t.shape)], dim=0).unsqueeze(0)
-                    encoded_list.append(inp_d)
-                else:
-                    enc_i = processor(text=[p_s], images=imgs, return_tensors="pt")
-                    encoded_list.append({k: v for k, v in enc_i.items()})
-        else:
-            for p_s in prompt_strs[1:]:
-                enc_i = processor(text=[p_s], images=imgs, return_tensors="pt")
-                encoded_list.append({k: v for k, v in enc_i.items()})
+            p_pre, suf_str = _split_after_last_vision_end(p_s)
+            if p_pre == prefix0_str and suf_str is not None:
+                suf_ids = processor.tokenizer.encode(suf_str, add_special_tokens=False)
+                suf_t = torch.tensor(suf_ids, dtype=prefix_ids.dtype)
+                full_ids = torch.cat([prefix_ids, suf_t], dim=0).unsqueeze(0)
+                inp_d = {
+                    "input_ids": full_ids,
+                    "attention_mask": torch.ones_like(full_ids),
+                }
+                if pv is not None:
+                    inp_d["pixel_values"] = pv
+                if grid is not None:
+                    inp_d["image_grid_thw"] = grid
+                for k in extra_seq_keys:
+                    pe = prefix_extras[k]
+                    inp_d[k] = torch.cat([pe, pe.new_zeros(suf_t.shape)], dim=0).unsqueeze(0)
+                return inp_d
+        enc_i = processor(text=[p_s], images=imgs, return_tensors="pt")
+        return {k: v for k, v in enc_i.items()}
+
+    for p_s in prompt_strs[1:]:
+        encoded_list.append(_encode_prompt_str(p_s))
+
+    def _encode_followup_question(q_text):
+        chat_f = build_student_chat(
+            query_path=query_path,
+            ref_path=ref_path,
+            question=q_text,
+            options=None,
+            thinking=False,
+        )
+        p_str_f = processor.apply_chat_template(chat_f, tokenize=False, add_generation_prompt=True)
+        return _encode_prompt_str(p_str_f)
 
     return {
         "query_path": str(query_path),
@@ -353,6 +405,7 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs):
         "query_size": query_size,
         "ref_size": ref_size,
         "inputs_list": encoded_list,
+        "encode_followup": _encode_followup_question,
     }
 
 
@@ -599,28 +652,38 @@ class FlowRegDemoEngine:
         }
 
     @torch.inference_mode()
-    def generate_freeform(self, slot: ModelSlot, inputs_cpu, max_new_tokens=160, probe_flow_stats=False):
+    def generate_freeform(self, slot: ModelSlot, inputs_cpu, max_new_tokens=160, probe_flow_stats=False, use_clean_multilingual_head=False):
         """Open-ended visual inspection response generation (plus optional Layer-0/4 latent flow telemetry)."""
         t0 = time.perf_counter()
         inp_gpu = self._to_device(inputs_cpu)
         prompt_len = int(inp_gpu["input_ids"].shape[1])
         tnorm = None
         l0_peak = None
-        with self._activate_slot(slot) as active_model:
-            if probe_flow_stats and isinstance(active_model, FlowRegWrapper):
-                _, ctx_p, _ = active_model.forward_with_registers(
-                    inp_gpu, stop_at_l4=True, use_cache=False
+        if use_clean_multilingual_head:
+            with _disable_adapter_ctx(self.base_model):
+                gen_out = self.base_model.generate(
+                    **inp_gpu,
+                    do_sample=False,
+                    num_beams=1,
+                    max_new_tokens=int(max_new_tokens),
+                    pad_token_id=self.pad_token_id,
                 )
-                tnorm = float(ctx_p.get("transport_norm", 0.0))
-                l0_peaks = compute_l0_spatial_peak_ratios(ctx_p)
-                l0_peak = float(l0_peaks[0].item()) if (torch.is_tensor(l0_peaks) and l0_peaks.numel() > 0) else None
-            gen_out = active_model.generate(
-                **inp_gpu,
-                do_sample=False,
-                num_beams=1,
-                max_new_tokens=int(max_new_tokens),
-                pad_token_id=self.pad_token_id,
-            )
+        else:
+            with self._activate_slot(slot) as active_model:
+                if probe_flow_stats and isinstance(active_model, FlowRegWrapper):
+                    _, ctx_p, _ = active_model.forward_with_registers(
+                        inp_gpu, stop_at_l4=True, use_cache=False
+                    )
+                    tnorm = float(ctx_p.get("transport_norm", 0.0))
+                    l0_peaks = compute_l0_spatial_peak_ratios(ctx_p)
+                    l0_peak = float(l0_peaks[0].item()) if (torch.is_tensor(l0_peaks) and l0_peaks.numel() > 0) else None
+                gen_out = active_model.generate(
+                    **inp_gpu,
+                    do_sample=False,
+                    num_beams=1,
+                    max_new_tokens=int(max_new_tokens),
+                    pad_token_id=self.pad_token_id,
+                )
         seqs = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
         gen_ids = seqs[0, prompt_len:]
         text = self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
@@ -646,12 +709,10 @@ class FlowRegDemoEngine:
         has_ref = ref_path is not None
         if question is None and options is None:
             mode = "auto_suite"
-            open_key = f"{'ko' if str(lang).lower().startswith('ko') else 'en'}_{'with_ref' if has_ref else 'no_ref'}"
             specs = [
                 {"tag": "ad_direct", "question": DEFAULT_AD_QUESTION, "options": DEFAULT_AD_OPTIONS, "thinking": False},
                 {"tag": "ad_think", "question": DEFAULT_AD_QUESTION, "options": DEFAULT_AD_OPTIONS, "thinking": True},
                 {"tag": "dl_direct", "question": DEFAULT_DL_QUESTION, "options": DEFAULT_DL_OPTIONS, "thinking": False},
-                {"tag": "open_diag", "question": OPEN_DIAGNOSIS_PROMPTS[open_key], "options": None, "thinking": False},
             ]
         elif options is not None:
             mode = "custom_mcq"
@@ -677,10 +738,6 @@ class FlowRegDemoEngine:
                 ad_th = self.predict_mcq_thinking(
                     slot, inp_list[1], DEFAULT_AD_OPTIONS, query_size=q_size, max_new_tokens=min(128, max_new_tokens)
                 )
-                dl_dir = self.predict_mcq_direct(slot, inp_list[2], DEFAULT_DL_OPTIONS)
-                open_res = self.generate_freeform(
-                    slot, inp_list[3], max_new_tokens=max_new_tokens, probe_flow_stats=False
-                )
                 if float(ad_dir["margin"]) >= float(adaptive_margin):
                     final_ad_pred = ad_dir["pred"]
                     route_note = f"1-Token Direct accepted (margin {ad_dir['margin']:.2f} >= {adaptive_margin:.2f})"
@@ -692,6 +749,23 @@ class FlowRegDemoEngine:
                     )
                     route_note = f"Routed to <think> ({gate_tag})"
                 is_defective = (final_ad_pred == "B")
+                dl_dir = self.predict_mcq_direct(slot, inp_list[2], DEFAULT_DL_OPTIONS) if is_defective else None
+                diag_prompt = build_grounded_diagnosis_prompt(
+                    is_defective=is_defective,
+                    ad_direct=ad_dir,
+                    ad_thinking=ad_th,
+                    dl_direct=dl_dir,
+                    has_ref=has_ref,
+                    lang=lang,
+                )
+                diag_inp = bundle["encode_followup"](diag_prompt)
+                open_res = self.generate_freeform(
+                    slot,
+                    diag_inp,
+                    max_new_tokens=max_new_tokens,
+                    probe_flow_stats=False,
+                    use_clean_multilingual_head=True,
+                )
                 results_by_model[slot.key] = {
                     "label": slot.label,
                     "ckpt_dir": str(slot.ckpt_dir) if slot.ckpt_dir else None,
@@ -805,9 +879,12 @@ def format_demo_report(report):
                 else f"commitment={th['spatial_commitment']}"
             )
             lines.append(f"    2) 잠재 근거 (<think>): {th['rationale']}  (Answer: {th['pred']} | {box_str})")
-            lines.append(
-                f"    3) 3x3 영역 위치(DL) : {dl['pred']}. {dl['pred_text']} (conf={100.0 * dl['confidence']:.1f}%)"
-            )
+            if m_res["is_defective"] and isinstance(dl, dict):
+                lines.append(
+                    f"    3) 3x3 영역 위치(DL) : {dl['pred']}. {dl['pred_text']} (conf={100.0 * dl['confidence']:.1f}%)"
+                )
+            else:
+                lines.append("    3) 3x3 영역 위치(DL) : 해당 없음 (정상 판정)")
             lines.append(f"    4) 종합 소견        : {m_res['open_diagnosis']}")
         elif report["mode"] == "custom_mcq":
             d = m_res["direct"]
@@ -875,7 +952,7 @@ def render_demo_card_image(report, out_path):
         color = palette.get(m_key, (244, 114, 182))
         boxes_px = []
         if report["mode"] == "auto_suite":
-            boxes_px = m_res["ad_thinking"].get("boxes_px") or []
+            boxes_px = (m_res["ad_thinking"].get("boxes_px") or []) if m_res.get("is_defective") else []
             tn = m_res["ad_direct"].get("transport_norm")
             summary_rows.append(
                 (color, f"[{m_res['label']}] {m_res['verdict']} | P(Def)={100.0*m_res['ad_direct']['probs'].get('B', 0.0):.1f}% | dR={tn} | Box={boxes_px or 'none'}")

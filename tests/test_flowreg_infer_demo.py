@@ -150,6 +150,28 @@ class FlowRegInferDemoTests(unittest.TestCase):
         self.assertEqual(bx_none["commitment"], "none")
         self.assertEqual(bx_none["boxes_px"], [])
 
+        p_def_ko = fid.build_grounded_diagnosis_prompt(
+            is_defective=True,
+            ad_direct={"probs": {"A": 0.15, "B": 0.85}},
+            ad_thinking={"rationale": "horizontal linear scratch", "boxes_px": [[138, 648, 777, 673]]},
+            dl_direct={"pred_text": "In the center region."},
+            has_ref=True,
+            lang="ko",
+        )
+        self.assertIn("확정 판정: 불량", p_def_ko)
+        self.assertIn("[[138, 648, 777, 673]]", p_def_ko)
+        self.assertIn("horizontal linear scratch", p_def_ko)
+
+        p_norm_ko = fid.build_grounded_diagnosis_prompt(
+            is_defective=False,
+            ad_direct={"probs": {"A": 0.94, "B": 0.06}},
+            ad_thinking={"rationale": "Box: none. surface intact.", "boxes_px": []},
+            dl_direct=None,
+            has_ref=False,
+            lang="ko",
+        )
+        self.assertIn("확정 판정: 정상", p_norm_ko)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             miss_dir, miss_note = fid.resolve_flowreg_checkpoint(root / "not_started_yet" / "best_direct")
