@@ -1582,6 +1582,34 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertLess(fkl_post, fkl_pre)
         self.assertLess(kl_post, kl_pre)
 
+        # Mixed batch regression check: [active target group (C != D boundary), saturated anchor group, saturated non-anchor group]
+        # Ensures object-identity `id(g) in flow_active_ids` never triggers Python `dict.__eq__` on multi-element Tensor fields!
+        dc_boundary_mcq = {
+            "task": "Defect Classification",
+            "options": {"C": "Scratch", "D": "Crack"},
+            "answer": "D",
+        }
+        ro_mixed = fg.rollout_direct_groups_batched(
+            wrapper,
+            [
+                {"mcq": dc_boundary_mcq, "record": {"defective": True}, "is_anchor": False, "dir_inputs": inp_oa, "prior_offsets": None},
+                {"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True, "dir_inputs": inp_oa, "prior_offsets": None},
+                {"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": False, "dir_inputs": inp_oa, "prior_offsets": None},
+            ],
+            letter_ids, group_size=6, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.14, branch_steps=(0, 1),
+        )
+        self.assertFalse(ro_mixed[0]["is_flat"])
+        self.assertTrue(ro_mixed[1]["is_flat"])
+        self.assertTrue(ro_mixed[2]["is_flat"])
+        upd_mixed = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors={}, rollouts=ro_mixed,
+            optimizer=torch.optim.AdamW(flow_params, lr=1e-3), trainable_params=flow_params,
+            pad_token_id=0, args=args_kl, device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_mixed["updated"], 1)
+        self.assertEqual(upd_mixed["active_groups"], 1)
+        self.assertEqual(upd_mixed["anchor_kl_groups"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

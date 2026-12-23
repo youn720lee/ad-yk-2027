@@ -1503,9 +1503,10 @@ def update_bilevel_policy(
 
     if pathwise_flow:
         flow_active_groups = [g for g in active_groups if (id(g) in active_group_ids) or not g.get("is_flat_flow", False)]
+        flow_active_ids = {id(x) for x in flow_active_groups}
         kl_flow_groups = [
             g for g in rollouts
-            if g.get("sde_traj") and ((g in flow_active_groups) or g.get("is_anchor", False))
+            if bool(g.get("sde_traj")) and ((id(g) in flow_active_ids) or bool(g.get("is_anchor", False)))
         ]
         n_active_direct_grps = max(1, sum(1 for g in active_groups if g["kind"] == "direct" and id(g) in active_group_ids))
     else:
