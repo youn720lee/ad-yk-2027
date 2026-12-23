@@ -549,7 +549,11 @@ class FlowRegGRPOTests(unittest.TestCase):
         sat_logits[:, 20] = 0.0
         sc_sat = fg._score_direct_trajectory_group(sat_logits, [20, 21], gold_id=21, m_null=5.0)
         self.assertTrue(sc_sat["is_flat_flow"])
+        self.assertTrue(sc_sat["is_flat_tok"])
+        self.assertTrue(sc_sat["is_flat_pathwise"])
+        self.assertTrue(sc_sat["is_flat"])
         self.assertEqual(float(sc_sat["advantages_flow"].abs().max().item()), 0.0)
+        self.assertEqual(float(sc_sat["advantages"].abs().max().item()), 0.0)
 
         bnd_logits = torch.zeros(4, 30)
         bnd_logits[:, 21] = torch.tensor([0.6, -0.3, 0.9, -0.1])  # genuine boundary prompt
@@ -1188,12 +1192,22 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertTrue(p_casc.cascade_rl)
             self.assertTrue(p_casc.pathwise_flow)
             self.assertEqual(p_casc.steps, 120)
-            self.assertEqual(p_casc.eval_every, 33)
+            self.assertEqual(p_casc.eval_every, 32)
+            self.assertEqual(p_casc.val_max_images, 400)
+            self.assertEqual(p_casc.direct_prompts_per_step, 8)
+            self.assertEqual(p_casc.group_size_direct, 6)
+            self.assertEqual(p_casc.think_prompts_per_step, 0)
             self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.50)
-            self.assertAlmostEqual(p_casc.flow_lr, 1.5e-5)
-            self.assertAlmostEqual(p_casc.lora_lr, 1.2e-6)
-            self.assertAlmostEqual(p_casc.beta_flow, 0.45)
-            self.assertAlmostEqual(p_casc.beta_tok, 0.40)
+            self.assertAlmostEqual(p_casc.flow_lr, 1.2e-5)
+            self.assertAlmostEqual(p_casc.lora_lr, 0.0)
+            self.assertAlmostEqual(p_casc.beta_flow, 0.50)
+            self.assertAlmostEqual(p_casc.beta_tok, 0.55)
+            self.assertAlmostEqual(p_casc.alpha_cf, 0.30)
+            self.assertAlmostEqual(p_casc.latent_logical_prob, 0.0)
+            self.assertAlmostEqual(p_casc.null_verify_prob, 0.0)
+            self.assertAlmostEqual(p_casc.fp_penalty, 0.0)
+            self.assertAlmostEqual(p_casc.lambda_quiet, 0.0)
+            self.assertAlmostEqual(p_casc.lambda_box, 0.0)
             self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
             self.assertEqual(len(p_mrg.merge_ckpts), 2)
@@ -1378,6 +1392,195 @@ class FlowRegGRPOTests(unittest.TestCase):
             out_post, _, _ = wrapper.forward_with_registers(prepped_d[0]["dir_inputs"], use_cache=False, logits_to_keep=1)
             p_gold_post = float(torch.softmax(out_post.logits[0, -1, [20, 21, 22, 23]].float(), dim=0)[3].item())
         self.assertGreater(p_gold_post, p_gold_pre)
+
+    def test_pure_latent_cascaded_anchor_kl_v2_dc_filter_and_frozen_lora_save(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        import torch.nn.functional as F
+
+        # 1. Verify load_unseen_rl_rows strips legacy v2 rule-template DC/DD MCQs while preserving GT-mask AD/DL
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            for fn in ("u_mixed.png", "u_dc_only.png", "ref.png"):
+                (tp / fn).write_bytes(b"png")
+            pool_f = tp / "v2_train.jsonl"
+            rows_v2 = [
+                {
+                    "source": "Real-IAD",
+                    "image": str(tp / "u_mixed.png"),
+                    "ref": str(tp / "ref.png"),
+                    "defective": True,
+                    "mcqs": [
+                        {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "B"},
+                        {"task": "Defect Localization", "options": {"A": "Top", "B": "Center"}, "answer": "B"},
+                        {"task": "Defect Classification", "options": {"A": "Discoloration", "B": "Scratch"}, "answer": "B"},
+                        {"task": "Defect Description", "options": {"A": "Darker tint", "B": "Linear scratch"}, "answer": "B"},
+                    ],
+                },
+                {
+                    "source": "MPDD",
+                    "image": str(tp / "u_dc_only.png"),
+                    "ref": str(tp / "ref.png"),
+                    "defective": True,
+                    "mcqs": [
+                        {"task": "Defect Classification", "options": {"A": "Discoloration", "B": "Dent"}, "answer": "B"},
+                    ],
+                },
+            ]
+            pool_f.write_text("\n".join(json.dumps(r) for r in rows_v2), encoding="utf-8")
+            loaded_u = fg.load_unseen_rl_rows(pool_f, sft_train_rows=[], max_unseen=50, seed=17)
+            self.assertEqual(len(loaded_u), 1)
+            self.assertTrue(loaded_u[0]["is_unseen_gt_only"])
+            self.assertEqual(
+                [m["task"] for m in loaded_u[0]["mcqs"]],
+                ["Anomaly Detection", "Defect Localization"],
+            )
+
+            # Atomic frozen-LoRA checkpoint preservation
+            src_lora = tp / "stage1_lora"
+            src_lora.mkdir()
+            (src_lora / "adapter_config.json").write_text('{"r":16}', encoding="utf-8")
+            (src_lora / "adapter_model.safetensors").write_bytes(b"STAGE1_EXACT_LORA_BYTES")
+            mod_tmp = FlowRegModule(hidden_size=16, num_registers=4, layer_idx=1, mode="flow", flow_dim=8, num_blocks=1, num_heads=2)
+            out_ck = tp / "saved_casc" / "best_direct"
+            fg.save_grpo_checkpoint(out_ck, mod_tmp, base_model=None, frozen_lora_src_dir=src_lora)
+            self.assertTrue((out_ck / "flowreg_weights.pt").is_file())
+            self.assertEqual(
+                (out_ck / "lora_adapter" / "adapter_model.safetensors").read_bytes(),
+                b"STAGE1_EXACT_LORA_BYTES",
+            )
+
+        # 2. Verify Saturated Replay Anchor Active KL Preservation (stationary at Pi_ref, strictly restoring on drift!)
+        torch.manual_seed(31415)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5).eval()
+        mod = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.25)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.06)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.06)
+        mod.register_embeds.requires_grad_(False)
+
+        s_oa = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        grid_oa = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        inp_oa = {"input_ids": s_oa, "attention_mask": torch.ones_like(s_oa), "image_grid_thw": grid_oa}
+
+        # Align option 'A' (token 20) with the prompt's pre-head hidden state so OA saturates (`p_gold > 0.99`, `is_flat == True`)
+        # while retaining non-zero projections across all hidden dimensions so output-KL gradients propagate into Layer 4 & Layer 0!
+        with torch.no_grad():
+            h_probe = base.embed_tokens(s_oa)
+            for lyr in base.decoder_layers:
+                h_probe = lyr(h_probe, attention_mask=torch.ones_like(s_oa))
+            h_dir = F.normalize(h_probe[0, -1].float(), dim=0)
+            base.lm_head.weight.normal_(0.0, 0.45)
+            base.lm_head.weight[20].copy_(0.75 * h_dir)
+            base.lm_head.weight[21].copy_(-0.15 * h_dir)
+        for p in base.parameters():
+            p.requires_grad_(False)
+
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+        oa_mcq = {"task": "Object Analysis", "options": {"A": "Breakfast tray", "B": "Wrench"}, "answer": "A"}
+
+        # Non-anchor saturated item (`is_anchor=False`, `is_flat=True`) -> skipped (`updated == 0`)
+        ro_non_anchor = fg.rollout_direct_groups_batched(
+            wrapper,
+            [{"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": False, "dir_inputs": inp_oa, "prior_offsets": None}],
+            letter_ids, group_size=6, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.11, branch_steps=(0, 1),
+        )
+        self.assertTrue(ro_non_anchor[0]["is_flat"])
+        self.assertFalse(ro_non_anchor[0]["is_anchor"])
+        flow_params = [p for p in mod.parameters() if p.requires_grad]
+        args_kl = SimpleNamespace(
+            ppo_epochs=2, clip_eps=0.20, beta_flow=0.50, beta_tok=0.55, token_micro_batch=8, pathwise_flow=True
+        )
+        upd_skip = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors={}, rollouts=ro_non_anchor,
+            optimizer=torch.optim.AdamW(flow_params, lr=2e-3), trainable_params=flow_params,
+            pad_token_id=0, args=args_kl, device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_skip["updated"], 0)
+
+        # Replay anchor saturated item (`is_anchor=True`, `is_flat=True`) at `mod == ref_mod`: exact 0 KL & 0 grad!
+        ro_anchor_eq = fg.rollout_direct_groups_batched(
+            wrapper,
+            [{"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True, "dir_inputs": inp_oa, "prior_offsets": None}],
+            letter_ids, group_size=6, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.11, branch_steps=(0, 1),
+        )
+        self.assertTrue(ro_anchor_eq[0]["is_flat"])
+        self.assertTrue(ro_anchor_eq[0]["is_anchor"])
+        upd_eq = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors={}, rollouts=ro_anchor_eq,
+            optimizer=torch.optim.AdamW(flow_params, lr=2e-3), trainable_params=flow_params,
+            pad_token_id=0, args=args_kl, device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_eq["updated"], 1)
+        self.assertEqual(upd_eq["anchor_kl_groups"], 1)
+        self.assertLess(upd_eq["flow_kl"], 1e-10)
+        self.assertLess(upd_eq["tok_kl"], 1e-10)
+        self.assertLess(upd_eq["grad_norm"], 1e-6)
+
+        # Perturb live `mod` away from `ref_mod` and verify saturated replay anchor actively restores BOTH manifold & output KL!
+        with torch.no_grad():
+            mod.velocity_net.out_proj.weight.add_(0.45 * torch.randn_like(mod.velocity_net.out_proj.weight))
+            mod.velocity_net.l0_compare.out_proj.weight.add_(0.35 * torch.randn_like(mod.velocity_net.l0_compare.out_proj.weight))
+        base_head_snap = base.lm_head.weight.detach().clone()
+
+        def _eval_drift(sde_traj_ref, l4_ref):
+            with torch.no_grad():
+                _, f_kl_t = mod.velocity_net.evaluate_sde_logprob(
+                    sde_traj_ref,
+                    h_vis=l4_ref["h_vis"],
+                    vis_roles=l4_ref["vis_roles"],
+                    vis_mask=l4_ref["vis_mask"],
+                    q_summary=l4_ref["q_summary"],
+                    h_vis_l0=l4_ref["h_vis_l0"],
+                    span_grids=l4_ref["span_grids"],
+                    q_tokens=l4_ref["q_tokens"],
+                    q_mask=l4_ref["q_mask"],
+                    steps=2,
+                    solver="euler",
+                    ref_velocity_net=ref_mod.velocity_net,
+                )
+                ref_w = FlowRegWrapper(base, ref_mod).eval()
+                o_ref, _, _ = ref_w.forward_with_registers(inp_oa, use_cache=False, logits_to_keep=1)
+                o_cur, _, _ = wrapper.forward_with_registers(inp_oa, use_cache=False, logits_to_keep=1)
+                lp_ref = F.log_softmax(o_ref.logits[0, -1].float(), dim=-1)
+                lp_cur = F.log_softmax(o_cur.logits[0, -1].float(), dim=-1)
+                out_kl = float(F.kl_div(lp_cur, lp_ref, reduction="sum", log_target=True).item())
+            return float(f_kl_t.mean().item()), out_kl
+
+        ro_anchor_drift = fg.rollout_direct_groups_batched(
+            wrapper,
+            [{"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True, "dir_inputs": inp_oa, "prior_offsets": None}],
+            letter_ids, group_size=6, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.11, branch_steps=(0, 1),
+        )
+        self.assertTrue(ro_anchor_drift[0]["is_flat"])
+        fkl_pre, kl_pre = _eval_drift(ro_anchor_drift[0]["sde_traj"], ro_anchor_drift[0]["l4_context"])
+        self.assertGreater(fkl_pre, 1e-3)
+        self.assertGreater(kl_pre, 1e-6)
+
+        upd_restore = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors={}, rollouts=ro_anchor_drift,
+            optimizer=torch.optim.AdamW(flow_params, lr=2e-3), trainable_params=flow_params,
+            pad_token_id=0, args=args_kl, device=torch.device("cpu"),
+        )
+        fkl_post, kl_post = _eval_drift(ro_anchor_drift[0]["sde_traj"], ro_anchor_drift[0]["l4_context"])
+        self.assertEqual(upd_restore["updated"], 1)
+        self.assertGreater(upd_restore["flow_kl"], 0.0)
+        self.assertGreater(upd_restore["tok_kl"], 0.0)
+        self.assertTrue(torch.equal(base.lm_head.weight, base_head_snap))
+        self.assertLess(fkl_post, fkl_pre)
+        self.assertLess(kl_post, kl_pre)
 
 
 if __name__ == "__main__":

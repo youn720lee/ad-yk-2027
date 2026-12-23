@@ -66,7 +66,8 @@ from flowreg_model import (
 
 DEFAULT_BASE_MODEL = Path("models/Qwen3-VL-8B-Instruct")
 DEFAULT_FLOWREG_CKPT = Path("runs/flowreg-v3/flow-L4-K24-GroundedFlow-LoRA16/best_direct")
-DEFAULT_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO/best_direct")
+DEFAULT_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-v2/best_direct")
+LEGACY_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO/best_direct")
 DEFAULT_MMAD_IMAGES = Path("data/mmad")
 DEFAULT_MMAD_JSON = Path("data/mmad/mmad.json")
 
@@ -412,6 +413,15 @@ class FlowRegDemoEngine:
         base_dir = Path(base_dir).resolve()
         flow_dir, flow_note = resolve_flowreg_checkpoint(flowreg_ckpt)
         casc_dir, casc_note = resolve_flowreg_checkpoint(cascaded_ckpt)
+        if (
+            casc_dir is None
+            and not strict_ckpts
+            and cascaded_ckpt is not None
+            and str(cascaded_ckpt) == str(DEFAULT_CASCADED_CKPT)
+        ):
+            leg_dir, leg_note = resolve_flowreg_checkpoint(LEGACY_CASCADED_CKPT)
+            if leg_dir is not None:
+                casc_dir, casc_note = leg_dir, f"v1:{leg_note}"
 
         if strict_ckpts:
             if flowreg_ckpt is not None and flow_dir is None:
