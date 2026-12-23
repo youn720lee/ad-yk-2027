@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 
 import numpy as np
+import sys
 
 
 TASKS = (
@@ -46,6 +47,32 @@ def category_of(image_rel):
     return parts[1] if len(parts) > 1 else "unknown"
 
 
+def load_db_settings(db_path):
+    """Read optional provenance `settings` JSON from an evaluation SQLite DB."""
+    p = Path(db_path)
+    if not p.is_file():
+        return {}
+    uri = f"{p.resolve().as_uri()}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=15.0)
+    except sqlite3.OperationalError:
+        con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=15.0)
+    try:
+        has_tbl = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+        ).fetchone()
+        if not has_tbl:
+            return {}
+        rows = con.execute("SELECT value FROM settings").fetchall()
+        if not rows:
+            return {}
+        return json.loads(rows[0][0])
+    except Exception:
+        return {}
+    finally:
+        con.close()
+
+
 def load_answers(db_path):
     p = Path(db_path)
     if not p.is_file():
@@ -66,14 +93,15 @@ def load_answers(db_path):
     except sqlite3.OperationalError:
         con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=15.0)
     rows = con.execute(
-        "SELECT image, idx, task, gold, pred, raw FROM answers ORDER BY image, idx"
+        "SELECT image, idx, ref, task, gold, pred, raw FROM answers ORDER BY image, idx"
     ).fetchall()
     con.close()
     out = {}
-    for img, idx, task, gold, pred, raw in rows:
+    for img, idx, ref, task, gold, pred, raw in rows:
         out[(img, int(idx))] = {
             "image": img,
             "idx": int(idx),
+            "ref": str(ref or ""),
             "raw_task": task,
             "task": canonical_task(task),
             "source": canonical_source(img),
@@ -85,6 +113,45 @@ def load_answers(db_path):
             "correct": int(pred == gold),
         }
     return out
+
+
+def audit_protocol_parity(label_a, rec_a, label_b, rec_b, cfg_a=None, cfg_b=None, strict=False):
+    """Verify normal-reference image parity (`ref` column) and `max_pixels`/`template` parity between two runs."""
+    cfg_a = cfg_a or {}
+    cfg_b = cfg_b or {}
+    common = sorted(rec_a.keys() & rec_b.keys())
+    n_tot = len(common)
+    same_ref = sum(rec_a[k].get("ref", "") == rec_b[k].get("ref", "") for k in common)
+    ref_ok = (same_ref == n_tot)
+
+    mp_a, mp_b = cfg_a.get("max_pixels"), cfg_b.get("max_pixels")
+    mp_mismatch = (mp_a is not None and mp_b is not None and int(mp_a) != int(mp_b))
+    tmpl_a = cfg_a.get("template", "unknown")
+    tmpl_b = cfg_b.get("template", "unknown")
+    is_matched = ref_ok and (not mp_mismatch)
+
+    desc_a = f"template={tmpl_a}, max_pixels={mp_a if mp_a is not None else 'unknown'}"
+    desc_b = f"template={tmpl_b}, max_pixels={mp_b if mp_b is not None else 'unknown'}"
+    pct = 100.0 * same_ref / max(1, n_tot)
+    if is_matched:
+        msg = (
+            f"Protocol Parity : MATCHED (identical reference images on {same_ref:,}/{n_tot:,} QAs [100.00%] | "
+            f"{label_a}: {desc_a} | {label_b}: {desc_b})"
+        )
+    else:
+        msg = (
+            f"[PROTOCOL MISMATCH WARNING] Reference images match on only {same_ref:,}/{n_tot:,} QAs ({pct:.2f}%)! "
+            f"{label_a}({desc_a}) vs {label_b}({desc_b}). "
+            f"Evaluate both models with identical --template and --max-pixels for pure model delta."
+        )
+    if strict and not is_matched:
+        raise SystemExit(msg)
+    return {
+        "matched": is_matched,
+        "same_ref": same_ref,
+        "total": n_tot,
+        "message": msg,
+    }
 
 
 def mcnemar_exact_p(n10, n01):
@@ -221,7 +288,8 @@ def bootstrap_paired_ci(rec_a, rec_b, n_boot=3000, seed=20271215):
     return task_ci, src_ci
 
 
-def print_paired_block(label_a, rec_a, label_b, rec_b, n_boot=3000):
+def print_paired_block(label_a, rec_a, label_b, rec_b, n_boot=3000, cfg_a=None, cfg_b=None, strict_protocol=False):
+    parity = audit_protocol_parity(label_a, rec_a, label_b, rec_b, cfg_a=cfg_a, cfg_b=cfg_b, strict=strict_protocol)
     mat_a = compute_mmad_matrix(rec_a)
     mat_b = compute_mmad_matrix(rec_b)
     task_ci, src_ci = bootstrap_paired_ci(rec_a, rec_b, n_boot=n_boot)
@@ -232,7 +300,8 @@ def print_paired_block(label_a, rec_a, label_b, rec_b, n_boot=3000):
     n01_all = sum(rec_a[k]["correct"] == 0 and rec_b[k]["correct"] == 1 for k in keys)
     p_all = mcnemar_exact_p(n10_all, n01_all)
 
-    print(f"\n=== Paired Comparison: {label_a} - {label_b} (N={len(keys):,}, B={n_boot}) ===")
+    print(f"\n=== Paired Comparison: {label_a} - {label_b} (N={len(keys):,}, B={n_boot} image-cluster bootstrap) ===")
+    print(parity["message"])
     print(
         f"Overall flips: only_{label_a}={n10_all}, only_{label_b}={n01_all}, "
         f"net={n10_all - n01_all:+d}, McNemar p={p_all:.3e} | pred differs on {100.0 * diff_all / len(keys):.2f}%"
@@ -444,8 +513,21 @@ def main():
     parser.add_argument("--boot", type=int, default=3000)
     parser.add_argument("--partial", "--allow-partial", dest="partial", action="store_true",
                         help="Inspect an in-progress or subset evaluation DB safely (auto-enabled if incomplete)")
+    parser.add_argument("--strict-protocol", action="store_true", default=False,
+                        help="Fail with non-zero exit code if normal reference paths or max_pixels differ between compared DBs")
     args = parser.parse_args()
+    explicit_cli = {a.split("=")[0] for a in sys.argv[1:] if a.startswith("--")}
 
+    cfg_flow = load_db_settings(args.flowreg)
+    if "--baseline" not in explicit_cli:
+        flow_tmpl = cfg_flow.get("template")
+        flow_mp = int(cfg_flow.get("max_pixels") or 0)
+        if flow_tmpl in ("random", "similar") and flow_mp == 1003520:
+            matched_cand = Path(f"runs/flowreg-v3/mmad/baseline-qwen3vl8b-1mp-{flow_tmpl}/answers.sqlite")
+            if matched_cand.is_file():
+                args.baseline = matched_cand
+
+    cfg_base = load_db_settings(args.baseline)
     rec_base = load_answers(args.baseline)
     rec_flow = load_answers(args.flowreg)
     mmad_data = json.loads(args.mmad_json.read_text(encoding="utf-8")) if args.mmad_json.is_file() else None
@@ -455,21 +537,39 @@ def main():
         common = rec_flow.keys() & rec_base.keys()
         sub_base = {k: rec_base[k] for k in common}
         sub_flow = {k: rec_flow[k] for k in common}
+        parity_p = audit_protocol_parity(
+            "FlowReg", sub_flow, "Baseline", sub_base, cfg_a=cfg_flow, cfg_b=cfg_base, strict=args.strict_protocol
+        )
+        print(parity_p["message"])
         print_partial_block("FlowReg", sub_flow, "Baseline", sub_base, total_expected=len(rec_base))
         if args.sft and args.sft.is_file():
+            cfg_sft = load_db_settings(args.sft)
             rec_sft = load_answers(args.sft)
             c_sft = rec_flow.keys() & rec_sft.keys()
             if c_sft:
+                par_s = audit_protocol_parity(
+                    "FlowReg", {k: rec_flow[k] for k in c_sft},
+                    "SFT", {k: rec_sft[k] for k in c_sft},
+                    cfg_a=cfg_flow, cfg_b=cfg_sft, strict=args.strict_protocol,
+                )
+                print(par_s["message"])
                 print_partial_block("FlowReg", {k: rec_flow[k] for k in c_sft}, "SFT", {k: rec_sft[k] for k in c_sft}, total_expected=len(rec_sft))
         print_ad_balance(sub_flow, sub_base)
         print_task_forensics(sub_flow, sub_base, mmad_data, "Defect Classification", top_k=8, show_examples=4)
         print_task_forensics(sub_flow, sub_base, mmad_data, "Object Analysis", top_k=6, show_examples=4)
         return
 
-    print_paired_block("FlowReg", rec_flow, "Baseline", rec_base, n_boot=args.boot)
+    print_paired_block(
+        "FlowReg", rec_flow, "Baseline", rec_base,
+        n_boot=args.boot, cfg_a=cfg_flow, cfg_b=cfg_base, strict_protocol=args.strict_protocol,
+    )
     if args.sft and args.sft.is_file():
+        cfg_sft = load_db_settings(args.sft)
         rec_sft = load_answers(args.sft)
-        print_paired_block("FlowReg", rec_flow, "SFT", rec_sft, n_boot=args.boot)
+        print_paired_block(
+            "FlowReg", rec_flow, "SFT", rec_sft,
+            n_boot=args.boot, cfg_a=cfg_flow, cfg_b=cfg_sft, strict_protocol=args.strict_protocol,
+        )
 
     print_ad_balance(rec_flow, rec_base)
     print_letter_bias(rec_flow, rec_base)

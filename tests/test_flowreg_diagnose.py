@@ -72,6 +72,34 @@ class FlowRegDiagnoseTests(unittest.TestCase):
             diag.print_partial_block("FlowReg", sub_f, "Baseline", sub_b, total_expected=len(rb))
             diag.print_ad_balance(sub_f, sub_b)
 
+            # Verify protocol parity audit passes on identical refs and warns/fails on mismatched refs (similar vs random)
+            par_ok = diag.audit_protocol_parity(
+                "FlowReg", rf, "Baseline", rb,
+                cfg_a={"template": "random", "max_pixels": 1003520},
+                cfg_b={"template": "random", "max_pixels": 1003520},
+                strict=True,
+            )
+            self.assertTrue(par_ok["matched"])
+            self.assertEqual(par_ok["same_ref"], len(rf))
+
+            rf_diff_ref = {k: dict(v, ref="other_similar_ref.png") for k, v in rf.items()}
+            par_bad = diag.audit_protocol_parity(
+                "FlowReg", rf_diff_ref, "Baseline", rb,
+                cfg_a={"template": "similar", "max_pixels": 1003520},
+                cfg_b={"template": "random", "max_pixels": 0},
+                strict=False,
+            )
+            self.assertFalse(par_bad["matched"])
+            self.assertEqual(par_bad["same_ref"], 0)
+            self.assertIn("PROTOCOL MISMATCH WARNING", par_bad["message"])
+            with self.assertRaises(SystemExit):
+                diag.audit_protocol_parity(
+                    "FlowReg", rf_diff_ref, "Baseline", rb,
+                    cfg_a={"template": "similar", "max_pixels": 1003520},
+                    cfg_b={"template": "random", "max_pixels": 0},
+                    strict=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

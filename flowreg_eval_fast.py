@@ -1487,12 +1487,32 @@ def run_eval(args):
     table, df_scored = compute_scores_table(df)
     df_scored.to_json(out_dir / "predictions.jsonl", orient="records", lines=True, force_ascii=False)
     table.to_csv(out_dir / "scores.csv", float_format="%.6f")
+    macro7_val = float(table.at["Average", "Average"])
+    micro_val = float(100.0 * df_scored.correct.mean())
+    inv_cnt = int(df_scored.pred.eq("").sum())
+    receipt = {
+        "completed_images": int(df["image"].nunique()),
+        "completed_qas": int(len(df_scored)),
+        "macro7_avg": round(macro7_val, 6),
+        "micro_acc": round(micro_val, 6),
+        "invalid_count": inv_cnt,
+        "template": str(args.template),
+        "max_pixels": int(args.max_pixels),
+        "thinking": bool(args.thinking),
+        "annotation_sha256": digest,
+        "mode": model_info["mode"],
+        "flowreg_path": model_info.get("flowreg_path"),
+        "flowreg_weights_sha256": model_info.get("flowreg_weights_sha256"),
+    }
+    (out_dir / "evaluation_receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     print("\n" + table.round(2).to_string(), flush=True)
-    print(f"MMAD Average: {table.at['Average', 'Average']:.2f}%", flush=True)
+    print(f"MMAD Average: {macro7_val:.2f}%", flush=True)
     print(
-        f"Micro: {100.0 * df_scored.correct.mean():.2f}% | "
-        f"invalid: {int(df_scored.pred.eq('').sum())} | N: {len(df_scored)}",
+        f"Micro: {micro_val:.2f}% | "
+        f"invalid: {inv_cnt} | N: {len(df_scored)}",
         flush=True,
     )
 
