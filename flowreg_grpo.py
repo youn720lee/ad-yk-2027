@@ -47,7 +47,11 @@ import torch
 import torch.nn.functional as F
 
 from evaluate_adapter import file_hash
-from flowreg_eval_fast import collate_left_padded, parse_thinking_prediction
+from flowreg_eval_fast import (
+    collate_left_padded,
+    parse_thinking_prediction,
+    resolve_space_option_letter_ids,
+)
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
@@ -234,7 +238,75 @@ def compute_box_grounding_score(raw_text, record, task):
     loc = str(record.get("location") or "").strip().lower()
     if loc and kind != "none" and loc in str(raw_text or "").lower():
         return 0.75
+    if kind == "box":
+        return 0.35
     return 0.0
+
+
+def find_think_decision_token_index(
+    comp_1d,
+    pred_letter="",
+    letter_ids=None,
+    space_letter_ids=None,
+    eos_token_id=None,
+    tail_window=8,
+):
+    """Locate the terminal `'Answer: X'` option token index inside a 1D generated `<think>` completion."""
+    if not torch.is_tensor(comp_1d) or int(comp_1d.numel()) < 2:
+        return None
+    pred_u = str(pred_letter or "").strip().upper()
+    if not pred_u:
+        return None
+    cand_ids = set()
+    for mapping in (space_letter_ids, letter_ids):
+        if isinstance(mapping, dict) and pred_u in mapping:
+            cand_ids.add(int(mapping[pred_u]))
+    if not cand_ids:
+        return None
+    toks = comp_1d.tolist()
+    end_pos = len(toks) - 1
+    if eos_token_id is not None and end_pos >= 1 and int(toks[end_pos]) == int(eos_token_id):
+        end_pos -= 1
+    low_pos = max(0, end_pos - max(1, int(tail_window)) + 1)
+    for idx in range(end_pos, low_pos - 1, -1):
+        if int(toks[idx]) in cand_ids:
+            return int(idx)
+    return None
+
+
+def compute_think_token_weights(
+    comp_1d,
+    pred_letter="",
+    letter_ids=None,
+    space_letter_ids=None,
+    eos_token_id=None,
+    ans_weight=0.55,
+):
+    """Build an exact convex token-weight vector (`sum == 1.0`) decoupling `<think>` rationale from `Answer: X`.
+
+    Eliminates 1/L (~2.2%) terminal decision credit dilution in `<think>` sequences while matching
+    surrogate and token-KL weights at every token position so the analytical KL temperature stays
+    invariant (`pi*(y_t) \\propto pi_ref(y_t) * exp(A / beta_tok)` for all t).
+    """
+    n_tok = int(comp_1d.numel()) if torch.is_tensor(comp_1d) else 0
+    if n_tok <= 0:
+        return torch.zeros((0,), dtype=torch.float32)
+    if n_tok == 1 or float(ans_weight) <= 0.0:
+        return torch.full((n_tok,), 1.0 / float(n_tok), dtype=torch.float32)
+    t_ans = find_think_decision_token_index(
+        comp_1d,
+        pred_letter=pred_letter,
+        letter_ids=letter_ids,
+        space_letter_ids=space_letter_ids,
+        eos_token_id=eos_token_id,
+    )
+    if t_ans is None:
+        return torch.full((n_tok,), 1.0 / float(n_tok), dtype=torch.float32)
+    a_w = min(0.90, max(0.0, float(ans_weight)))
+    rem_w = (1.0 - a_w) / float(n_tok - 1)
+    weights = torch.full((n_tok,), rem_w, dtype=torch.float32)
+    weights[int(t_ans)] = a_w
+    return weights
 
 
 def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=0.0):
@@ -588,10 +660,14 @@ def rollout_think_groups_batched(
     lambda_box=0.0,
     fp_penalty=0.0,
     lambda_quiet=0.0,
+    space_letter_ids=None,
+    think_ans_weight=0.55,
 ):
     """Batched multi-prompt `<think>` rollout: runs M*G autoregressive sequences in ONE B300 generate() call."""
     if not prepared_think_prompts:
         return []
+    if space_letter_ids is None and hasattr(processor, "tokenizer"):
+        space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer)
     if len(prepared_think_prompts) == 1:
         p0 = prepared_think_prompts[0]
         d_gpu = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in p0["dir_inputs"].items()}
@@ -606,6 +682,8 @@ def rollout_think_groups_batched(
                 record=p0.get("record"), lambda_box=lambda_box,
                 fp_penalty=fp_penalty, lambda_quiet=lambda_quiet,
                 is_anchor=bool(p0.get("is_anchor", False)),
+                space_letter_ids=space_letter_ids,
+                think_ans_weight=think_ans_weight,
             )
         ]
 
@@ -721,16 +799,27 @@ def rollout_think_groups_batched(
         base_idx = i * g_sz
         mcq = meta["mcq"]
         opts = mcq["options"]
-        rewards, comp_tensors, correct_flags, fmt_flags, cf_gains, box_scores = [], [], [], [], [], []
+        rewards, comp_tensors, tok_weight_tensors, correct_flags, fmt_flags, cf_gains, box_scores = [], [], [], [], [], [], []
         gen_tok_count = 0
         for g in range(g_sz):
             flat_idx = base_idx + g
             c_1d = trimmed_comps[flat_idx]
-            comp_tensors.append(c_1d.detach().cpu().clone())
+            c_cpu = c_1d.detach().cpu().clone()
+            comp_tensors.append(c_cpu)
             gen_tok_count += int(c_1d.numel())
 
             raw_txt = decoded_all[flat_idx]
             pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
+            tok_weight_tensors.append(
+                compute_think_token_weights(
+                    c_cpu,
+                    pred_letter=pred_letter,
+                    letter_ids=letter_ids,
+                    space_letter_ids=space_letter_ids,
+                    eos_token_id=eos_token_id,
+                    ans_weight=think_ans_weight,
+                )
+            )
             is_ok = (pred_letter == meta["gold_letter"])
             fmt_ok = check_clean_thinking_format(raw_txt)
             rec_meta = meta.get("record")
@@ -771,6 +860,7 @@ def rollout_think_groups_batched(
             "old_flow_logp": meta["old_flow_logp"].detach(),
             "r1_group": meta["r1_group"].detach(),
             "completions_cpu": comp_tensors,
+            "token_weights_cpu": tok_weight_tensors,
             "think_inp_cpu": meta["think_inp_cpu"],
             "rewards": rewards,
             "advantages": advantages.to(device),
@@ -1205,8 +1295,12 @@ def rollout_think_group(
     fp_penalty=0.0,
     lambda_quiet=0.0,
     is_anchor=False,
+    space_letter_ids=None,
+    think_ans_weight=0.55,
 ):
     """Roll out G coupled (Flow-SDE register + `<think>` token sequence) trajectories."""
+    if space_letter_ids is None and hasattr(processor, "tokenizer"):
+        space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer)
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
     cfg = wrapper.flowreg.config
@@ -1300,6 +1394,7 @@ def rollout_think_group(
 
     rewards = []
     comp_tensors = []
+    tok_weight_tensors = []
     correct_flags = []
     fmt_flags = []
     cf_gains = []
@@ -1307,11 +1402,22 @@ def rollout_think_group(
     gen_tok_count = 0
     for g in range(int(group_size)):
         comp_1d = trim_generated_completion(raw_comps[g], pad_token_id, eos_token_id)
-        comp_tensors.append(comp_1d.detach().cpu().clone())
+        c_cpu = comp_1d.detach().cpu().clone()
+        comp_tensors.append(c_cpu)
         gen_tok_count += int(comp_1d.numel())
 
         raw_txt = decoded[g]
         pred_letter, _ = parse_thinking_prediction(raw_txt, opts)
+        tok_weight_tensors.append(
+            compute_think_token_weights(
+                c_cpu,
+                pred_letter=pred_letter,
+                letter_ids=letter_ids,
+                space_letter_ids=space_letter_ids,
+                eos_token_id=eos_token_id,
+                ans_weight=think_ans_weight,
+            )
+        )
         is_ok = (pred_letter == gold_letter)
         fmt_ok = check_clean_thinking_format(raw_txt)
         is_def_rec = bool(record["defective"]) if (isinstance(record, dict) and "defective" in record) else None
@@ -1349,6 +1455,7 @@ def rollout_think_group(
         "old_flow_logp": old_flow_logp.detach(),
         "r1_group": r1_group.detach(),
         "completions_cpu": comp_tensors,
+        "token_weights_cpu": tok_weight_tensors,
         "think_inp_cpu": {k: (v.cpu() if torch.is_tensor(v) else v) for k, v in think_inp_gpu.items()},
         "rewards": rewards,
         "advantages": advantages.to(dir_logits_g.device),
@@ -1394,7 +1501,7 @@ def update_bilevel_policy(
         r for r in rollouts if r.get("is_anchor", False) and r["is_flat"]
     ]
     has_anchor_kl_drive = bool(
-        pathwise_flow and anchor_groups_flat and (beta_flow > 0.0 or beta_tok > 0.0)
+        (pathwise_flow or train_tok_policy) and anchor_groups_flat and (beta_flow > 0.0 or beta_tok > 0.0)
     )
     if not active_groups and not has_anchor_kl_drive:
         return {
@@ -1463,43 +1570,73 @@ def update_bilevel_policy(
                             "adv": adv_val,
                         })
             else:
+                tok_w_list = grp.get("token_weights_cpu")
                 for g in range(int(adv_vec.numel())):
                     adv_val = float(adv_vec[g].item())
                     if abs(adv_val) <= 1e-7:
                         continue
                     active_group_ids.add(id(grp))
+                    c_1d_g = grp["completions_cpu"][g]
+                    w_1d_g = (
+                        tok_w_list[g]
+                        if (isinstance(tok_w_list, list) and g < len(tok_w_list) and torch.is_tensor(tok_w_list[g]))
+                        else torch.full((max(1, int(c_1d_g.numel())),), 1.0 / float(max(1, int(c_1d_g.numel()))), dtype=torch.float32)
+                    )
                     think_samples.append({
                         "prompt_inputs": grp["think_inp_cpu"],
                         "grp": grp,
                         "g_idx": g,
-                        "comp_1d": grp["completions_cpu"][g],
+                        "comp_1d": c_1d_g,
+                        "tok_w": w_1d_g,
                         "r1": r1_grp[g : g + 1],
+                        "kl_only": False,
+                        "kl_weight": 1.0,
                         "adv": adv_val,
                     })
 
         # Active KL Manifold Preservation on Saturated Replay Anchor Prompts (`OA / OC / DA / DD`):
-        # Even when p_gold >= 0.92 (zero reward advantage), evaluate the antithetic pair (+eps_0, -eps_0)
-        # with group-equivalent KL weight so non-target task representations cannot drift off Pi_ref!
-        if pathwise_flow and beta_tok > 0.0:
+        # Even when p_gold >= 0.92 or all <think> rollouts tie (zero reward advantage), evaluate the
+        # antithetic pair (+eps_0, -eps_0) with group-equivalent KL weight so BOTH Direct AND <think>
+        # non-target task representations cannot drift off Pi_ref!
+        if (pathwise_flow or train_tok_policy) and beta_tok > 0.0:
             for grp in anchor_groups_flat:
-                if grp.get("kind") != "direct":
-                    continue
                 r1_grp = grp["r1_group"]
                 g_tot = int(r1_grp.shape[0])
                 if g_tot <= 0:
                     continue
                 anchor_g_idxs = [0, g_tot // 2] if g_tot >= 2 else [0]
                 kl_w = float(g_tot) / float(len(anchor_g_idxs))
-                for g_idx in anchor_g_idxs:
-                    direct_samples.append({
-                        "inputs": grp["direct_inp_cpu"],
-                        "grp": grp,
-                        "g_idx": int(g_idx),
-                        "r1": r1_grp[g_idx : g_idx + 1],
-                        "all_opt": False,
-                        "kl_only": True,
-                        "kl_weight": kl_w,
-                    })
+                if grp.get("kind") == "direct":
+                    for g_idx in anchor_g_idxs:
+                        direct_samples.append({
+                            "inputs": grp["direct_inp_cpu"],
+                            "grp": grp,
+                            "g_idx": int(g_idx),
+                            "r1": r1_grp[g_idx : g_idx + 1],
+                            "all_opt": False,
+                            "kl_only": True,
+                            "kl_weight": kl_w,
+                        })
+                elif grp.get("kind") == "think":
+                    tok_w_list = grp.get("token_weights_cpu")
+                    for g_idx in anchor_g_idxs:
+                        c_1d_g = grp["completions_cpu"][int(g_idx)]
+                        w_1d_g = (
+                            tok_w_list[int(g_idx)]
+                            if (isinstance(tok_w_list, list) and int(g_idx) < len(tok_w_list) and torch.is_tensor(tok_w_list[int(g_idx)]))
+                            else torch.full((max(1, int(c_1d_g.numel())),), 1.0 / float(max(1, int(c_1d_g.numel()))), dtype=torch.float32)
+                        )
+                        think_samples.append({
+                            "prompt_inputs": grp["think_inp_cpu"],
+                            "grp": grp,
+                            "g_idx": int(g_idx),
+                            "comp_1d": c_1d_g,
+                            "tok_w": w_1d_g,
+                            "r1": r1_grp[g_idx : g_idx + 1],
+                            "kl_only": True,
+                            "kl_weight": kl_w,
+                            "adv": 0.0,
+                        })
 
     if pathwise_flow:
         flow_active_groups = [g for g in active_groups if (id(g) in active_group_ids) or not g.get("is_flat_flow", False)]
@@ -1508,16 +1645,19 @@ def update_bilevel_policy(
             g for g in rollouts
             if bool(g.get("sde_traj")) and ((id(g) in flow_active_ids) or bool(g.get("is_anchor", False)))
         ]
-        n_active_direct_grps = max(1, sum(1 for g in active_groups if g["kind"] == "direct" and id(g) in active_group_ids))
+        n_active_direct_grps_raw = sum(1 for g in active_groups if g["kind"] == "direct" and id(g) in active_group_ids)
     else:
         flow_active_groups = [g for g in active_groups if not g.get("is_flat_flow", False)]
         kl_flow_groups = flow_active_groups
-        n_active_direct_grps = 1
+        n_active_direct_grps_raw = 0
     n_reward_direct = sum(1 for it in direct_samples if not it.get("kl_only", False))
-    total_active_trajs = max(1, n_reward_direct + len(think_samples))
+    n_reward_think = sum(1 for it in think_samples if not it.get("kl_only", False))
+    reward_norm_denom = float(max(1, n_active_direct_grps_raw + n_reward_think))
+    total_active_trajs = max(1, n_reward_direct + n_reward_think)
     total_kl_weight = max(
         1.0,
-        sum(float(it.get("kl_weight", 1.0)) for it in direct_samples) + float(len(think_samples)),
+        sum(float(it.get("kl_weight", 1.0)) for it in direct_samples)
+        + sum(float(it.get("kl_weight", 1.0)) for it in think_samples),
     )
     if not kl_flow_groups and not direct_samples and not think_samples:
         return {
@@ -1677,8 +1817,8 @@ def update_bilevel_policy(
                         adv_m = it["act_adv"].to(device)
                         ratio_m = (pi_new / p_old).clamp(0.0, 10.0)
                         surr_m = torch.minimum(ratio_m * adv_m, ratio_m.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_m)
-                        # `act_adv` is already scaled by `1 / G`, so normalizing by `n_active_direct_grps + len(think_samples)` keeps exact O(1) balance
-                        surr_loss_j = -(p_old * surr_m).sum() / float(n_active_direct_grps + len(think_samples))
+                        # `act_adv` is already scaled by `1 / G`, so normalizing by `reward_norm_denom` keeps exact O(1) balance
+                        surr_loss_j = -(p_old * surr_m).sum() / reward_norm_denom
                     else:
                         act_id_j = int(it["act_id"])
                         new_lp_j = logp_vocab[j, act_id_j]
@@ -1723,26 +1863,40 @@ def update_bilevel_policy(
                     b_gpu, override_registers=r1_b, use_cache=False, logits_to_keep=max_c + 1
                 )
                 chunk_loss = out_s.logits.new_zeros((), dtype=torch.float32)
-                norm_denom = float(n_active_direct_grps + len(think_samples)) if pathwise_flow else float(total_active_trajs)
+                norm_denom = reward_norm_denom if pathwise_flow else float(total_active_trajs)
                 for j, it in enumerate(chunk):
                     c_gpu = it["comp_1d"].to(device, non_blocking=True)
                     new_seq_lp = extract_sequence_logprobs(out_s.logits[j : j + 1], c_gpu)
-                    if ppo_ep == 0:
-                        it["old_seq_lp"] = new_seq_lp.detach()
-                    old_seq_lp = it["old_seq_lp"]
+                    w_raw = it.get("tok_w")
+                    if torch.is_tensor(w_raw) and int(w_raw.numel()) == int(new_seq_lp.numel()):
+                        w_gpu = w_raw.to(device=device, dtype=torch.float32, non_blocking=True)
+                    else:
+                        w_gpu = torch.full_like(new_seq_lp, 1.0 / float(max(1, int(new_seq_lp.numel()))))
+                    w_gpu = w_gpu / w_gpu.sum().clamp_min(1e-8)
 
-                    adv_s = float(it["adv"])
-                    ratio_s = torch.exp((new_seq_lp - old_seq_lp).clamp(-10.0, 10.0))
-                    surr_s = torch.minimum(ratio_s * adv_s, ratio_s.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_s)
+                    if it.get("kl_only", False):
+                        surr_term = out_s.logits.new_zeros((), dtype=torch.float32)
+                    else:
+                        if ppo_ep == 0:
+                            it["old_seq_lp"] = new_seq_lp.detach()
+                        old_seq_lp = it["old_seq_lp"]
+                        adv_s = float(it["adv"])
+                        ratio_s = torch.exp((new_seq_lp - old_seq_lp).clamp(-10.0, 10.0))
+                        surr_s = torch.minimum(ratio_s * adv_s, ratio_s.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_s)
+                        surr_term = -(w_gpu * surr_s).sum() / norm_denom
+
                     if "ref_seq_logp" in it and beta_tok > 0.0:
+                        kl_w = float(it.get("kl_weight", 1.0))
                         ref_seq_lp = it["ref_seq_logp"]
                         log_diff = (ref_seq_lp - new_seq_lp).clamp(-10.0, 10.0)
                         kl_s = torch.exp(log_diff) - log_diff - 1.0
-                        seq_loss = (-surr_s).mean() / norm_denom + (beta_tok * kl_s).mean() / total_kl_weight
-                        ep_tok_kl += float(kl_s.detach().mean().item())
-                        ep_tok_w += 1.0
+                        kl_val = (w_gpu * kl_s).sum()
+                        kl_term = (beta_tok * kl_w * kl_val) / total_kl_weight
+                        ep_tok_kl += kl_w * float(kl_val.detach().item())
+                        ep_tok_w += kl_w
                     else:
-                        seq_loss = (-surr_s).mean() / norm_denom
+                        kl_term = 0.0
+                    seq_loss = surr_term + kl_term
                     chunk_loss = chunk_loss + seq_loss
 
                     ep_loss_tok += float(seq_loss.detach().item())
@@ -1789,19 +1943,28 @@ def update_bilevel_policy(
 def options():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
-    p.add_argument("--init-ckpt", type=Path, default=None, help="Stage-1 FlowReg checkpoint dir (e.g. best_direct)")
+    p.add_argument("--init-ckpt", type=Path, default=None, help="Stage-0 FlowReg checkpoint dir (e.g. best_direct)")
     p.add_argument("--data-dir", type=Path, default=Path("runs/flowreg-v3/data"))
-    p.add_argument("--extra-unseen-jsonl", type=Path, default=Path("runs/flowreg-v2/data/train.jsonl"),
-                   help="Disjoint real non-MMAD image manifest for unseen RL generalization (auto-used if present)")
-    p.add_argument("--max-unseen-images", type=int, default=2600)
+    p.add_argument("--extra-unseen-jsonl", type=Path, default=None,
+                   help="Optional extra image manifest (default None = strictly controlled 5,180-image Stage-0 cohort)")
+    p.add_argument("--max-unseen-images", type=int, default=0,
+                   help="Extra unseen images to load when --extra-unseen-jsonl is provided (default 0 = zero extra data)")
+    p.add_argument("--intra-cat-ref-prob", type=float, default=0.0,
+                   help="Probability of re-pairing query with another normal reference from the SAME (source, category) inside the 5,180 training images")
     p.add_argument("--latent-logical-prob", type=float, default=0.0,
                    help="Fraction of paired normal RL prompts converted to seam-free latent compositional anomalies")
     p.add_argument("--box-coupled-think", action="store_true", default=False,
-                   help="Unified §3.3 Box-Coupled Bilevel Flow-GRPO preset (<think> + Direct + unseen RL pool)")
+                   help="Legacy Box-Coupled Bilevel Flow-GRPO preset")
     p.add_argument("--null-calibrated-rl", action="store_true", default=False,
-                   help="EGVLR-inspired Null-Hypothesis & Spatial-Elimination Flow-GRPO preset (1:1 AD parity + FP penalty + null quietness)")
+                   help="Legacy Null-Hypothesis & Spatial-Elimination Flow-GRPO preset")
     p.add_argument("--cascade-rl", action="store_true", default=False,
-                   help="Manifold-Anchored Scale-Cascaded Flow-GRPO (Coarse Equilibrium -> Spatial Grounding -> Fine Morphology with chained pi_ref)")
+                   help="Cascaded-FlowGRPO (Exp C default: 5,180-image Sequential C1->C2->C3 Coupled Latent + <think> GRPO; add --direct-only for Exp B)")
+    p.add_argument("--mixed-rl", action="store_true", default=False,
+                   help="Controlled Non-Sequential Mixed i.i.d. Coupled Latent + <think> GRPO (Exp D: exact same 5,180 data/steps/rewards/LRs as --cascade-rl)")
+    p.add_argument("--direct-only", action="store_true", default=False,
+                   help="Ablation switch (Exp B): run 8x Direct prompts/step with 0 <think> rollouts under the exact same schedule & 5,180-image protocol")
+    p.add_argument("--think-ans-weight", type=float, default=0.55,
+                   help="Convex credit weight in [0, 0.9] assigned to the terminal 'Answer: X' decision token inside <think> sequences (0 = uniform 1/L)")
     p.add_argument("--pathwise-flow", dest="pathwise_flow", action="store_true", default=False,
                    help="First-order Pathwise Reparameterized Flow-GRPO + All-Option Rao-Blackwellized Direct PPO (98,304x lower variance than detached score-function)")
     p.add_argument("--no-pathwise-flow", dest="pathwise_flow", action="store_false",
@@ -1890,32 +2053,52 @@ def options():
 
     if args.init_ckpt is None:
         p.error("the following arguments are required: --init-ckpt")
+    if args.cascade_rl and args.mixed_rl:
+        p.error("Choose either --cascade-rl (Exp B/C sequential) or --mixed-rl (Exp D mixed i.i.d.), not both")
 
-    if args.cascade_rl:
+    def _apply_controlled_5180_preset(is_cascade):
         if "--no-pathwise-flow" not in explicit_cli:
             args.pathwise_flow = True
-        _set_preset("steps", "--steps", 120)
-        _set_preset("eval_every", "--eval-every", 32)
+        _set_preset("max_unseen_images", "--max-unseen-images", 0)
+        _set_preset("steps", "--steps", 180)
+        _set_preset("eval_every", "--eval-every", 45)
         _set_preset("val_max_images", "--val-max-images", 400)
-        _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 8)
+        _set_preset("val_think_images", "--val-think-images", 0 if args.direct_only else 160)
+        if args.direct_only:
+            _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 8)
+            _set_preset("think_prompts_per_step", "--think-prompts-per-step", 0)
+            _set_preset("lambda_box", "--lambda-box", 0.0)
+        else:
+            _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
+            _set_preset("think_prompts_per_step", "--think-prompts-per-step", 4)
+            _set_preset("lambda_box", "--lambda-box", 0.45)
         _set_preset("group_size_direct", "--group-size-direct", 6)
-        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 0)
         _set_preset("group_size_think", "--group-size-think", 4)
-        _set_preset("max_new_tokens", "--max-new-tokens", 72)
-        _set_preset("sde_eta", "--sde-eta", 0.16)
-        _set_preset("lambda_box", "--lambda-box", 0.0)
-        _set_preset("fp_penalty", "--fp-penalty", 0.0)
-        _set_preset("lambda_quiet", "--lambda-quiet", 0.0)
+        _set_preset("max_new_tokens", "--max-new-tokens", 80)
+        _set_preset("think_ans_weight", "--think-ans-weight", 0.55)
+        # Step-weighted mean of C1(50*0.16) + C2(50*0.11) + C3(80*0.07) = 0.1061 ~ 0.11 for exact SDE energy parity in Exp D!
+        _set_preset("sde_eta", "--sde-eta", 0.16 if is_cascade else 0.11)
+        _set_preset("fp_penalty", "--fp-penalty", 0.35)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.20)
+        _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.40)
         _set_preset("null_verify_prob", "--null-verify-prob", 0.0)
         _set_preset("alpha_cf", "--alpha-cf", 0.30)
         _set_preset("format_bonus", "--format-bonus", 0.10)
         _set_preset("latent_logical_prob", "--latent-logical-prob", 0.0)
         _set_preset("flow_lr", "--flow-lr", 1.2e-5)
-        _set_preset("lora_lr", "--lora-lr", 0.0)
-        _set_preset("beta_flow", "--beta-flow", 0.50)
-        _set_preset("beta_tok", "--beta-tok", 0.55)
+        _set_preset("lora_lr", "--lora-lr", 6.0e-7)
+        _set_preset("beta_flow", "--beta-flow", 0.40)
+        _set_preset("beta_tok", "--beta-tok", 0.45)
         _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.50)
         _set_preset("prior_tau", "--prior-tau", 0.0)
+
+    if args.cascade_rl:
+        _apply_controlled_5180_preset(is_cascade=True)
+    elif args.mixed_rl:
+        _apply_controlled_5180_preset(is_cascade=False)
+    elif args.direct_only:
+        _set_preset("think_prompts_per_step", "--think-prompts-per-step", 0)
+        _set_preset("val_think_images", "--val-think-images", 0)
     elif args.null_calibrated_rl:
         _set_preset("steps", "--steps", 120)
         _set_preset("eval_every", "--eval-every", 40)
@@ -1963,8 +2146,12 @@ def options():
                 suffix = f"CascadeStage{int(args.cascade_only_stage)}FlowGRPO"
             elif args.cascade_order == "fine_to_coarse":
                 suffix = "RevCascadeFlowGRPO"
+            elif args.direct_only or args.think_prompts_per_step == 0:
+                suffix = "CascadeDirectFlowGRPO"
             else:
                 suffix = "CascadeFlowGRPO"
+        elif args.mixed_rl:
+            suffix = "MixedDirectFlowGRPO" if (args.direct_only or args.think_prompts_per_step == 0) else "MixedThinkFlowGRPO"
         elif args.null_calibrated_rl or args.fp_penalty > 0.0:
             suffix = "NullCalFlowGRPO"
         elif args.box_coupled_think or args.lambda_box > 0.0:
@@ -2306,6 +2493,58 @@ def build_weighted_task_pool(train_rows, task_weights, seed=17):
     return pool
 
 
+def build_intra_category_normal_index(train_rows):
+    """Index intact real normal image paths inside `train_rows` by `(source, category)` (0 external data)."""
+    by_cat = defaultdict(list)
+    seen_per_cat = defaultdict(set)
+    for rec in train_rows:
+        if not isinstance(rec, dict) or bool(rec.get("defective")):
+            continue
+        if bool(rec.get("synthetic")) or bool(rec.get("is_latent_logical")) or str(rec.get("anomaly_regime") or "").lower() == "logical":
+            continue
+        im_p = str(rec.get("image") or "").strip()
+        if not im_p or not Path(im_p).is_file():
+            continue
+        key = (
+            str(rec.get("source") or "").strip().lower(),
+            str(rec.get("category") or "").strip().lower(),
+        )
+        if im_p not in seen_per_cat[key]:
+            seen_per_cat[key].add(im_p)
+            by_cat[key].append(im_p)
+    return dict(by_cat)
+
+
+def maybe_jitter_intra_category_ref(record, norm_by_cat, rng, prob=0.0):
+    """Swap `record['ref']` with another intact normal image from the SAME `(source, category)` in `train_rows`.
+
+    Strictly uses the existing 5,180 training images (0 external images, 0 self-pairing, 0 cross-category mismatch)
+    to break static `(query, fixed_ref)` memorization and align Layer-0 comparison with `random_templates[0]`.
+    """
+    p_jit = float(prob)
+    if p_jit <= 0.0 or not norm_by_cat or not isinstance(record, dict):
+        return record
+    if record.get("ref") is None or record.get("_latent_op") is not None or bool(record.get("is_latent_logical")):
+        return record
+    key = (
+        str(record.get("source") or "").strip().lower(),
+        str(record.get("category") or "").strip().lower(),
+    )
+    cands = norm_by_cat.get(key)
+    if not cands or len(cands) < 2:
+        return record
+    q_im = str(record.get("image") or "").strip()
+    cur_ref = str(record.get("ref") or "").strip()
+    alt_pool = [p for p in cands if p != q_im and p != cur_ref]
+    if not alt_pool:
+        alt_pool = [p for p in cands if p != q_im]
+    if not alt_pool or rng.random() >= p_jit:
+        return record
+    out = dict(record)
+    out["ref"] = rng.choice(alt_pool)
+    return out
+
+
 def materialize_rl_prompt_episode(
     rec_cur,
     m_idx,
@@ -2315,17 +2554,22 @@ def materialize_rl_prompt_episode(
     null_verify_prob=0.0,
     latent_logical_prob=0.0,
     tag_prefix="s0",
+    norm_by_cat=None,
+    intra_cat_ref_prob=0.0,
 ):
     """Materialize one RL prompt while strictly preserving Normal:Defective parity and task membership.
 
+    - Optionally re-pairs `rec_cur['ref']` with another intact normal image from the exact same `(source, category)`
+      within the 5,180 training set (`intra_cat_ref_prob`, zero external images).
     - Intact Normal `Anomaly Detection` slots upgrade with probability `null_verify_prob` into 4-way
       Null-Hypothesis Decoy Verification episodes (`defective == False`, task stays `Anomaly Detection`).
     - Defective `AD / DL / DC / DD` slots upgrade with probability `latent_logical_prob` into matching-task
       seam-free post-ViT compositional episodes (`defective == True`, task stays identical).
     """
-    mcq_cur = rec_cur["mcqs"][m_idx]
+    rec_work = maybe_jitter_intra_category_ref(rec_cur, norm_by_cat, ep_rng, prob=intra_cat_ref_prob)
+    mcq_cur = rec_work["mcqs"][m_idx]
     task = mcq_cur["task"]
-    is_def = bool(rec_cur.get("defective"))
+    is_def = bool(rec_work.get("defective"))
 
     if (
         float(null_verify_prob) > 0.0
@@ -2334,7 +2578,7 @@ def materialize_rl_prompt_episode(
         and task == "Anomaly Detection"
         and (ep_rng.random() < float(null_verify_prob))
     ):
-        norm_src = rec_cur if (rec_cur.get("ref") is not None) else ep_rng.choice(paired_norm_rows)
+        norm_src = rec_work if (rec_work.get("ref") is not None) else ep_rng.choice(paired_norm_rows)
         rec_null = build_null_verification_episode(norm_src, ep_rng, episode_tag=f"nc_{tag_prefix}")
         return (rec_null, 0, bool(is_think_slot))
 
@@ -2351,23 +2595,23 @@ def materialize_rl_prompt_episode(
             match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == task]
             m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
             return (rec_ep, m_ep, bool(is_think_slot))
-        if task == "Defect Classification" and _is_surface_physical_record(rec_cur):
+        if task == "Defect Classification" and _is_surface_physical_record(rec_work):
             # Symmetric 1:3 prior neutrality for BOTH 'Logical anomaly' and 'Physical defect' on real physical images
             q_umb = min(0.25, (0.25 * p_lat) / max(1e-6, 1.0 - p_lat))
             q_neg = min(0.50, 2.0 * q_umb)
             u_phys = ep_rng.random()
             if u_phys < q_umb:
-                rec_umb = dict(rec_cur)
+                rec_umb = dict(rec_work)
                 rec_umb["mcqs"] = [_build_umbrella_physical_dc_mcq(ep_rng)]
                 return (rec_umb, 0, bool(is_think_slot))
             if u_phys < (q_umb + q_neg):
                 mod_mcq = _inject_logical_negative_into_dc_mcq(mcq_cur, ep_rng)
                 if mod_mcq is not None:
-                    rec_neg = dict(rec_cur)
+                    rec_neg = dict(rec_work)
                     rec_neg["mcqs"] = [mod_mcq]
                     return (rec_neg, 0, bool(is_think_slot))
 
-    return (rec_cur, int(m_idx), bool(is_think_slot))
+    return (rec_work, int(m_idx), bool(is_think_slot))
 
 
 @torch.no_grad()
@@ -2765,6 +3009,7 @@ def run(args):
     optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
 
     letter_ids = option_token_ids(processor.tokenizer, letters=("A", "B", "C", "D", "E"))
+    space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer, letters=("A", "B", "C", "D", "E"))
     pad_token_id = processor.tokenizer.pad_token_id
     if pad_token_id is None:
         pad_token_id = processor.tokenizer.eos_token_id
@@ -2888,19 +3133,43 @@ def run(args):
 
     frozen_lora_src = init_lora_dir if ((not train_lora) and init_lora_dir.is_dir()) else None
     live_base_for_save = base_model if train_lora else None
+    prov_file = args.out / "checkpoint_provenance.json"
+    if prov_file.is_file():
+        ckpt_prov = json.loads(prov_file.read_text(encoding="utf-8"))
+        ckpt_prov.setdefault("tags", {})
+    else:
+        ckpt_prov = {
+            "init_ckpt": str(args.init_ckpt),
+            "init_weights_sha256": settings["init_weights_sha256"],
+            "tags": {},
+        }
 
-    def _atomic_save_named(tag_name):
+    def _atomic_save_named(tag_name, step_num=None, direct_val=None, think_val=None, joint_val=None):
+        dst_dir = args.out / tag_name
         save_grpo_checkpoint(
-            args.out / tag_name,
+            dst_dir,
             flowreg,
             base_model=live_base_for_save,
             frozen_lora_src_dir=frozen_lora_src,
         )
+        if step_num is not None:
+            ckpt_prov["tags"][str(tag_name)] = {
+                "step": int(step_num),
+                "direct_val": round(float(direct_val), 4) if direct_val is not None else None,
+                "think_val": round(float(think_val), 4) if think_val is not None else None,
+                "joint_val": round(float(joint_val), 4) if joint_val is not None else None,
+                "flowreg_weights_sha256": file_hash(dst_dir / "flowreg_weights.pt"),
+            }
+            write_json(prov_file, ckpt_prov)
 
     title_banner = (
-        f"Manifold-Anchored Scale-Cascaded Flow-GRPO ({args.cascade_order})"
+        f"Cascaded-FlowGRPO ({args.cascade_order})"
         if cascade_stages
-        else "Coupled Bilevel Flow-GRPO (CF-FlowGRPO)"
+        else (
+            "Cascaded-FlowGRPO [Controlled Mixed i.i.d. Ablation]"
+            if getattr(args, "mixed_rl", False)
+            else "Coupled Bilevel Flow-GRPO (CF-FlowGRPO)"
+        )
     )
     print("=" * 112, flush=True)
     print(f"  {title_banner} | GPU={torch.cuda.get_device_name(0)}", flush=True)
@@ -2913,7 +3182,7 @@ def run(args):
     print(
         f"  Policy : mode={pw_tag} | branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "
         f"Direct={args.direct_prompts_per_step}xG{args.group_size_direct} + "
-        f"Think={args.think_prompts_per_step}xG{args.group_size_think} (max_tok={args.max_new_tokens})",
+        f"Think={args.think_prompts_per_step}xG{args.group_size_think} (max_tok={args.max_new_tokens}, ans_w={args.think_ans_weight:.2f})",
         flush=True,
     )
     if cascade_stages:
@@ -2924,8 +3193,8 @@ def run(args):
         print(f"  Cascade: {casc_desc} | dual_anchor_alpha={args.cascade_chain_alpha:.2f}", flush=True)
     print(
         f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, fp_pen={args.fp_penalty}, "
-        f"quiet_w={args.lambda_quiet}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
-        f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | unseen_pool={len(unseen_rows):,} | lat_log={args.latent_logical_prob:.2f}",
+        f"quiet_w={args.lambda_quiet}, ref_jit={args.intra_cat_ref_prob:.2f}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
+        f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | train_imgs={len(train_rows):,} (unseen={len(unseen_rows):,}) | lat_log={args.latent_logical_prob:.2f}",
         flush=True,
     )
     print(
@@ -2936,7 +3205,7 @@ def run(args):
     print(f"  Budget : {args.steps} steps (ppo_epochs={args.ppo_epochs}, eval_every={args.eval_every}) -> {args.out}", flush=True)
     print("=" * 112, flush=True)
 
-    # Step-0 Baseline Validation Snapshot (Stage-1 Pre-RL Reference)
+    # Step-0 Baseline Validation Snapshot (Stage-0 Pre-RL Reference)
     val0_path = metrics_dir / "val-0000000.json"
     if val0_path.is_file():
         base_val_sc = json.loads(val0_path.read_text(encoding="utf-8"))
@@ -2951,16 +3220,18 @@ def run(args):
         write_json(val0_path, dict(step=0, **base_val_sc))
         print(format_val_block(0, args.steps, base_val_sc, None, base_val_sc["Macro Avg"], True, v0_sec, label="PRE-RL DIRECT VAL"), flush=True)
 
-    prior_dir_scores = [
-        float(json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0))
-        for p in metrics_dir.glob("val-[0-9]*.json")
-    ]
-    best_direct_val = max([float(base_val_sc["Macro Avg"]), *prior_dir_scores])
+    prior_dir_rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(metrics_dir.glob("val-[0-9]*.json"))]
+    prior_dir_by_step = {int(r.get("step", 0)): float(r.get("Macro Avg", -1.0)) for r in prior_dir_rows}
+    best_direct_val = max([float(base_val_sc["Macro Avg"]), *prior_dir_by_step.values()])
+    rl_dir_scores = [v for s_k, v in prior_dir_by_step.items() if s_k >= 1]
+    best_rl_direct_val = max(rl_dir_scores) if rl_dir_scores else -1.0
     if not (args.out / "best_direct" / "flowreg_weights.pt").is_file():
-        _atomic_save_named("best_direct")
+        _atomic_save_named("best_direct", step_num=0, direct_val=base_val_sc["Macro Avg"], joint_val=base_val_sc["Macro Avg"])
 
     base_think_sc = None
     best_think_val = -1.0
+    best_rl_think_val = -1.0
+    prior_th_by_step = {}
     if think_val_subset:
         tval0_path = metrics_dir / "val-think-0000000.json"
         if tval0_path.is_file():
@@ -2976,18 +3247,40 @@ def run(args):
             tv0_sec = time.monotonic() - t0
             write_json(tval0_path, dict(step=0, **base_think_sc))
             print(format_val_block(0, args.steps, base_think_sc, None, base_think_sc["Macro Avg"], True, tv0_sec, label="PRE-RL THINK VAL"), flush=True)
-        prior_th_scores = [
-            float(json.loads(p.read_text(encoding="utf-8")).get("Macro Avg", -1.0))
-            for p in metrics_dir.glob("val-think-*.json")
-        ]
-        best_think_val = max([float(base_think_sc["Macro Avg"]), *prior_th_scores])
+        prior_th_rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(metrics_dir.glob("val-think-[0-9]*.json"))]
+        prior_th_by_step = {int(r.get("step", 0)): float(r.get("Macro Avg", -1.0)) for r in prior_th_rows}
+        best_think_val = max([float(base_think_sc["Macro Avg"]), *prior_th_by_step.values()])
+        rl_th_scores = [v for s_k, v in prior_th_by_step.items() if s_k >= 1]
+        best_rl_think_val = max(rl_th_scores) if rl_th_scores else -1.0
         if not (args.out / "best_think" / "flowreg_weights.pt").is_file():
-            _atomic_save_named("best_think")
+            _atomic_save_named(
+                "best_think",
+                step_num=0,
+                direct_val=base_val_sc["Macro Avg"],
+                think_val=base_think_sc["Macro Avg"],
+                joint_val=0.5 * (float(base_val_sc["Macro Avg"]) + float(base_think_sc["Macro Avg"])),
+            )
+
+    if think_val_subset:
+        rl_joint_scores = [
+            0.5 * (prior_dir_by_step[s_k] + prior_th_by_step[s_k])
+            for s_k in prior_dir_by_step
+            if s_k >= 1 and s_k in prior_th_by_step
+        ]
+    else:
+        rl_joint_scores = list(rl_dir_scores)
+    best_rl_val = max(rl_joint_scores) if rl_joint_scores else -1.0
 
     if best_val < 0.0:
         best_val = 0.5 * (best_direct_val + best_think_val) if think_val_subset else best_direct_val
         if not (args.out / "best" / "flowreg_weights.pt").is_file():
-            _atomic_save_named("best")
+            _atomic_save_named(
+                "best",
+                step_num=0,
+                direct_val=base_val_sc["Macro Avg"],
+                think_val=(base_think_sc["Macro Avg"] if base_think_sc is not None else None),
+                joint_val=best_val,
+            )
 
     t_run_start = time.monotonic()
     steps_this_session = 0
@@ -3052,6 +3345,7 @@ def run(args):
         return [_prep_prompt_job(jb) for jb in jobs_list]
 
     paired_norm_rows = [r for r in train_rows if (not r.get("defective")) and r.get("ref") is not None]
+    norm_by_cat = build_intra_category_normal_index(train_rows_sft)
     try:
         for step in range(start_step + 1, args.steps + 1):
             t_step = time.monotonic()
@@ -3082,6 +3376,8 @@ def run(args):
                     null_verify_prob=args.null_verify_prob,
                     latent_logical_prob=args.latent_logical_prob,
                     tag_prefix=f"s{step}_{i}",
+                    norm_by_cat=norm_by_cat,
+                    intra_cat_ref_prob=args.intra_cat_ref_prob,
                 )
                 jobs.append((ep_rec, ep_m_idx, ep_is_think, bool(is_anchor_slot)))
 
@@ -3132,6 +3428,8 @@ def run(args):
                     lambda_box=args.lambda_box,
                     fp_penalty=args.fp_penalty,
                     lambda_quiet=args.lambda_quiet,
+                    space_letter_ids=space_letter_ids,
+                    think_ans_weight=args.think_ans_weight,
                 )
                 for ro in th_ros:
                     rollouts.append(ro)
@@ -3165,6 +3463,8 @@ def run(args):
                         null_verify_prob=args.null_verify_prob,
                         latent_logical_prob=args.latent_logical_prob,
                         tag_prefix=f"ex{step}_{ex_i}",
+                        norm_by_cat=norm_by_cat,
+                        intra_cat_ref_prob=args.intra_cat_ref_prob,
                     )
                     extra_jobs.append((ep_rec_ex, ep_m_ex, ep_th_ex, False))
                 ex_prepped = _prep_many(extra_jobs)
@@ -3291,17 +3591,21 @@ def run(args):
                 )
                 v_sec = time.monotonic() - tv
                 write_json(metrics_dir / f"val-{step:07d}.json", dict(step=step, **val_sc))
-                is_new_dir = float(val_sc["Macro Avg"]) > best_direct_val
+                cur_dir_val = float(val_sc["Macro Avg"])
+                is_new_dir = cur_dir_val > best_direct_val
                 if is_new_dir:
-                    best_direct_val = float(val_sc["Macro Avg"])
-                    _atomic_save_named("best_direct")
+                    best_direct_val = cur_dir_val
+                is_new_rl_dir = cur_dir_val > best_rl_direct_val
+                if is_new_rl_dir:
+                    best_rl_direct_val = cur_dir_val
                 dir_lbl = f"DIRECT VAL [{cur_stage['label']}]" if is_stage_boundary else "DIRECT VAL"
-                blk = format_val_block(step, args.steps, val_sc, base_val_sc, best_direct_val, is_new_dir, v_sec, label=dir_lbl)
+                blk = format_val_block(step, args.steps, val_sc, base_val_sc, max(best_direct_val, best_rl_direct_val), (is_new_dir or is_new_rl_dir), v_sec, label=dir_lbl)
                 if pbar is not None:
                     pbar.write(blk)
                 else:
                     print(blk, flush=True)
 
+                cur_th_val = None
                 if think_val_subset:
                     tt = time.monotonic()
                     tval_sc = evaluate_thinking_validation(
@@ -3311,26 +3615,50 @@ def run(args):
                     )
                     tv_sec = time.monotonic() - tt
                     write_json(metrics_dir / f"val-think-{step:07d}.json", dict(step=step, **tval_sc))
-                    is_new_th = float(tval_sc["Macro Avg"]) > best_think_val
+                    cur_th_val = float(tval_sc["Macro Avg"])
+                    is_new_th = cur_th_val > best_think_val
                     if is_new_th:
-                        best_think_val = float(tval_sc["Macro Avg"])
-                        _atomic_save_named("best_think")
+                        best_think_val = cur_th_val
+                    is_new_rl_th = cur_th_val > best_rl_think_val
+                    if is_new_rl_th:
+                        best_rl_think_val = cur_th_val
                     th_lbl = f"THINKING VAL [{cur_stage['label']}]" if is_stage_boundary else "THINKING VAL"
-                    tblk = format_val_block(step, args.steps, tval_sc, base_think_sc, best_think_val, is_new_th, tv_sec, label=th_lbl)
+                    tblk = format_val_block(step, args.steps, tval_sc, base_think_sc, max(best_think_val, best_rl_think_val), (is_new_th or is_new_rl_th), tv_sec, label=th_lbl)
                     if pbar is not None:
                         pbar.write(tblk)
                     else:
                         print(tblk, flush=True)
-                    joint_now = 0.5 * (float(val_sc["Macro Avg"]) + float(tval_sc["Macro Avg"]))
+                    joint_now = 0.5 * (cur_dir_val + cur_th_val)
                 else:
-                    joint_now = float(val_sc["Macro Avg"])
+                    is_new_th = False
+                    is_new_rl_th = False
+                    joint_now = cur_dir_val
+
+                if is_new_dir:
+                    _atomic_save_named("best_direct", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
+                if is_new_rl_dir:
+                    _atomic_save_named("best_rl_direct", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
+                if is_new_th:
+                    _atomic_save_named("best_think", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
+                if is_new_rl_th:
+                    _atomic_save_named("best_rl_think", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
 
                 is_new_joint = joint_now > best_val
                 if is_new_joint:
                     best_val = joint_now
-                    _atomic_save_named("best")
+                    _atomic_save_named("best", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
+                is_new_rl_joint = joint_now > best_rl_val
+                if is_new_rl_joint:
+                    best_rl_val = joint_now
+                    _atomic_save_named("best_rl", step_num=step, direct_val=cur_dir_val, think_val=cur_th_val, joint_val=joint_now)
                 if is_stage_boundary and cur_stage is not None:
-                    _atomic_save_named(f"stage_{int(cur_stage['stage_idx']) + 1}_end")
+                    _atomic_save_named(
+                        f"stage_{int(cur_stage['stage_idx']) + 1}_end",
+                        step_num=step,
+                        direct_val=cur_dir_val,
+                        think_val=cur_th_val,
+                        joint_val=joint_now,
+                    )
 
                 if is_stage_boundary and step < args.steps:
                     next_st = _stage_for_step(step + 1)
@@ -3384,24 +3712,21 @@ def run(args):
         if pbar is not None:
             pbar.close()
 
-    save_grpo_checkpoint(
-        final_dir,
-        flowreg,
-        base_model=live_base_for_save,
-        frozen_lora_src_dir=frozen_lora_src,
-    )
+    _atomic_save_named("final", step_num=args.steps)
     tot_sec = time.monotonic() - t_run_start
     print("=" * 112, flush=True)
     print(
-        f"  CF-FlowGRPO DONE ({format_duration(tot_sec)}) | Best Direct={best_direct_val:.2f}% | "
-        f"Best Think={best_think_val:.2f}% | Joint={best_val:.2f}%",
+        f"  Cascaded-FlowGRPO DONE ({format_duration(tot_sec)}) | Best RL Joint={best_rl_val:.2f}% "
+        f"(RL Direct={best_rl_direct_val:.2f}%, RL Think={best_rl_think_val:.2f}%) | "
+        f"Overall Joint={best_val:.2f}%",
         flush=True,
     )
-    print(f"  Best Direct : {args.out / 'best_direct'}", flush=True)
+    print(f"  Best RL (step>=1) : {args.out / 'best_rl'}", flush=True)
+    print(f"  Best RL Direct    : {args.out / 'best_rl_direct'}", flush=True)
     if think_val_subset:
-        print(f"  Best Think  : {args.out / 'best_think'}", flush=True)
-    print(f"  Best Joint  : {args.out / 'best'}", flush=True)
-    print(f"  Final ckpt  : {final_dir}", flush=True)
+        print(f"  Best RL Think     : {args.out / 'best_rl_think'}", flush=True)
+    print(f"  Provenance JSON   : {prov_file}", flush=True)
+    print(f"  Final ckpt        : {final_dir}", flush=True)
     print("=" * 112, flush=True)
 
 

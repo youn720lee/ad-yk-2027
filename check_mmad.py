@@ -29,17 +29,27 @@ DEFAULT_DBS = (
     Path("runs/mmad-full-qwen3vl8b-1shot-v1/answers.sqlite"),
     Path("runs/flowreg-v3/mmad/baseline-qwen3vl8b-1mp-random/answers.sqlite"),
     Path("runs/flowreg-v3/mmad/flow-L4-K24-GroundedFlow-1mp-random-direct/answers.sqlite"),
-    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-v2-1mp-random-direct/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expB-1mp-random-direct/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expC-1mp-random-adaptive22/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expC-1mp-random-think/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expD-1mp-random-adaptive22/answers.sqlite"),
     # Track B: Retrieved / Similar 1-Shot+ (--template similar, max_pixels=1003520)
     Path("runs/flowreg-v3/mmad/baseline-qwen3vl8b-1mp-similar/answers.sqlite"),
     Path("runs/flowreg-v3/mmad/flow-L4-K24-GroundedFlow-1mp-similar-direct/answers.sqlite"),
     Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-1mp-similar-direct/answers.sqlite"),
     Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-v2-1mp-similar-direct/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expB-1mp-similar-direct/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expC-1mp-similar-adaptive22/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expC-1mp-similar-think/answers.sqlite"),
+    Path("runs/flowreg-v3/mmad/flow-L4-K24-Cascaded-FlowGRPO-5180-expD-1mp-similar-adaptive22/answers.sqlite"),
 )
 
 DEFAULT_RL_RUNS = (
     Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO"),
     Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-v2"),
+    Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-5180-expB"),
+    Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-5180-expC"),
+    Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-5180-expD"),
 )
 
 
@@ -84,35 +94,51 @@ def load_labels(raw):
 
 
 def audit_rl_checkpoint_provenance(run_dir):
-    """Identify which exact training step `best_direct/flowreg_weights.pt` came from via SHA-256 + val-*.json."""
+    """Identify which exact training step `best_rl` / `best_direct` came from via SHA-256 + val-*.json."""
     rd = Path(run_dir)
     if not rd.is_dir():
         return
-    best_w = rd / "best_direct" / "flowreg_weights.pt"
-    if not best_w.is_file():
+    prov_path = rd / "checkpoint_provenance.json"
+    tag_names = [t for t in ("best_rl", "best_rl_direct", "best_rl_think", "best", "best_direct") if (rd / t / "flowreg_weights.pt").is_file()]
+    if not tag_names and not prov_path.is_file():
         return
-    best_sha = sha256_file(best_w)
-    matched_tags = []
-    run_j = rd / "run.json"
-    init_sha = None
-    if run_j.is_file():
-        init_sha = json.loads(run_j.read_text(encoding="utf-8")).get("init_weights_sha256")
-        if init_sha == best_sha:
-            matched_tags.append("Step 0 (init_ckpt)")
-    for cand in sorted(rd.iterdir()):
-        if cand.is_dir() and cand.name != "best_direct":
-            cw = cand / "flowreg_weights.pt"
-            if cw.is_file() and sha256_file(cw) == best_sha:
-                matched_tags.append(cand.name)
-    val_files = sorted((rd / "metrics").glob("val-[0-9]*.json")) if (rd / "metrics").is_dir() else []
-    val_summary = []
-    for vf in val_files:
-        vd = json.loads(vf.read_text(encoding="utf-8"))
-        val_summary.append(f"step={vd.get('step')}:{float(vd.get('Macro Avg', 0.0)):.2f}%")
     print(f"\n[RL Provenance] {rd}")
-    print(f"  best_direct SHA256 : {best_sha[:16]}... -> matches: {matched_tags or ['unmatched intermediate']}")
-    if val_summary:
-        print(f"  Validation curve   : {' | '.join(val_summary)}")
+    if prov_path.is_file():
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        for t_name, meta in sorted((prov.get("tags") or {}).items()):
+            print(
+                f"  {t_name:15s} : step={meta.get('step')} | joint={meta.get('joint_val')} | "
+                f"direct={meta.get('direct_val')} | think={meta.get('think_val')} | "
+                f"sha256={str(meta.get('flowreg_weights_sha256', ''))[:16]}..."
+            )
+    else:
+        run_j = rd / "run.json"
+        init_sha = json.loads(run_j.read_text(encoding="utf-8")).get("init_weights_sha256") if run_j.is_file() else None
+        for t_name in tag_names:
+            t_sha = sha256_file(rd / t_name / "flowreg_weights.pt")
+            matched_tags = []
+            if init_sha == t_sha:
+                matched_tags.append("Step 0 (init_ckpt)")
+            for cand in sorted(rd.iterdir()):
+                if cand.is_dir() and cand.name != t_name:
+                    cw = cand / "flowreg_weights.pt"
+                    if cw.is_file() and sha256_file(cw) == t_sha:
+                        matched_tags.append(cand.name)
+            print(f"  {t_name:15s} SHA256 : {t_sha[:16]}... -> matches: {matched_tags or ['unmatched intermediate']}")
+    val_files = sorted((rd / "metrics").glob("val-[0-9]*.json")) if (rd / "metrics").is_dir() else []
+    if val_files:
+        val_summary = [
+            f"step={json.loads(vf.read_text(encoding='utf-8')).get('step')}:{float(json.loads(vf.read_text(encoding='utf-8')).get('Macro Avg', 0.0)):.2f}%"
+            for vf in val_files
+        ]
+        print(f"  Val-Direct curve   : {' | '.join(val_summary)}")
+    tval_files = sorted((rd / "metrics").glob("val-think-[0-9]*.json")) if (rd / "metrics").is_dir() else []
+    if tval_files:
+        tval_summary = [
+            f"step={json.loads(vf.read_text(encoding='utf-8')).get('step')}:{float(json.loads(vf.read_text(encoding='utf-8')).get('Macro Avg', 0.0)):.2f}%"
+            for vf in tval_files
+        ]
+        print(f"  Val-Think curve    : {' | '.join(tval_summary)}")
 
 
 def audit(path, labels, refs):
@@ -130,7 +156,7 @@ def audit(path, labels, refs):
                 cfg = json.loads(settings[0][0])
         print(
             "Recorded settings:",
-            {k: cfg.get(k, "unknown") for k in ("template", "max_pixels", "thinking", "max_new_tokens", "per_source")},
+            {k: cfg.get(k, "unknown") for k in ("template", "max_pixels", "thinking", "adaptive_think_margin", "max_new_tokens", "per_source")},
         )
         if cfg.get("annotation_sha256", DIGEST) != DIGEST:
             raise ValueError("Annotation digest mismatch")

@@ -1499,6 +1499,7 @@ def run_eval(args):
         "template": str(args.template),
         "max_pixels": int(args.max_pixels),
         "thinking": bool(args.thinking),
+        "adaptive_think_margin": float(args.adaptive_think_margin),
         "annotation_sha256": digest,
         "mode": model_info["mode"],
         "flowreg_path": model_info.get("flowreg_path"),

@@ -1183,32 +1183,74 @@ class FlowRegGRPOTests(unittest.TestCase):
             try:
                 sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--cascade-rl"]
                 p_casc = fg.options()
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--cascade-rl", "--direct-only"]
+                p_exp_b = fg.options()
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--mixed-rl"]
+                p_exp_d = fg.options()
                 sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(c_dirs[0]), "--cascade-rl", "--cascade-order", "fine_to_coarse"]
                 p_rev = fg.options()
                 sys.argv = ["flowreg_grpo.py", "--merge-ckpts", str(c_dirs[0]), str(c_dirs[1]), "--out", str(sp / "m2")]
                 p_mrg = fg.options()
             finally:
                 sys.argv = old_argv
+            # Exp C (Main Method: 5,180-image Sequential Cascade GRPO + Coupled Latent & <think>)
             self.assertTrue(p_casc.cascade_rl)
             self.assertTrue(p_casc.pathwise_flow)
-            self.assertEqual(p_casc.steps, 120)
-            self.assertEqual(p_casc.eval_every, 32)
+            self.assertIsNone(p_casc.extra_unseen_jsonl)
+            self.assertEqual(p_casc.max_unseen_images, 0)
+            self.assertEqual(p_casc.steps, 180)
+            self.assertEqual(p_casc.eval_every, 45)
             self.assertEqual(p_casc.val_max_images, 400)
-            self.assertEqual(p_casc.direct_prompts_per_step, 8)
+            self.assertEqual(p_casc.val_think_images, 160)
+            self.assertEqual(p_casc.direct_prompts_per_step, 4)
             self.assertEqual(p_casc.group_size_direct, 6)
-            self.assertEqual(p_casc.think_prompts_per_step, 0)
+            self.assertEqual(p_casc.think_prompts_per_step, 4)
+            self.assertEqual(p_casc.group_size_think, 4)
+            self.assertAlmostEqual(p_casc.think_ans_weight, 0.55)
             self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.50)
             self.assertAlmostEqual(p_casc.flow_lr, 1.2e-5)
-            self.assertAlmostEqual(p_casc.lora_lr, 0.0)
-            self.assertAlmostEqual(p_casc.beta_flow, 0.50)
-            self.assertAlmostEqual(p_casc.beta_tok, 0.55)
+            self.assertAlmostEqual(p_casc.lora_lr, 6.0e-7)
+            self.assertAlmostEqual(p_casc.beta_flow, 0.40)
+            self.assertAlmostEqual(p_casc.beta_tok, 0.45)
             self.assertAlmostEqual(p_casc.alpha_cf, 0.30)
+            self.assertAlmostEqual(p_casc.intra_cat_ref_prob, 0.40)
             self.assertAlmostEqual(p_casc.latent_logical_prob, 0.0)
             self.assertAlmostEqual(p_casc.null_verify_prob, 0.0)
-            self.assertAlmostEqual(p_casc.fp_penalty, 0.0)
-            self.assertAlmostEqual(p_casc.lambda_quiet, 0.0)
-            self.assertAlmostEqual(p_casc.lambda_box, 0.0)
+            self.assertAlmostEqual(p_casc.fp_penalty, 0.35)
+            self.assertAlmostEqual(p_casc.lambda_quiet, 0.20)
+            self.assertAlmostEqual(p_casc.lambda_box, 0.45)
             self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
+
+            # Exp B (Controlled Ablation: 5,180-image Sequential Cascade GRPO + Direct-only, 8 prompts/step)
+            self.assertTrue(p_exp_b.cascade_rl)
+            self.assertEqual(p_exp_b.max_unseen_images, 0)
+            self.assertEqual(p_exp_b.steps, 180)
+            self.assertEqual(p_exp_b.direct_prompts_per_step, 8)
+            self.assertEqual(p_exp_b.think_prompts_per_step, 0)
+            self.assertEqual(p_exp_b.val_think_images, 0)
+            self.assertAlmostEqual(p_exp_b.flow_lr, p_casc.flow_lr)
+            self.assertAlmostEqual(p_exp_b.lora_lr, p_casc.lora_lr)
+            self.assertAlmostEqual(p_exp_b.intra_cat_ref_prob, p_casc.intra_cat_ref_prob)
+            self.assertTrue(str(p_exp_b.out).endswith("-CascadeDirectFlowGRPO"))
+
+            # Exp D (Controlled Ablation: 5,180-image Mixed i.i.d. GRPO + Coupled Latent & <think>)
+            self.assertFalse(p_exp_d.cascade_rl)
+            self.assertTrue(p_exp_d.mixed_rl)
+            self.assertEqual(p_exp_d.max_unseen_images, 0)
+            self.assertEqual(p_exp_d.steps, p_casc.steps)
+            self.assertEqual(p_exp_d.direct_prompts_per_step, p_casc.direct_prompts_per_step)
+            self.assertEqual(p_exp_d.think_prompts_per_step, p_casc.think_prompts_per_step)
+            self.assertAlmostEqual(p_exp_d.sde_eta, 0.11)
+            self.assertAlmostEqual(p_exp_d.flow_lr, p_casc.flow_lr)
+            self.assertAlmostEqual(p_exp_d.lora_lr, p_casc.lora_lr)
+            self.assertAlmostEqual(p_exp_d.beta_flow, p_casc.beta_flow)
+            self.assertAlmostEqual(p_exp_d.beta_tok, p_casc.beta_tok)
+            self.assertAlmostEqual(p_exp_d.lambda_box, p_casc.lambda_box)
+            self.assertAlmostEqual(p_exp_d.fp_penalty, p_casc.fp_penalty)
+            self.assertAlmostEqual(p_exp_d.lambda_quiet, p_casc.lambda_quiet)
+            self.assertAlmostEqual(p_exp_d.intra_cat_ref_prob, p_casc.intra_cat_ref_prob)
+            self.assertTrue(str(p_exp_d.out).endswith("-MixedThinkFlowGRPO"))
+
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
             self.assertEqual(len(p_mrg.merge_ckpts), 2)
 
@@ -1609,6 +1651,178 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertEqual(upd_mixed["updated"], 1)
         self.assertEqual(upd_mixed["active_groups"], 1)
         self.assertEqual(upd_mixed["anchor_kl_groups"], 1)
+
+    def test_controlled_5180_coupled_think_decision_weights_anchor_kl_and_ref_jitter(self):
+        from pathlib import Path
+        import random
+        import tempfile
+        import torch.nn.functional as F
+
+        # 1. Exact convex partition of unity & terminal Answer-token credit boost (`0.55` vs `1/45 = 0.022`)
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+        space_ids = {"A": 30, "B": 31, "C": 32, "D": 33}
+        # Simulate 45-token `<think>Box: ... Cue: ...</think>\nAnswer: B<eos>` (`31` = `' B'`, `2` = `<eos>`)
+        comp_45 = torch.tensor([14] * 43 + [31, 2], dtype=torch.long)
+        w_45 = fg.compute_think_token_weights(
+            comp_45, pred_letter="B", letter_ids=letter_ids, space_letter_ids=space_ids, eos_token_id=2, ans_weight=0.55
+        )
+        self.assertEqual(int(w_45.numel()), 45)
+        self.assertTrue(torch.all(w_45 > 0.0))
+        self.assertAlmostEqual(float(w_45.sum().item()), 1.0, places=6)
+        self.assertAlmostEqual(float(w_45[43].item()), 0.55, places=6)
+        self.assertAlmostEqual(float(w_45[0].item()), 0.45 / 44.0, places=6)
+
+        # Unparseable / unclosed fallback -> exact uniform `1 / L`
+        w_unclosed = fg.compute_think_token_weights(
+            comp_45, pred_letter="", letter_ids=letter_ids, space_letter_ids=space_ids, eos_token_id=2, ans_weight=0.55
+        )
+        self.assertTrue(torch.allclose(w_unclosed, torch.full((45,), 1.0 / 45.0), atol=1e-7))
+
+        # 2. Intra-category normal reference jitter (`0` external images, `0` self-pairing, `0` cross-category leaks)
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            for fn in ("c1_n0.png", "c1_n1.png", "c1_n2.png", "c1_d0.png", "c2_n0.png"):
+                (tp / fn).write_bytes(b"png")
+            rows_5180 = [
+                {"source": "Real-IAD", "category": "pcb", "image": str(tp / "c1_n0.png"), "ref": str(tp / "c1_n1.png"), "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]},
+                {"source": "Real-IAD", "category": "pcb", "image": str(tp / "c1_n1.png"), "ref": str(tp / "c1_n0.png"), "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]},
+                {"source": "Real-IAD", "category": "pcb", "image": str(tp / "c1_n2.png"), "ref": str(tp / "c1_n0.png"), "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]},
+                {"source": "Real-IAD", "category": "pcb", "image": str(tp / "c1_d0.png"), "ref": str(tp / "c1_n0.png"), "defective": True, "mcqs": [{"task": "Defect Classification", "options": {"A": "Scratch", "B": "Crack"}, "answer": "B"}]},
+                {"source": "Real-IAD", "category": "bottle", "image": str(tp / "c2_n0.png"), "ref": str(tp / "c2_n0.png"), "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]},
+            ]
+            norm_idx = fg.build_intra_category_normal_index(rows_5180)
+            self.assertEqual(len(norm_idx[("real-iad", "pcb")]), 3)
+            self.assertNotIn(str(tp / "c1_d0.png"), norm_idx[("real-iad", "pcb")])
+
+            rng = random.Random(123)
+            seen_refs_norm = set()
+            seen_refs_def = set()
+            orig_ref_d0 = rows_5180[3]["ref"]
+            for k in range(40):
+                ep_n, _, _ = fg.materialize_rl_prompt_episode(
+                    rows_5180[0], 0, True, rows_5180[:3], rng,
+                    tag_prefix=f"n{k}", norm_by_cat=norm_idx, intra_cat_ref_prob=1.0,
+                )
+                self.assertNotEqual(ep_n["ref"], ep_n["image"])
+                self.assertNotEqual(ep_n["ref"], str(tp / "c2_n0.png"))
+                seen_refs_norm.add(Path(ep_n["ref"]).name)
+
+                ep_d, _, _ = fg.materialize_rl_prompt_episode(
+                    rows_5180[3], 0, True, rows_5180[:3], rng,
+                    tag_prefix=f"d{k}", norm_by_cat=norm_idx, intra_cat_ref_prob=1.0,
+                )
+                self.assertIn(Path(ep_d["ref"]).name, {"c1_n1.png", "c1_n2.png"})
+                seen_refs_def.add(Path(ep_d["ref"]).name)
+            self.assertEqual(seen_refs_norm, {"c1_n2.png"})  # Excludes self `c1_n0` and fixed `c1_n1`!
+            self.assertEqual(seen_refs_def, {"c1_n1.png", "c1_n2.png"})
+            self.assertEqual(rows_5180[3]["ref"], orig_ref_d0)  # Zero in-place mutation of `train_rows`!
+
+        # 3. Saturated `<think>` Replay Anchor Active KL Preservation (`kind == "think", is_anchor=True, is_flat=True`)
+        torch.manual_seed(777)
+        base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5).eval()
+        for p in base.parameters():
+            p.requires_grad_(False)
+        for lyr_i in (3, 4):
+            for p in base.decoder_layers[lyr_i].parameters():
+                p.requires_grad_(True)
+
+        mod = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod.register_embeds.normal_(0.0, 0.25)
+            mod.velocity_net.out_proj.weight.normal_(0.0, 0.06)
+            mod.velocity_net.l0_compare.out_proj.weight.normal_(0.0, 0.06)
+        mod.register_embeds.requires_grad_(False)
+
+        ref_mod = copy.deepcopy(mod).eval()
+        for p in ref_mod.parameters():
+            p.requires_grad_(False)
+        ref_lora = {n: p.detach().clone() for n, p in base.named_parameters() if p.requires_grad}
+        wrapper = FlowRegWrapper(base, mod).eval()
+
+        s_d = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        s_t = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31, 35]])
+        grid_t = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        inp_d = {"input_ids": s_d, "attention_mask": torch.ones_like(s_d), "image_grid_thw": grid_t}
+        inp_t = {"input_ids": s_t, "attention_mask": torch.ones_like(s_t), "image_grid_thw": grid_t}
+        oa_mcq = {"task": "Object Classification", "options": {"A": "Bottle", "B": "Cable"}, "answer": "A"}
+
+        class _ConstAnchorTok:
+            def encode(self, txt, add_special_tokens=False):
+                m = {" A": [30], " B": [31], "A": [20], "B": [21]}
+                return m.get(txt, [14, 15])
+            def decode(self, ids, skip_special_tokens=True):
+                return "<think>Box: global. Cue: intact glass bottle body and neck.</think>\nAnswer: A"
+
+        ro_th_anchor = fg.rollout_think_groups_batched(
+            wrapper,
+            SimpleNamespace(tokenizer=_ConstAnchorTok()),
+            [{
+                "mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True,
+                "dir_inputs": inp_d, "think_inputs": inp_t, "prior_offsets": None,
+            }],
+            letter_ids, group_size=4, pad_token_id=0, eos_token_id=2, device=torch.device("cpu"),
+            max_new_tokens=6, sde_eta=0.11, alpha_cf=0.0, lambda_box=0.45,
+        )
+        # Force identical completions across the group so rewards tie 100% (`is_flat == True`)
+        fixed_comp = torch.tensor([14, 15, 16, 30, 2], dtype=torch.long)
+        fixed_w = fg.compute_think_token_weights(fixed_comp, "A", letter_ids, space_ids, eos_token_id=2, ans_weight=0.55)
+        ro_th_anchor[0]["completions_cpu"] = [fixed_comp.clone() for _ in range(4)]
+        ro_th_anchor[0]["token_weights_cpu"] = [fixed_w.clone() for _ in range(4)]
+        ro_th_anchor[0]["is_flat"] = True
+        ro_th_anchor[0]["advantages"] = torch.zeros(4, dtype=torch.float32)
+
+        trainable = [p for p in list(mod.parameters()) + list(base.parameters()) if p.requires_grad]
+        args_th_kl = SimpleNamespace(
+            ppo_epochs=2, clip_eps=0.20, beta_flow=0.40, beta_tok=0.45, token_micro_batch=8, pathwise_flow=True
+        )
+        # Stationarity check at `Pi_theta == Pi_ref`: exact 0 KL & 0 grad!
+        upd_th_eq = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors=ref_lora, rollouts=ro_th_anchor,
+            optimizer=torch.optim.AdamW(trainable, lr=1e-3), trainable_params=trainable,
+            pad_token_id=0, args=args_th_kl, device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_th_eq["updated"], 1)
+        self.assertEqual(upd_th_eq["anchor_kl_groups"], 1)
+        self.assertLess(upd_th_eq["flow_kl"], 1e-10)
+        self.assertLess(upd_th_eq["tok_kl"], 1e-10)
+        self.assertLess(upd_th_eq["grad_norm"], 1e-6)
+
+        # Drift BOTH FlowReg and Upper-LoRA away from `Pi_ref` -> saturated `<think>` anchor actively restores BOTH!
+        with torch.no_grad():
+            mod.velocity_net.out_proj.weight.add_(0.45 * torch.randn_like(mod.velocity_net.out_proj.weight))
+            base.decoder_layers[4].o_proj.weight.add_(0.50 * torch.randn_like(base.decoder_layers[4].o_proj.weight))
+
+        def _eval_think_seq_kl():
+            full_inp = fg.append_completion_to_prompt(inp_t, fixed_comp)
+            with torch.no_grad():
+                r1_cur = fg._recompute_live_group_registers(wrapper, ro_th_anchor[0], [0], torch.device("cpu"))
+                o_cur, _, _ = wrapper.forward_with_registers(full_inp, override_registers=r1_cur, use_cache=False, logits_to_keep=6)
+                lp_cur = fg.extract_sequence_logprobs(o_cur.logits, fixed_comp)
+                with fg.use_reference_lora_weights(base, ref_lora):
+                    r1_ref = fg._recompute_live_group_registers(wrapper, ro_th_anchor[0], [0], torch.device("cpu"), flowreg_override=ref_mod)
+                    o_ref, _, _ = wrapper.forward_with_registers(full_inp, override_registers=r1_ref, use_cache=False, logits_to_keep=6)
+                    lp_ref = fg.extract_sequence_logprobs(o_ref.logits, fixed_comp)
+                diff = (lp_ref - lp_cur).clamp(-10.0, 10.0)
+                kl_vec = torch.exp(diff) - diff - 1.0
+                return float((fixed_w * kl_vec).sum().item())
+
+        kl_before = _eval_think_seq_kl()
+        self.assertGreater(kl_before, 1e-5)
+        upd_th_rest = fg.update_bilevel_policy(
+            wrapper=wrapper, flowreg_ref=ref_mod, ref_lora_tensors=ref_lora, rollouts=ro_th_anchor,
+            optimizer=torch.optim.AdamW(trainable, lr=2e-3), trainable_params=trainable,
+            pad_token_id=0, args=args_th_kl, device=torch.device("cpu"),
+        )
+        kl_after = _eval_think_seq_kl()
+        self.assertEqual(upd_th_rest["updated"], 1)
+        self.assertGreater(upd_th_rest["flow_kl"], 0.0)
+        self.assertGreater(upd_th_rest["tok_kl"], 0.0)
+        self.assertLess(kl_after, kl_before)
 
 
 if __name__ == "__main__":
