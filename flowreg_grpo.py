@@ -1699,7 +1699,9 @@ def options():
     p.add_argument("--cascade-order", choices=("coarse_to_fine", "fine_to_coarse"), default="coarse_to_fine",
                    help="Perceptual scale ordering for Cascade RL ('fine_to_coarse' provides controlled order-reversal ablation)")
     p.add_argument("--cascade-replay", type=float, default=0.25,
-                   help="Fraction of prompts per step in Stages >=2 anchored on prior-stage tasks (prevents forgetting & normal starvation)")
+                   help="Fraction of prompts per step in every Cascade stage anchored uniformly on non-target tasks (full 7-task manifold support)")
+    p.add_argument("--cascade-chain-alpha", type=float, default=0.50,
+                   help="Dual-Anchor Geodesic Barycenter weight alpha in Pi_ref^(k+1) <- (1-alpha)*Pi_SFT + alpha*Pi_theta^(k) (bounds multi-stage drift by delta/(1-alpha))")
     p.add_argument("--cascade-only-stage", type=int, choices=(0, 1, 2, 3), default=0,
                    help="0 = full 3-stage cascade; 1/2/3 = train single scale stage for controlled Euclidean Task-Soup merging ablation")
     p.add_argument("--merge-ckpts", type=Path, nargs="+", default=None,
@@ -1782,8 +1784,8 @@ def options():
     if args.cascade_rl:
         if "--no-pathwise-flow" not in explicit_cli:
             args.pathwise_flow = True
-        _set_preset("steps", "--steps", 150)
-        _set_preset("eval_every", "--eval-every", 42)
+        _set_preset("steps", "--steps", 120)
+        _set_preset("eval_every", "--eval-every", 33)
         _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 4)
         _set_preset("group_size_direct", "--group-size-direct", 4)
         _set_preset("think_prompts_per_step", "--think-prompts-per-step", 2)
@@ -1797,10 +1799,11 @@ def options():
         _set_preset("alpha_cf", "--alpha-cf", 0.25)
         _set_preset("format_bonus", "--format-bonus", 0.10)
         _set_preset("latent_logical_prob", "--latent-logical-prob", 0.20)
-        _set_preset("flow_lr", "--flow-lr", 3.5e-5)
-        _set_preset("lora_lr", "--lora-lr", 5.0e-6)
-        _set_preset("beta_flow", "--beta-flow", 0.15)
-        _set_preset("beta_tok", "--beta-tok", 0.12)
+        _set_preset("flow_lr", "--flow-lr", 1.5e-5)
+        _set_preset("lora_lr", "--lora-lr", 1.2e-6)
+        _set_preset("beta_flow", "--beta-flow", 0.45)
+        _set_preset("beta_tok", "--beta-tok", 0.40)
+        _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.50)
         _set_preset("prior_tau", "--prior-tau", 0.0)
     elif args.null_calibrated_rl:
         _set_preset("steps", "--steps", 120)
@@ -2091,9 +2094,11 @@ def build_cascade_schedule(
 
     schedule = []
     cur = 1
-    seen_prior_tasks = {}
     for st_i, (sp, n_st) in enumerate(zip(specs, counts)):
-        anchor_w = dict(seen_prior_tasks) if (st_i > 0 and rep > 0.0) else {}
+        # Maintain full 7-task manifold support in EVERY Cascade stage (C1, C2, C3):
+        # eliminates multi-stage covariate-shift blackouts (e.g. 0% DC/DD/DA during C1+C2) in any stage ordering!
+        non_target_w = {t_name: 1 for t_name in TASKS if t_name not in sp["target_weights"]}
+        anchor_w = non_target_w if rep > 0.0 else {}
         schedule.append({
             "stage_idx": st_i,
             "name": sp["name"],
@@ -2106,8 +2111,6 @@ def build_cascade_schedule(
             "anchor_weights": anchor_w,
             "replay_ratio": rep if anchor_w else 0.0,
         })
-        for t_name in sp["target_weights"]:
-            seen_prior_tasks[t_name] = 1
         cur += n_st
     return schedule
 
@@ -2239,6 +2242,38 @@ def materialize_rl_prompt_episode(
 
 
 @torch.no_grad()
+def _blend_lora_pair_qr_svd(b_orig, a_orig, b_live, a_live, alpha):
+    """SVD-exact rank-r refactorization of `(1 - alpha) * (B_0 @ A_0) + alpha * (B_k @ A_k)` in O(d * r^2) via thin QR."""
+    a_val = max(0.0, min(1.0, float(alpha)))
+    if a_val >= 1.0 - 1e-9 or b_orig is None or a_orig is None:
+        return b_live.detach().clone(), a_live.detach().clone()
+    if a_val <= 1e-9:
+        return b_orig.detach().to(device=b_live.device, dtype=b_live.dtype).clone(), a_orig.detach().to(device=a_live.device, dtype=a_live.dtype).clone()
+
+    rank = int(a_live.shape[0])
+    w0 = math.sqrt(max(0.0, 1.0 - a_val))
+    w1 = math.sqrt(max(0.0, a_val))
+    dev = b_live.device
+    dt_b, dt_a = b_live.dtype, a_live.dtype
+    m_b = torch.cat([w0 * b_orig.detach().cpu().float(), w1 * b_live.detach().cpu().float()], dim=1)
+    m_a_t = torch.cat([w0 * a_orig.detach().cpu().float(), w1 * a_live.detach().cpu().float()], dim=0).t().contiguous()
+    q_b, r_b = torch.linalg.qr(m_b, mode="reduced")
+    q_a, r_a = torch.linalg.qr(m_a_t, mode="reduced")
+    core = r_b @ r_a.t()
+    u_c, s_vals, vh_c = torch.linalg.svd(core, full_matrices=False)
+    r_eff = min(rank, int(s_vals.numel()))
+    sqrt_s = s_vals[:r_eff].clamp_min(0.0).sqrt()
+    u_full = q_b @ u_c[:, :r_eff]
+    vh_full = vh_c[:r_eff, :] @ q_a.t()
+
+    b_new = torch.zeros_like(b_live, device="cpu", dtype=torch.float32)
+    a_new = torch.zeros_like(a_live, device="cpu", dtype=torch.float32)
+    b_new[:, :r_eff] = u_full * sqrt_s.unsqueeze(0)
+    a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh_full
+    return b_new.to(device=dev, dtype=dt_b).contiguous(), a_new.to(device=dev, dtype=dt_a).contiguous()
+
+
+@torch.no_grad()
 def chain_reference_policy(
     flowreg_live,
     flowreg_ref,
@@ -2246,9 +2281,26 @@ def chain_reference_policy(
     ref_lora_tensors=None,
     optimizer=None,
     momentum_keep=0.25,
+    chain_alpha=1.0,
+    flowreg_origin_sd=None,
+    origin_lora_tensors=None,
 ):
-    """Update chained statistical-manifold reference policy Pi_ref^(k+1) <- Pi_theta^(k) atomically."""
-    flowreg_ref.load_state_dict(flowreg_live.state_dict())
+    """Update statistical-manifold reference policy Pi_ref^(k+1) <- (1 - alpha) * Pi_0 + alpha * Pi_theta^(k)."""
+    alpha = max(0.0, min(1.0, float(chain_alpha)))
+    live_sd = flowreg_live.state_dict()
+    if alpha >= 1.0 - 1e-9 or not flowreg_origin_sd:
+        flowreg_ref.load_state_dict(live_sd)
+    else:
+        blended_sd = {}
+        for k_name, t_live in live_sd.items():
+            t_orig = flowreg_origin_sd.get(k_name)
+            if torch.is_floating_point(t_live) and t_orig is not None:
+                acc = (1.0 - alpha) * t_orig.detach().to(device=t_live.device, dtype=torch.float32) + alpha * t_live.detach().float()
+                blended_sd[k_name] = acc.to(dtype=t_live.dtype)
+            else:
+                blended_sd[k_name] = t_live.detach().clone()
+        flowreg_ref.load_state_dict(blended_sd)
+
     flowreg_ref.eval()
     for p in flowreg_ref.parameters():
         p.requires_grad_(False)
@@ -2261,11 +2313,54 @@ def chain_reference_policy(
     lora_max_diff = 0.0
     if base_model_live is not None and ref_lora_tensors:
         live_map = dict(base_model_live.named_parameters())
-        for name, ref_t in ref_lora_tensors.items():
-            p_live = live_map.get(name)
-            if p_live is not None:
-                ref_t.copy_(p_live.detach())
-                lora_max_diff = max(lora_max_diff, float((p_live.detach().float() - ref_t.float()).abs().max().item()))
+        if alpha >= 1.0 - 1e-9 or not origin_lora_tensors:
+            for name, ref_t in ref_lora_tensors.items():
+                p_live = live_map.get(name)
+                if p_live is not None:
+                    ref_t.copy_(p_live.detach())
+                    lora_max_diff = max(lora_max_diff, float((p_live.detach().float() - ref_t.float()).abs().max().item()))
+        else:
+            handled_lora = set()
+            for name, ref_t in ref_lora_tensors.items():
+                if name in handled_lora:
+                    continue
+                if ".lora_A." in name:
+                    b_name = name.replace(".lora_A.", ".lora_B.")
+                    if (
+                        b_name in ref_lora_tensors
+                        and name in live_map
+                        and b_name in live_map
+                        and name in origin_lora_tensors
+                        and b_name in origin_lora_tensors
+                    ):
+                        b_new, a_new = _blend_lora_pair_qr_svd(
+                            origin_lora_tensors[b_name],
+                            origin_lora_tensors[name],
+                            live_map[b_name],
+                            live_map[name],
+                            alpha,
+                        )
+                        ref_lora_tensors[b_name].copy_(b_new)
+                        ref_lora_tensors[name].copy_(a_new)
+                        dw_live = live_map[b_name].detach().float() @ live_map[name].detach().float()
+                        dw_ref = ref_lora_tensors[b_name].float() @ ref_lora_tensors[name].float()
+                        lora_max_diff = max(lora_max_diff, float((dw_live - dw_ref).abs().max().item()))
+                        handled_lora.add(name)
+                        handled_lora.add(b_name)
+                        continue
+                p_live = live_map.get(name)
+                p_orig = origin_lora_tensors.get(name)
+                if p_live is not None:
+                    if p_orig is not None and torch.is_floating_point(p_live):
+                        bl_l = (
+                            (1.0 - alpha) * p_orig.detach().to(device=ref_t.device, dtype=torch.float32)
+                            + alpha * p_live.detach().to(device=ref_t.device, dtype=torch.float32)
+                        )
+                        ref_t.copy_(bl_l.to(dtype=ref_t.dtype))
+                    else:
+                        ref_t.copy_(p_live.detach())
+                    lora_max_diff = max(lora_max_diff, float((p_live.detach().float() - ref_t.float()).abs().max().item()))
+                handled_lora.add(name)
 
     if optimizer is not None:
         keep = float(momentum_keep)
@@ -2273,7 +2368,7 @@ def chain_reference_policy(
             if isinstance(st, dict) and torch.is_tensor(st.get("exp_avg")):
                 st["exp_avg"].mul_(keep)
 
-    return {"flow_max_diff": flow_max_diff, "lora_max_diff": lora_max_diff}
+    return {"flow_max_diff": flow_max_diff, "lora_max_diff": lora_max_diff, "chain_alpha": alpha}
 
 
 @torch.no_grad()
@@ -2514,6 +2609,19 @@ def run(args):
     for p in flowreg_ref.parameters():
         p.requires_grad_(False)
 
+    # Immutable CPU snapshot of Stage-1 origin Pi_SFT for Dual-Anchor Geodesic Barycenter Chaining (0 MB GPU overhead)
+    need_dual_anchor = bool(getattr(args, "cascade_rl", False) and float(getattr(args, "cascade_chain_alpha", 1.0)) < 1.0 - 1e-9)
+    flowreg_origin_sd = (
+        {k: v.detach().cpu().clone() for k, v in flowreg_ref.state_dict().items()}
+        if need_dual_anchor
+        else None
+    )
+    origin_lora_tensors = (
+        {k: v.detach().cpu().clone() for k, v in ref_lora_tensors.items()}
+        if (need_dual_anchor and ref_lora_tensors)
+        else None
+    )
+
     # Anchor Stage-1 register_embeds R_0 so Layer-0..4 context and Null-Equilibrium origin stay stationary!
     flowreg.register_embeds.requires_grad_(False)
 
@@ -2679,7 +2787,7 @@ def run(args):
             f"{s['label']}[{s['start_step']}..{s['end_step']}, eta={s['sde_eta']:.3f}, rep={int(round(100*s['replay_ratio']))}%]"
             for s in cascade_stages
         )
-        print(f"  Cascade: {casc_desc}", flush=True)
+        print(f"  Cascade: {casc_desc} | dual_anchor_alpha={args.cascade_chain_alpha:.2f}", flush=True)
     print(
         f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, fp_pen={args.fp_penalty}, "
         f"quiet_w={args.lambda_quiet}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
@@ -2749,9 +2857,6 @@ def run(args):
 
     t_run_start = time.monotonic()
     steps_this_session = 0
-    final_stage_entered = bool(
-        cascade_stages and len(cascade_stages) >= 2 and start_step >= int(cascade_stages[-1]["start_step"])
-    )
     win_acc = defaultdict(list)
     pbar = _make_pbar(args.steps, initial=start_step, desc="CF-FlowGRPO", unit="step")
 
@@ -3033,18 +3138,6 @@ def run(args):
 
             is_stage_boundary = (cur_stage is not None and step == int(cur_stage["end_step"]))
             if step % args.eval_every == 0 or step == args.steps or is_stage_boundary:
-                # Once the final Cascade stage (e.g. C3: Morphology DC+DD+DA) is evaluated, ensure incomplete early
-                # C1/C2 val peaks cannot lock `best_direct / best_think / best` out of Stage-C3 training (unless collapse > 1.5%p)!
-                in_final_cascade_stage = (
-                    cascade_stages is not None
-                    and len(cascade_stages) >= 2
-                    and cur_stage is not None
-                    and int(cur_stage["stage_idx"]) == len(cascade_stages) - 1
-                )
-                reanchor_final_stage = bool(in_final_cascade_stage and not final_stage_entered)
-                if reanchor_final_stage:
-                    final_stage_entered = True
-
                 tv = time.monotonic()
                 val_sc = evaluate_validation(
                     wrapper, processor, val_subset, letter_ids, device,
@@ -3052,11 +3145,7 @@ def run(args):
                 )
                 v_sec = time.monotonic() - tv
                 write_json(metrics_dir / f"val-{step:07d}.json", dict(step=step, **val_sc))
-                is_new_dir = (
-                    (val_sc["Macro Avg"] >= best_direct_val - 1.5)
-                    if reanchor_final_stage
-                    else (val_sc["Macro Avg"] > best_direct_val)
-                )
+                is_new_dir = float(val_sc["Macro Avg"]) > best_direct_val
                 if is_new_dir:
                     best_direct_val = float(val_sc["Macro Avg"])
                     _atomic_save_named("best_direct")
@@ -3076,11 +3165,7 @@ def run(args):
                     )
                     tv_sec = time.monotonic() - tt
                     write_json(metrics_dir / f"val-think-{step:07d}.json", dict(step=step, **tval_sc))
-                    is_new_th = (
-                        (tval_sc["Macro Avg"] >= best_think_val - 1.5)
-                        if reanchor_final_stage
-                        else (tval_sc["Macro Avg"] > best_think_val)
-                    )
+                    is_new_th = float(tval_sc["Macro Avg"]) > best_think_val
                     if is_new_th:
                         best_think_val = float(tval_sc["Macro Avg"])
                         _atomic_save_named("best_think")
@@ -3094,7 +3179,7 @@ def run(args):
                 else:
                     joint_now = float(val_sc["Macro Avg"])
 
-                is_new_joint = (joint_now >= best_val - 1.5) if reanchor_final_stage else (joint_now > best_val)
+                is_new_joint = joint_now > best_val
                 if is_new_joint:
                     best_val = joint_now
                     _atomic_save_named("best")
@@ -3102,10 +3187,8 @@ def run(args):
                     _atomic_save_named(f"stage_{int(cur_stage['stage_idx']) + 1}_end")
 
                 if is_stage_boundary and step < args.steps:
-                    # Save stage anchor BEFORE checkpointing trainer.pt so resume always finds `stage_{k}_anchor`
                     next_st = _stage_for_step(step + 1)
                     anchor_tag = f"stage_{int(next_st['stage_idx'])}_anchor"
-                    _atomic_save_named(anchor_tag)
                     ch_stats = chain_reference_policy(
                         flowreg,
                         flowreg_ref,
@@ -3113,9 +3196,16 @@ def run(args):
                         ref_lora_tensors=ref_lora_tensors,
                         optimizer=optimizer,
                         momentum_keep=0.25,
+                        chain_alpha=args.cascade_chain_alpha,
+                        flowreg_origin_sd=flowreg_origin_sd,
+                        origin_lora_tensors=origin_lora_tensors,
                     )
+                    # Persist the exact Dual-Anchor blended Pi_ref^(k+1) BEFORE trainer.pt so resume is 100% bit-identical!
+                    with use_reference_lora_weights(base_model, ref_lora_tensors):
+                        save_checkpoint(args.out / anchor_tag, flowreg_ref, base_model=base_model)
                     ch_msg = (
-                        f"  [Cascade Handoff @ Step {step}] Saved {anchor_tag} & Chained Pi_ref <- Pi_theta "
+                        f"  [Cascade Handoff @ Step {step}] Saved {anchor_tag} & Chained Pi_ref <- "
+                        f"{1.0 - ch_stats['chain_alpha']:.2f}*Pi_SFT + {ch_stats['chain_alpha']:.2f}*Pi_theta "
                         f"(flow_diff={ch_stats['flow_max_diff']:.2e}, lora_diff={ch_stats['lora_max_diff']:.2e}) "
                         f"-> Next: {next_st['label']} (eta={next_st['sde_eta']:.3f}, replay={int(round(100*next_st['replay_ratio']))}%)"
                     )

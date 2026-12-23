@@ -1303,7 +1303,7 @@ def options():
         if "--saliency-topk" not in explicit_cli:
             args.saliency_topk = 64
         if "--teacher-mode" not in explicit_cli:
-            args.teacher_mode = "visual_semantic"
+            args.teacher_mode = "register_aligned"
         if "--no-multi-scale-teacher" not in explicit_cli:
             args.multi_scale_teacher = True
         if "--no-grounded-think" not in explicit_cli:
@@ -1311,7 +1311,7 @@ def options():
         if "--latent-logical-prob" not in explicit_cli:
             args.latent_logical_prob = 0.20
         if "--think-prob" not in explicit_cli:
-            args.think_prob = 0.35
+            args.think_prob = 0.50
         if "--val-think-images" not in explicit_cli:
             args.val_think_images = 72
         if "--lambda-kl" not in explicit_cli:

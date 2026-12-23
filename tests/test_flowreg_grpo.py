@@ -919,11 +919,18 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertAlmostEqual(sched_180[0]["sde_eta"], 0.16, places=5)
         self.assertAlmostEqual(sched_180[1]["sde_eta"], 0.11, places=5)
         self.assertAlmostEqual(sched_180[2]["sde_eta"], 0.07, places=5)
+        for st_s in sched_180:
+            self.assertAlmostEqual(st_s["replay_ratio"], 0.25, places=5)
+            self.assertEqual(set(st_s["target_weights"]) | set(st_s["anchor_weights"]), set(fg.TASKS))
+            self.assertEqual(set(st_s["target_weights"]) & set(st_s["anchor_weights"]), set())
 
         rev_180 = fg.build_cascade_schedule(180, base_eta=0.16, replay_ratio=0.25, order="fine_to_coarse")
         self.assertEqual([s["num_steps"] for s in rev_180], [80, 50, 50])
         self.assertEqual(rev_180[0]["name"], "C3_morphology")
         self.assertEqual(rev_180[-1]["name"], "C1_equilibrium")
+        for st_r in rev_180:
+            self.assertAlmostEqual(st_r["replay_ratio"], 0.25, places=5)
+            self.assertEqual(set(st_r["target_weights"]) | set(st_r["anchor_weights"]), set(fg.TASKS))
 
         # 2. Stage-local cosine LR integral invariance: Stage C3 gets identical LR budget in forward vs reverse order!
         c3_fwd = sched_180[2]
@@ -1180,10 +1187,45 @@ class FlowRegGRPOTests(unittest.TestCase):
                 sys.argv = old_argv
             self.assertTrue(p_casc.cascade_rl)
             self.assertTrue(p_casc.pathwise_flow)
-            self.assertEqual(p_casc.steps, 150)
+            self.assertEqual(p_casc.steps, 120)
+            self.assertEqual(p_casc.eval_every, 33)
+            self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.50)
+            self.assertAlmostEqual(p_casc.flow_lr, 1.5e-5)
+            self.assertAlmostEqual(p_casc.lora_lr, 1.2e-6)
+            self.assertAlmostEqual(p_casc.beta_flow, 0.45)
+            self.assertAlmostEqual(p_casc.beta_tok, 0.40)
             self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
             self.assertEqual(len(p_mrg.merge_ckpts), 2)
+
+            # Verify Dual-Anchor Geodesic Barycenter Chaining (alpha=0.50):
+            # 1) FlowReg weights interpolate to exact 0.5 * W_0 + 0.5 * W_k
+            # 2) QR-SVD functional LoRA refactorization reproduces exact 0.5 * (B_0 @ A_0) + 0.5 * (B_k @ A_k)
+            b_orig_t = torch.zeros(12, 4)
+            a_orig_t = torch.zeros(4, 10)
+            b_orig_t[0:3, 0] = 2.0
+            a_orig_t[0, 0:4] = 1.5
+            b_live_t = torch.zeros(12, 4)
+            a_live_t = torch.zeros(4, 10)
+            b_live_t[6:9, 0] = 3.0
+            a_live_t[0, 5:9] = 2.0
+            b_bl, a_bl = fg._blend_lora_pair_qr_svd(b_orig_t, a_orig_t, b_live_t, a_live_t, alpha=0.50)
+            true_bary_dw = 0.50 * (b_orig_t @ a_orig_t) + 0.50 * (b_live_t @ a_live_t)
+            naive_bary_dw = (0.50 * b_orig_t + 0.50 * b_live_t) @ (0.50 * a_orig_t + 0.50 * a_live_t)
+            self.assertLess(float(((b_bl @ a_bl) - true_bary_dw).abs().max().item()), 1e-5)
+            self.assertGreater(float((naive_bary_dw - true_bary_dw).abs().max().item()), 1.0)
+
+            orig_sd_snap = {k_n: v_n.detach().clone() for k_n, v_n in mod.state_dict().items()}
+            mod_shifted = copy.deepcopy(mod)
+            with torch.no_grad():
+                mod_shifted.velocity_net.out_proj.weight.add_(0.40)
+            ref_dual = copy.deepcopy(mod)
+            ch_dual = fg.chain_reference_policy(
+                mod_shifted, ref_dual, chain_alpha=0.50, flowreg_origin_sd=orig_sd_snap
+            )
+            self.assertAlmostEqual(ch_dual["chain_alpha"], 0.50)
+            expected_mid = 0.50 * orig_sd_snap["velocity_net.out_proj.weight"] + 0.50 * mod_shifted.velocity_net.out_proj.weight
+            self.assertTrue(torch.allclose(ref_dual.velocity_net.out_proj.weight, expected_mid, atol=1e-6))
 
         # 8. Verify repeat_single_input broadcasts `_latent_op` across ALL G trajectories & RL DC 2x2 prior neutrality
         lat_spec = {"op": "omission", "dst_box": [0, 0, 340, 340], "src_box": [660, 660, 1000, 1000]}
