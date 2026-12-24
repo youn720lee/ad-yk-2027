@@ -69,8 +69,8 @@ class _AdapterAwareMockBackbone(nn.Module):
     def generate(self, input_ids, attention_mask=None, max_new_tokens=6, **kwargs):
         out = self.forward(input_ids=input_ids, attention_mask=attention_mask)
         top_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-        # Emit `<think>Box: [200, 300, 600, 700] defect</think>\nAnswer: B` tokens `[30, 31, 32, 21, 2]`
-        fixed = torch.tensor([[30, 31, 32, 21, 2]], device=input_ids.device, dtype=input_ids.dtype)
+        # Emit `<think>Box: [200, 300, 600, 700] defect</think>\nAnswer: B` tokens `[59, 60, 61, 21, 2]`
+        fixed = torch.tensor([[59, 60, 61, 21, 2]], device=input_ids.device, dtype=input_ids.dtype)
         step_len = min(int(max_new_tokens), int(fixed.shape[1]) + 1)
         seq = torch.cat([top_tok, fixed], dim=1)[:, :step_len]
         return torch.cat([input_ids, seq], dim=1)
@@ -85,17 +85,17 @@ class _MockDemoTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         s = str(text)
-        if len(s) == 1 and s in "ABCDEFGHIJ":
-            return [20 + "ABCDEFGHIJ".index(s)]
-        if len(s) == 2 and s[0] == " " and s[1] in "ABCDEFGHIJ":
-            return [40 + "ABCDEFGHIJ".index(s.strip())]
+        if len(s) == 1 and s in "ABCDEFGHIJK":
+            return [20 + "ABCDEFGHIJK".index(s)]
+        if len(s) == 2 and s[0] == " " and s[1] in "ABCDEFGHIJK":
+            return [40 + "ABCDEFGHIJK".index(s.strip())]
         return [15 + (ord(ch) % 5) for ch in s[:12]] or [15]
 
     def decode(self, ids, skip_special_tokens=True):
         toks = [int(x) for x in ids]
-        if len(toks) == 1 and 20 <= toks[0] <= 29:
-            return "ABCDEFGHIJ"[toks[0] - 20]
-        if 30 in toks and 21 in toks:
+        if len(toks) == 1 and 20 <= toks[0] <= 30:
+            return "ABCDEFGHIJK"[toks[0] - 20]
+        if 59 in toks and 21 in toks:
             return "<think>Box: [200, 300, 600, 700]; localized crack on center surface.</think>\nAnswer: B"
         return "Defective capsule with a localized center crack."
 
@@ -391,7 +391,20 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertIn("[A] 약 35% 채움", txt_on)
             self.assertIn("[B] 약 50% 채움", txt_on)
             self.assertIn("[C] 약 100% 가득 참", txt_on)
-            self.assertIn("SELECTED", txt_on)
+            # Verify unbiased uniform 20%-grid (0,20,40,60,80,100) + 11-bin 10%-grid (A..K) continuous Soft-Bin Expectation
+            unbiased_20 = fid.parse_flexible_options_text("0% (empty), 20% filled, 40% filled, 60% filled, 80% filled, 100% full")
+            est_35 = fid.compute_numeric_option_expectation(
+                unbiased_20, {"A": 0.0, "B": 0.25, "C": 0.75, "D": 0.0, "E": 0.0, "F": 0.0}
+            )
+            self.assertIsNotNone(est_35)
+            self.assertAlmostEqual(est_35["expected_pct"], 35.0, places=2)
+            self.assertAlmostEqual(est_35["top2_interp_pct"], 35.0, places=2)
+
+            grid_10 = fid.parse_flexible_options_text("0%, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 80%, 90%, 100%")
+            self.assertEqual(len(grid_10), 11)
+            self.assertEqual(grid_10["K"], "100%")
+
+            self.assertIn("Continuous Estimate :", txt_on)
 
             # 3. End-to-end scripted SSH terminal interactive session
             save_dir = root / "auto_vis"

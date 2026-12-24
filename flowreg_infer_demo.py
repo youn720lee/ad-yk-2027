@@ -154,10 +154,55 @@ def build_grounded_diagnosis_prompt(
 _BOX_COORD_RE = re.compile(
     r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
 )
-DEMO_OPTION_LETTERS = "ABCDEFGHIJ"
-_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Ja-j])\)?\s*[:.\-)]\s*(.+?)\s*$")
-_DEMO_THINK_ANS_RE = re.compile(r"(?i)answer\s*[:\-]\s*\(?([A-J])\)?(?:\b|$|[.)])")
-_DEMO_DIRECT_ANS_RE = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-J])(?:\s*$|[.):])")
+DEMO_OPTION_LETTERS = "ABCDEFGHIJK"
+_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Ka-k])\)?\s*[:.\-)]\s*(.+?)\s*$")
+_DEMO_THINK_ANS_RE = re.compile(r"(?i)answer\s*[:\-]\s*\(?([A-K])\)?(?:\b|$|[.)])")
+_DEMO_DIRECT_ANS_RE = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-K])(?:\s*$|[.):])")
+_PCT_RANGE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%?\s*(?:~|-|–|to)\s*(-?\d+(?:\.\d+)?)\s*%", re.IGNORECASE)
+_PCT_SINGLE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
+
+
+def compute_numeric_option_expectation(options: dict, probs: dict):
+    """If all MCQ options represent percentage values/ranges, compute continuous Soft-Bin Expectation & Top-2 Interpolation."""
+    if not options or not probs or len(options) < 2:
+        return None
+    anchors = {}
+    for k_opt, raw_txt in options.items():
+        txt = str(raw_txt or "")
+        m_rng = _PCT_RANGE_RE.search(txt)
+        if m_rng:
+            anchors[k_opt] = 0.5 * (float(m_rng.group(1)) + float(m_rng.group(2)))
+            continue
+        m_sng = _PCT_SINGLE_RE.search(txt)
+        if m_sng:
+            anchors[k_opt] = float(m_sng.group(1))
+            continue
+        return None
+
+    total_p = sum(max(0.0, float(probs.get(k, 0.0))) for k in anchors)
+    if total_p <= 1e-6:
+        return None
+
+    weights = {k: max(0.0, float(probs.get(k, 0.0))) / total_p for k in anchors}
+    expected_pct = sum(weights[k] * anchors[k] for k in anchors)
+    variance = sum(weights[k] * ((anchors[k] - expected_pct) ** 2) for k in anchors)
+    std_pct = math.sqrt(max(0.0, variance))
+
+    ranked = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)
+    if len(ranked) >= 2 and (ranked[0][1] + ranked[1][1]) > 1e-6:
+        k1, w1 = ranked[0]
+        k2, w2 = ranked[1]
+        top2_interp_pct = (w1 * anchors[k1] + w2 * anchors[k2]) / (w1 + w2)
+    else:
+        top2_interp_pct = expected_pct
+
+    return {
+        "unit": "%",
+        "anchors": {k: round(v, 2) for k, v in anchors.items()},
+        "expected_pct": round(expected_pct, 2),
+        "top2_interp_pct": round(top2_interp_pct, 2),
+        "std_pct": round(std_pct, 2),
+    }
 
 
 def _parse_demo_direct_prediction(raw_tok: str, options: dict) -> str:
@@ -180,14 +225,14 @@ def _parse_demo_thinking_prediction(raw_text: str, options: dict):
     if d_pred:
         return d_pred, cleaned
     last_line = after_think.splitlines()[-1].strip() if after_think else ""
-    m_end = re.search(r"\b([A-J])\.?$", last_line)
+    m_end = re.search(r"\b([A-K])\.?$", last_line)
     if m_end and m_end.group(1) in options:
         return m_end.group(1), cleaned
     return "", cleaned
 
 
 def parse_cli_options(raw_options):
-    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}` (up to 10 choices A-J)."""
+    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}` (up to 11 choices A-K)."""
     if not raw_options:
         return None
     if isinstance(raw_options, dict):
@@ -209,7 +254,7 @@ def parse_cli_options(raw_options):
             out[m.group(1).upper()] = m.group(2).strip()
         else:
             if idx >= len(letters):
-                raise ValueError(f"At most {len(letters)} options (A-J) supported; got {len(items)}")
+                raise ValueError(f"At most {len(letters)} options (A-K) supported; got {len(items)}")
             out[letters[idx]] = item
     if len(out) < 2:
         raise ValueError("Provide at least 2 MCQ options (e.g. --options 'A:No.' 'B:Yes.')")
@@ -1280,6 +1325,7 @@ class FlowRegDemoEngine:
                     )
                     route_note = f"Routed to <think> ({gate_tag})"
                 telem = self._aggregate_slot_telemetry(slot, [m_dir, m_th])
+                cont_est = compute_numeric_option_expectation(options, m_dir["probs"])
                 results_by_model[slot.key] = {
                     "label": slot.label,
                     "ckpt_dir": str(slot.ckpt_dir) if slot.ckpt_dir else None,
@@ -1288,6 +1334,7 @@ class FlowRegDemoEngine:
                     "options": dict(options),
                     "final_pred": final_p,
                     "final_text": options.get(final_p, ""),
+                    "continuous_estimate": cont_est,
                     "route": route_note,
                     "direct": m_dir,
                     "thinking": m_th,
@@ -1335,7 +1382,7 @@ DEFAULT_MCQ_OPTIONS = {
     "A": "Normal / 기준 상태와 동일",
     "B": "Abnormal / 기준 대비 변화 또는 불량 존재",
 }
-_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ja-j]\)?\s*[:.\-)])")
+_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ka-k]\)?\s*[:.\-)])")
 
 
 def format_options_inline(options: dict) -> str:
@@ -1592,6 +1639,12 @@ def format_demo_report(report):
                     tags.append("<think> Top1")
                 mark = f"  <-- [{' / '.join(tags)}]" if tags else ""
                 lines.append(f"       [{k_opt}] [{_prob_bar(pv)}] {100.0*pv:5.1f}%  {txt_opt}{mark}")
+            c_est = m_res.get("continuous_estimate")
+            if isinstance(c_est, dict):
+                lines.append(
+                    f"    Continuous Estimate : {c_est['expected_pct']:.1f}% (±{c_est['std_pct']:.1f}%p, Soft-Bin Expectation)  "
+                    f"|  Top-2 Local Interp: {c_est['top2_interp_pct']:.1f}%"
+                )
             box_str = f" | Box(px)={th['boxes_px']}" if th["boxes_px"] else ""
             th_opt_txt = m_res["options"].get(th["pred"], "")
             lines.append(
@@ -1715,8 +1768,14 @@ def render_demo_card_image(report, out_path):
             boxes_px = m_res["thinking"].get("boxes_px") or []
             tn = m_res["direct"].get("transport_norm")
             final_p = m_res["final_pred"]
+            c_est = m_res.get("continuous_estimate")
+            cont_tag = (
+                f" | Continuous={c_est['expected_pct']:.1f}% (Top2={c_est['top2_interp_pct']:.1f}%)"
+                if isinstance(c_est, dict)
+                else ""
+            )
             summary_rows.append(
-                (color, f"[{m_res['label']}] Selected=({final_p}) {m_res['final_text']} | conf={100.0*m_res['direct']['confidence']:.1f}% | dR={tn}")
+                (color, f"[{m_res['label']}] Selected=({final_p}) {m_res['final_text']}{cont_tag} | conf={100.0*m_res['direct']['confidence']:.1f}% | dR={tn}")
             )
             dist_parts = []
             for k_opt, txt_opt in m_res["options"].items():
@@ -1927,7 +1986,7 @@ def _edit_question_prompt(state: InteractiveSessionState, input_fn=input):
 
 
 def _edit_options_prompt(state: InteractiveSessionState, input_fn=input):
-    print("  [현재 등록된 전체 후보 Options (최대 A~J 10개)]", flush=True)
+    print("  [현재 등록된 전체 후보 Options (최대 A~K 11개 — 0%~100% 10% 간격 지원)]", flush=True)
     for k_opt, v_opt in state.options.items():
         print(f"    [{k_opt}] {v_opt}", flush=True)
     print(
