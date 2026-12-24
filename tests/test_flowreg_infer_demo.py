@@ -274,6 +274,35 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertEqual(rep_open["mode"], "custom_open")
             self.assertGreater(rep_open["models"]["cascaded"]["transport_norm"], 0.0)
 
+            # Case D: Labeled reference swapping (100% / 50% / 35%) and Multi-Reference (2+ refs)
+            r_35 = root / "liquid_35.png"
+            r_100 = root / "liquid_100.png"
+            Image.new("RGB", (320, 240), (30, 30, 30)).save(r_35)
+            Image.new("RGB", (320, 240), (200, 210, 220)).save(r_100)
+
+            p_single, l_single = fid.parse_reference_specs([f"100% filled={r_100}"])
+            self.assertEqual(len(p_single), 1)
+            self.assertEqual(l_single, ["100% filled"])
+            rep_lbl1 = engine.inspect_image(
+                q_img, ref_path=p_single, ref_labels=l_single,
+                question="How much liquid is filled in the sight-glass?",
+            )
+            self.assertEqual(rep_lbl1["ref_labels"], ["100% filled"])
+            self.assertIn("[100% filled]", fid.format_demo_report(rep_lbl1))
+
+            p_multi, l_multi = fid.parse_reference_specs([f"35% filled={r_35}", f"100% filled={r_100}"])
+            self.assertEqual(len(p_multi), 2)
+            self.assertEqual(l_multi, ["35% filled", "100% filled"])
+            rep_multi = engine.inspect_image(
+                q_img, ref_path=p_multi, ref_labels=l_multi,
+                question="Estimate the liquid fill percentage.",
+                options={"A": "35%", "B": "50%", "C": "100%"},
+            )
+            self.assertEqual(len(rep_multi["ref_paths"]), 2)
+            self.assertGreater(rep_multi["models"]["flowreg"]["direct"]["transport_norm"], 0.0)
+            vis_m = fid.render_demo_card_image(rep_multi, root / "card_multi_ref.png")
+            self.assertTrue(vis_m.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,6 +234,53 @@ def resolve_image_path(path_Like, mmad_images_root=DEFAULT_MMAD_IMAGES):
     raise FileNotFoundError(f"Image file not found: {s}")
 
 
+def parse_reference_specs(raw_refs, mmad_images_root=DEFAULT_MMAD_IMAGES):
+    """Parse 0, 1, or M reference arguments, each optionally tagged as `'label=path/to/ref.jpg'`.
+
+    Returns `(ref_paths_or_None, ref_labels_or_None)` where:
+      - 0 refs -> `(None, None)`
+      - 1 unlabeled ref -> `(Path, None)` (100% backward-compatible with single-path callers)
+      - 1 labeled ref or >=2 refs -> `([Path, ...], [label_or_empty, ...])`
+    """
+    if raw_refs is None:
+        return None, None
+    if isinstance(raw_refs, (str, Path)):
+        items = [str(raw_refs).strip()]
+    else:
+        items = [str(x).strip() for x in raw_refs if x is not None and str(x).strip()]
+    items = [s for s in items if s and s.lower() not in ("none", "null", "-")]
+    if not items:
+        return None, None
+
+    paths = []
+    labels = []
+    for item in items:
+        # First check if the literal string is already a valid path (handles filenames containing '=')
+        try:
+            direct_p = resolve_image_path(item, mmad_images_root=mmad_images_root)
+            paths.append(direct_p)
+            labels.append("")
+            continue
+        except FileNotFoundError:
+            pass
+
+        if "=" in item:
+            lhs, rhs = item.split("=", 1)
+            lhs_s, rhs_s = lhs.strip(), rhs.strip()
+            if lhs_s and rhs_s:
+                paths.append(resolve_image_path(rhs_s, mmad_images_root=mmad_images_root))
+                labels.append(lhs_s)
+                continue
+
+        # Fall through to standard FileNotFoundError with clean message
+        paths.append(resolve_image_path(item, mmad_images_root=mmad_images_root))
+        labels.append("")
+
+    if len(paths) == 1 and not labels[0]:
+        return paths[0], None
+    return paths, labels
+
+
 def lookup_auto_mmad_reference(query_path, mmad_images_root=DEFAULT_MMAD_IMAGES, mmad_json_path=DEFAULT_MMAD_JSON, template="similar"):
     """Optional helper (`--auto-mmad-ref`): find 1-shot normal reference if `query_path` belongs to MMAD."""
     q_res = Path(query_path).resolve()
@@ -297,10 +344,11 @@ def _split_after_last_vision_end(prompt_str, vision_end_token="<|vision_end|>"):
     return prompt_str[:cut], prompt_str[cut:]
 
 
-def prepare_image_prompt_bundle(processor, query_path, ref_path, specs):
-    """Encode `(query_path, optional ref_path)` ONCE for 1..N prompt specs `[{question, options, thinking}, ...]`.
+def prepare_image_prompt_bundle(processor, query_path, ref_path, specs, ref_labels=None):
+    """Encode `(query_path, optional 1..M ref_path)` ONCE for 1..N prompt specs.
 
     Works identically for:
+      - Multi-Reference inputs (`ref_path=[r1, r2, ...]` -> `[r1_pil, ..., query_pil]`)
       - 2-image Reference-Guided inputs (`ref_path` provided -> `[ref_pil, query_pil]`)
       - 1-image Standalone inputs (`ref_path is None` -> `[query_pil]`)
     """
@@ -311,26 +359,41 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs):
         query_pil = q_im.convert("RGB")
     query_size = query_pil.size  # (W, H)
 
-    if ref_path is not None:
-        with Image.open(ref_path) as r_im:
-            ref_pil = r_im.convert("RGB")
-        ref_size = ref_pil.size
-        imgs = [ref_pil, query_pil]
-        expected_ve = 2
+    if isinstance(ref_path, (list, tuple)):
+        ref_list = [Path(r) for r in ref_path if r is not None]
+    elif ref_path is not None:
+        ref_list = [Path(ref_path)]
     else:
-        ref_pil = None
+        ref_list = []
+
+    ref_pils = []
+    ref_sizes = []
+    for rp in ref_list:
+        with Image.open(rp) as r_im:
+            rp_pil = r_im.convert("RGB")
+        ref_pils.append(rp_pil)
+        ref_sizes.append(rp_pil.size)
+
+    if ref_pils:
+        ref_size = ref_sizes[0]
+        imgs = ref_pils + [query_pil]
+        expected_ve = len(ref_pils) + 1
+    else:
         ref_size = None
         imgs = [query_pil]
         expected_ve = 1
+
+    eff_ref_arg = ref_list if (len(ref_list) >= 2 or ref_labels) else (ref_list[0] if ref_list else None)
 
     prompt_strs = []
     for sp in specs:
         chat = build_student_chat(
             query_path=query_path,
-            ref_path=ref_path,
+            ref_path=eff_ref_arg,
             question=sp["question"],
             options=sp.get("options"),
             thinking=bool(sp.get("thinking", False)),
+            ref_labels=ref_labels,
         )
         prompt_strs.append(
             processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
@@ -390,20 +453,25 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs):
     def _encode_followup_question(q_text):
         chat_f = build_student_chat(
             query_path=query_path,
-            ref_path=ref_path,
+            ref_path=eff_ref_arg,
             question=q_text,
             options=None,
             thinking=False,
+            ref_labels=ref_labels,
         )
         p_str_f = processor.apply_chat_template(chat_f, tokenize=False, add_generation_prompt=True)
         return _encode_prompt_str(p_str_f)
 
+    lbl_out = [str(x) for x in (ref_labels or [])] if ref_list else []
     return {
         "query_path": str(query_path),
-        "ref_path": str(ref_path) if ref_path is not None else None,
-        "has_reference": ref_path is not None,
+        "ref_path": str(ref_list[0]) if len(ref_list) == 1 else ([str(p) for p in ref_list] if ref_list else None),
+        "ref_paths": [str(p) for p in ref_list],
+        "ref_labels": lbl_out,
+        "has_reference": len(ref_list) > 0,
         "query_size": query_size,
         "ref_size": ref_size,
+        "ref_sizes": [list(sz) for sz in ref_sizes],
         "inputs_list": encoded_list,
         "encode_followup": _encode_followup_question,
     }
@@ -704,9 +772,10 @@ class FlowRegDemoEngine:
         lang="en",
         max_new_tokens=160,
         adaptive_margin=0.22,
+        ref_labels=None,
     ):
         """Run end-to-end demo across all loaded slots (`FlowReg`, `Cascaded-FlowGRPO`, optional `Baseline`)."""
-        has_ref = ref_path is not None
+        has_ref = bool(ref_path) if isinstance(ref_path, (list, tuple)) else (ref_path is not None)
         if question is None and options is None:
             mode = "auto_suite"
             specs = [
@@ -727,7 +796,9 @@ class FlowRegDemoEngine:
                 {"tag": "open_custom", "question": str(question).strip(), "options": None, "thinking": False},
             ]
 
-        bundle = prepare_image_prompt_bundle(self.processor, query_path, ref_path, specs)
+        bundle = prepare_image_prompt_bundle(
+            self.processor, query_path, ref_path, specs, ref_labels=ref_labels
+        )
         q_size = bundle["query_size"]
         inp_list = bundle["inputs_list"]
 
@@ -827,9 +898,12 @@ class FlowRegDemoEngine:
             "mode": mode,
             "query_path": bundle["query_path"],
             "ref_path": bundle["ref_path"],
+            "ref_paths": bundle["ref_paths"],
+            "ref_labels": bundle["ref_labels"],
             "has_reference": bundle["has_reference"],
             "query_size": list(bundle["query_size"]),
             "ref_size": list(bundle["ref_size"]) if bundle["ref_size"] else None,
+            "ref_sizes": bundle["ref_sizes"],
             "models": results_by_model,
         }
 
@@ -845,13 +919,22 @@ def format_demo_report(report):
     sep = "=" * 100
     sub = "-" * 100
     lines.append(sep)
-    ref_desc = (
-        f"{report['ref_path']} ({report['ref_size'][0]}x{report['ref_size'][1]})"
-        if report["has_reference"]
-        else "NONE (Single-Image Standalone Mode — 양품 참조 미사용)"
-    )
+    ref_paths = report.get("ref_paths") or ([report["ref_path"]] if report.get("ref_path") else [])
+    ref_labels = report.get("ref_labels") or []
+    ref_sizes = report.get("ref_sizes") or ([report["ref_size"]] if report.get("ref_size") else [])
+    if report["has_reference"] and ref_paths:
+        parts_r = []
+        for idx_r, rp in enumerate(ref_paths):
+            lbl_r = ref_labels[idx_r] if (idx_r < len(ref_labels) and ref_labels[idx_r]) else ""
+            sz_r = ref_sizes[idx_r] if idx_r < len(ref_sizes) else None
+            sz_txt = f" ({sz_r[0]}x{sz_r[1]})" if sz_r else ""
+            tag_txt = f"[{lbl_r}] " if lbl_r else ""
+            parts_r.append(f"{tag_txt}{rp}{sz_txt}")
+        ref_desc = "  |  ".join(parts_r)
+    else:
+        ref_desc = "NONE (Single-Image Standalone Mode — 양품 참조 미사용)"
     lines.append(f"  Query Image     : {report['query_path']} ({report['query_size'][0]}x{report['query_size'][1]})")
-    lines.append(f"  Normal Ref      : {ref_desc}")
+    lines.append(f"  Reference(s)    : {ref_desc}")
     lines.append(f"  Inspection Mode : {report['mode']}")
     lines.append(sep)
 
@@ -976,9 +1059,25 @@ def render_demo_card_image(report, out_path):
             sy2 = max(sy1 + 2, min(qh - 1, int(round(bx[3] * q_scale)) + idx_m * 2))
             q_draw.rectangle([sx1, sy1, sx2, sy2], outline=color, width=3)
 
-    if report["has_reference"] and report["ref_path"]:
-        with Image.open(report["ref_path"]) as r_raw:
-            r_panel, _ = _fit_panel(r_raw.convert("RGB"), target_h=panel_h)
+    ref_paths = report.get("ref_paths") or ([report["ref_path"]] if report.get("ref_path") else [])
+    if report["has_reference"] and ref_paths:
+        if len(ref_paths) == 1:
+            with Image.open(ref_paths[0]) as r_raw:
+                r_panel, _ = _fit_panel(r_raw.convert("RGB"), target_h=panel_h)
+        else:
+            sub_h = max(80, (panel_h - 6 * (len(ref_paths) - 1)) // len(ref_paths))
+            sub_panels = []
+            max_w = 180
+            for rp in ref_paths:
+                with Image.open(rp) as r_raw:
+                    sp, _ = _fit_panel(r_raw.convert("RGB"), target_h=sub_h)
+                sub_panels.append(sp)
+                max_w = max(max_w, sp.size[0])
+            r_panel = Image.new("RGB", (max_w, panel_h), (15, 23, 42))
+            y_cur = 0
+            for sp in sub_panels:
+                r_panel.paste(sp, ((max_w - sp.size[0]) // 2, min(panel_h - sp.size[1], y_cur)))
+                y_cur += sp.size[1] + 6
     else:
         r_panel = Image.new("RGB", (260, panel_h), (30, 41, 59))
         rd = ImageDraw.Draw(r_panel)
@@ -1038,7 +1137,11 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args):
         try:
             parts = shlex.split(raw_line)
             q_path = resolve_image_path(parts[0], mmad_images_root=args.mmad_images)
-            r_path = resolve_image_path(parts[1], mmad_images_root=args.mmad_images) if len(parts) >= 2 else None
+            r_path, r_labels = (
+                parse_reference_specs(parts[1:], mmad_images_root=args.mmad_images)
+                if len(parts) >= 2
+                else (None, None)
+            )
             if r_path is None and args.auto_mmad_ref:
                 r_path = lookup_auto_mmad_reference(
                     q_path, mmad_images_root=args.mmad_images, mmad_json_path=args.mmad_json
@@ -1061,6 +1164,7 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args):
                 lang=args.lang,
                 max_new_tokens=args.max_new_tokens,
                 adaptive_margin=args.adaptive_margin,
+                ref_labels=r_labels,
             )
             print(format_demo_report(rep), flush=True)
 
@@ -1078,7 +1182,8 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args):
 def build_arg_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--image", type=str, default=None, help="검사할 제품 이미지 경로 (파일 경로 또는 data/mmad 상대 경로)")
-    p.add_argument("--ref", type=str, default=None, help="선택 사항: 정상(양품) 참조 이미지 경로 (생략 시 단일 이미지 모드로 동작)")
+    p.add_argument("--ref", nargs="+", default=None,
+                   help="선택 사항: 1~N개 참조 이미지 경로 (단독 경로 또는 '상태설명=파일경로' 형식 지원, 생략 시 단일 이미지 모드)")
     p.add_argument("--auto-mmad-ref", action="store_true", default=False,
                    help="--ref 미지정 시 MMAD 소속 이미지면 mmad.json의 similar 정상 참조를 자동 매칭")
     p.add_argument("--interactive", action="store_true", default=False,
@@ -1135,7 +1240,7 @@ def main(argv=None):
         return 0
 
     q_path = resolve_image_path(args.image, mmad_images_root=args.mmad_images)
-    r_path = resolve_image_path(args.ref, mmad_images_root=args.mmad_images) if args.ref else None
+    r_path, r_labels = parse_reference_specs(args.ref, mmad_images_root=args.mmad_images) if args.ref else (None, None)
     if r_path is None and args.auto_mmad_ref:
         r_path = lookup_auto_mmad_reference(
             q_path, mmad_images_root=args.mmad_images, mmad_json_path=args.mmad_json
@@ -1149,6 +1254,7 @@ def main(argv=None):
         lang=args.lang,
         max_new_tokens=args.max_new_tokens,
         adaptive_margin=args.adaptive_margin,
+        ref_labels=r_labels,
     )
     print(format_demo_report(report), flush=True)
 

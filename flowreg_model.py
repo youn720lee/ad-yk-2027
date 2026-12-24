@@ -854,8 +854,23 @@ class RegisterVelocityNet(nn.Module):
                     r_idx = ((vis_roles[b] == 1) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
                     q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
                     if r_idx.numel() > 0:
-                        pr = _normalized_2d_coords(r_idx.numel(), grid_hw=r_hw, device=v.device)
-                        row_pos[r_idx] = self.vis_pos_proj(build_2d_fourier_features(pr, self.pos2d_bands))
+                        ref_spans = g_info.get("ref_spans") if isinstance(g_info, dict) else None
+                        if (
+                            isinstance(ref_spans, list)
+                            and len(ref_spans) >= 2
+                            and sum(int(cnt) for cnt, _ in ref_spans) == int(r_idx.numel())
+                        ):
+                            off_r = 0
+                            for cnt_i, hw_i in ref_spans:
+                                cnt_i = int(cnt_i)
+                                if cnt_i > 0:
+                                    sub_idx = r_idx[off_r : off_r + cnt_i]
+                                    pr_i = _normalized_2d_coords(cnt_i, grid_hw=hw_i, device=v.device)
+                                    row_pos[sub_idx] = self.vis_pos_proj(build_2d_fourier_features(pr_i, self.pos2d_bands))
+                                    off_r += cnt_i
+                        else:
+                            pr = _normalized_2d_coords(r_idx.numel(), grid_hw=r_hw, device=v.device)
+                            row_pos[r_idx] = self.vis_pos_proj(build_2d_fourier_features(pr, self.pos2d_bands))
                     if q_idx.numel() > 0:
                         pq = _normalized_2d_coords(q_idx.numel(), grid_hw=q_hw, device=v.device)
                         row_pos[q_idx] = self.vis_pos_proj(build_2d_fourier_features(pq, self.pos2d_bands))
@@ -1617,6 +1632,22 @@ def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_toke
     return insert_pos, roles
 
 
+def _contiguous_role_counts(roles_1d, target_role, input_ids_row=None, vision_end_id=None):
+    """Count token lengths of each distinct image span matching `target_role` (supports 1..M reference images)."""
+    counts = []
+    cur = 0
+    ids_list = input_ids_row.tolist() if torch.is_tensor(input_ids_row) else list(input_ids_row or [])
+    for idx, r in enumerate(roles_1d):
+        if int(r) == int(target_role):
+            cur += 1
+        elif ids_list and vision_end_id is not None and ids_list[idx] == int(vision_end_id) and cur > 0:
+            counts.append(cur)
+            cur = 0
+    if cur > 0:
+        counts.append(cur)
+    return counts
+
+
 def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id, image_token_id):
     """Insert K register placeholder tokens right after the query image's <|vision_end|>."""
     input_ids = inputs["input_ids"]
@@ -1641,18 +1672,21 @@ def insert_register_tokens(inputs, reg_token_ids, vision_start_id, vision_end_id
 
     for b in range(bsz):
         ins, roles = locate_visual_spans(input_ids[b], vision_start_id, vision_end_id, image_token_id)
-        n_ref_tok = sum(1 for r in roles if r == 1)
+        ref_counts = _contiguous_role_counts(roles, 1, input_ids_row=input_ids[b], vision_end_id=vision_end_id)
         n_qry_tok = sum(1 for r in roles if r == 2)
         ref_hw = qry_hw = None
-        if n_ref_tok > 0:
-            if grid_cursor < n_grid_rows:
-                ref_hw = _resolve_span_grid_hw(grid_thw[grid_cursor], n_ref_tok)
+        ref_spans = []
+        for n_ri in ref_counts:
+            hw_i = _resolve_span_grid_hw(grid_thw[grid_cursor], n_ri) if grid_cursor < n_grid_rows else None
+            ref_spans.append((int(n_ri), hw_i))
             grid_cursor += 1
+        if len(ref_spans) == 1:
+            ref_hw = ref_spans[0][1]
         if n_qry_tok > 0:
             if grid_cursor < n_grid_rows:
                 qry_hw = _resolve_span_grid_hw(grid_thw[grid_cursor], n_qry_tok)
             grid_cursor += 1
-        span_grids.append({"ref": ref_hw, "qry": qry_hw})
+        span_grids.append({"ref": ref_hw, "ref_spans": ref_spans, "qry": qry_hw})
 
         row_ids = torch.cat([input_ids[b, :ins], reg_ids, input_ids[b, ins:]], dim=0)
         row_mask = torch.cat([
@@ -2276,14 +2310,39 @@ THINKING_INSTRUCTION_SUFFIX = (
 )
 
 
-def build_student_chat(query_path, ref_path, question, options=None, thinking=False):
-    """Build the EXACT evaluate_full_qwen.py chat format (plus optional Thinking mode)."""
+def build_student_chat(query_path, ref_path, question, options=None, thinking=False, ref_labels=None):
+    """Build the EXACT evaluate_full_qwen.py chat format (plus optional Thinking & Multi/Labeled References)."""
     content = []
-    if ref_path is not None:
+    if isinstance(ref_path, (list, tuple)):
+        ref_list = [r for r in ref_path if r is not None]
+    elif ref_path is not None:
+        ref_list = [ref_path]
+    else:
+        ref_list = []
+
+    lbl_list = list(ref_labels) if isinstance(ref_labels, (list, tuple)) else (
+        [ref_labels] if ref_labels is not None else []
+    )
+    has_any_label = any(bool(str(x).strip()) for x in lbl_list if x is not None)
+
+    if len(ref_list) == 1 and not has_any_label:
+        # 100% bit-identical official MMAD 1-shot prompt
         content.extend([
             {"type": "text", "text": "Inspect the product using this normal reference image."},
-            {"type": "image", "image": str(ref_path)},
+            {"type": "image", "image": str(ref_list[0])},
         ])
+    elif len(ref_list) >= 1:
+        for idx_r, r_item in enumerate(ref_list):
+            lbl_i = str(lbl_list[idx_r]).strip() if (idx_r < len(lbl_list) and lbl_list[idx_r] is not None) else ""
+            if len(ref_list) == 1:
+                hdr_r = f"Reference image ({lbl_i}):"
+            else:
+                hdr_r = f"Reference image {idx_r + 1}" + (f" ({lbl_i}):" if lbl_i else ":")
+            content.extend([
+                {"type": "text", "text": hdr_r},
+                {"type": "image", "image": str(r_item)},
+            ])
+
     if options is not None:
         opts = "\n".join(f"{k}. {v}" for k, v in options.items())
         tail = THINKING_INSTRUCTION_SUFFIX if thinking else "Reply with the option letter only."
