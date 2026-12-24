@@ -85,16 +85,16 @@ class _MockDemoTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         s = str(text)
-        if s in ("A", "B", "C", "D", "E"):
-            return [20 + "ABCDE".index(s)]
-        if s in (" A", " B", " C", " D", " E"):
-            return [25 + "ABCDE".index(s.strip())]
-        return [15 + (ord(ch) % 10) for ch in s[:12]] or [15]
+        if len(s) == 1 and s in "ABCDEFGHIJ":
+            return [20 + "ABCDEFGHIJ".index(s)]
+        if len(s) == 2 and s[0] == " " and s[1] in "ABCDEFGHIJ":
+            return [40 + "ABCDEFGHIJ".index(s.strip())]
+        return [15 + (ord(ch) % 5) for ch in s[:12]] or [15]
 
     def decode(self, ids, skip_special_tokens=True):
         toks = [int(x) for x in ids]
-        if len(toks) == 1 and 20 <= toks[0] <= 24:
-            return "ABCDE"[toks[0] - 20]
+        if len(toks) == 1 and 20 <= toks[0] <= 29:
+            return "ABCDEFGHIJ"[toks[0] - 20]
         if 30 in toks and 21 in toks:
             return "<think>Box: [200, 300, 600, 700]; localized crack on center surface.</think>\nAnswer: B"
         return "Defective capsule with a localized center crack."
@@ -419,9 +419,12 @@ class FlowRegInferDemoTests(unittest.TestCase):
                 # Turn 3: Enter keeps sticky img_50 AND Enter keeps sticky 35% ref!
                 "",
                 "",
-                # Inspect options ('o') and press Enter to keep unchanged, then exit
+                # Inspect options ('o') and press Enter to keep unchanged, then add '+ 약 75% 채움' & '+ 약 90% 채움, 약 95% 채움', delete '- E', then exit
                 "o",
                 "",
+                "+ 약 75% 채움",
+                "o + 약 90% 채움, 약 95% 채움",
+                "o - E",
                 "exit",
             ])
             buf = io.StringIO()
@@ -433,7 +436,16 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertEqual(final_state.mode, "question-options")
             self.assertFalse(final_state.include_baseline)
             self.assertEqual(final_state.question, "참조 대비 액체 충전율을 추정해 주세요.")
-            self.assertEqual(final_state.options, opts_3)
+            self.assertEqual(
+                final_state.options,
+                {
+                    "A": "약 35% 채움",
+                    "B": "약 50% 채움",
+                    "C": "약 100% 가득 참",
+                    "D": "약 75% 채움",
+                    "E": "약 95% 채움",
+                },
+            )
             self.assertIn("약 35% 채움", term_out)
             self.assertIn("약 50% 채움", term_out)
             self.assertIn("약 100% 가득 참", term_out)

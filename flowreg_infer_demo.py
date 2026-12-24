@@ -154,11 +154,40 @@ def build_grounded_diagnosis_prompt(
 _BOX_COORD_RE = re.compile(
     r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
 )
-_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Ea-e])\)?\s*[:.\-)]\s*(.+?)\s*$")
+DEMO_OPTION_LETTERS = "ABCDEFGHIJ"
+_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Ja-j])\)?\s*[:.\-)]\s*(.+?)\s*$")
+_DEMO_THINK_ANS_RE = re.compile(r"(?i)answer\s*[:\-]\s*\(?([A-J])\)?(?:\b|$|[.)])")
+_DEMO_DIRECT_ANS_RE = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-J])(?:\s*$|[.):])")
+
+
+def _parse_demo_direct_prediction(raw_tok: str, options: dict) -> str:
+    pred, _ = parse_prediction(raw_tok, options)
+    if pred:
+        return pred
+    m = _DEMO_DIRECT_ANS_RE.match(str(raw_tok or "").strip())
+    return m.group(1).upper() if (m and m.group(1).upper() in options) else ""
+
+
+def _parse_demo_thinking_prediction(raw_text: str, options: dict):
+    pred, cleaned = parse_thinking_prediction(raw_text, options)
+    if pred:
+        return pred, cleaned
+    after_think = cleaned.split("</think>")[-1].strip() if "</think>" in cleaned else cleaned
+    matches = _DEMO_THINK_ANS_RE.findall(after_think)
+    if matches and matches[-1].upper() in options:
+        return matches[-1].upper(), cleaned
+    d_pred = _parse_demo_direct_prediction(after_think, options)
+    if d_pred:
+        return d_pred, cleaned
+    last_line = after_think.splitlines()[-1].strip() if after_think else ""
+    m_end = re.search(r"\b([A-J])\.?$", last_line)
+    if m_end and m_end.group(1) in options:
+        return m_end.group(1), cleaned
+    return "", cleaned
 
 
 def parse_cli_options(raw_options):
-    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}`."""
+    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}` (up to 10 choices A-J)."""
     if not raw_options:
         return None
     if isinstance(raw_options, dict):
@@ -172,7 +201,7 @@ def parse_cli_options(raw_options):
             raise ValueError("JSON --options must be a dict with at least 2 choices")
         return {str(k).strip().upper(): str(v).strip() for k, v in parsed.items()}
 
-    letters = "ABCDE"
+    letters = DEMO_OPTION_LETTERS
     out = {}
     for idx, item in enumerate(items):
         m = _OPT_PREFIX_RE.match(item)
@@ -180,7 +209,7 @@ def parse_cli_options(raw_options):
             out[m.group(1).upper()] = m.group(2).strip()
         else:
             if idx >= len(letters):
-                raise ValueError(f"At most {len(letters)} options (A-E) supported; got {len(items)}")
+                raise ValueError(f"At most {len(letters)} options (A-J) supported; got {len(items)}")
             out[letters[idx]] = item
     if len(out) < 2:
         raise ValueError("Provide at least 2 MCQ options (e.g. --options 'A:No.' 'B:Yes.')")
@@ -787,7 +816,7 @@ class FlowRegDemoEngine:
         if not self.slots:
             raise ValueError("FlowRegDemoEngine requires at least one active ModelSlot")
         self.device = device or next(base_model.parameters()).device
-        self.letter_ids = resolve_option_letter_ids(processor.tokenizer)
+        self.letter_ids = resolve_option_letter_ids(processor.tokenizer, letters=tuple(DEMO_OPTION_LETTERS))
         pad_id = getattr(processor.tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = getattr(processor.tokenizer, "eos_token_id", 0)
@@ -979,7 +1008,7 @@ class FlowRegDemoEngine:
         else:
             top_id = int(logits_1d.argmax().item())
             raw_tok = self.processor.tokenizer.decode([top_id], skip_special_tokens=True)
-            pred, _ = parse_prediction(raw_tok, options)
+            pred = _parse_demo_direct_prediction(raw_tok, options)
             top1 = 0.0
             margin = 0.0
         return {
@@ -1021,7 +1050,7 @@ class FlowRegDemoEngine:
             self.base_model, slot, inp_gpu, generated_tokens=n_gen, include_vision=include_vision_flops, logits_kept=1
         )
         raw_text = self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-        pred, cleaned = parse_thinking_prediction(raw_text, options)
+        pred, cleaned = _parse_demo_thinking_prediction(raw_text, options)
         box_info = extract_boxes_from_text(cleaned, image_size=query_size)
         rationale = cleaned.split("</think>", 1)[0].replace("<think>", "").strip() if "</think>" in cleaned else cleaned
         return {
@@ -1306,7 +1335,7 @@ DEFAULT_MCQ_OPTIONS = {
     "A": "Normal / 기준 상태와 동일",
     "B": "Abnormal / 기준 대비 변화 또는 불량 존재",
 }
-_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ea-e]\)?\s*[:.\-)])")
+_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ja-j]\)?\s*[:.\-)])")
 
 
 def format_options_inline(options: dict) -> str:
@@ -1338,6 +1367,59 @@ def parse_flexible_options_text(raw_text: str) -> dict:
     except ValueError:
         toks = [t for t in s.split() if t]
     return parse_cli_options(toks)
+
+
+def apply_options_edit(current_options: dict, raw_input: str) -> dict:
+    """Apply replace, incremental add (`+ ...`), single-letter update (`B: ...`), or delete (`- C`) to options."""
+    s = str(raw_input or "").strip()
+    if not s:
+        return dict(current_options)
+
+    cur = dict(sorted((current_options or {}).items()))
+
+    # 1. Incremental ADD (`+ 새 보기` or `+ 보기1, 보기2` or `+ D:새 보기`)
+    if s.startswith("+") or s.lower().startswith("add "):
+        body = s[1:].strip() if s.startswith("+") else s[4:].strip()
+        if not body:
+            raise ValueError("추가할 보기 내용을 입력해 주세요 (예: + 약 75% 채움)")
+        chunks = [body]
+        for sep in ("|", ";", ","):
+            if sep in body:
+                chunks = [c.strip().strip("'\"") for c in body.split(sep) if c.strip().strip("'\"")]
+                break
+        for ch_item in chunks:
+            m = _OPT_PREFIX_RE.match(ch_item)
+            if m:
+                cur[m.group(1).upper()] = m.group(2).strip()
+            else:
+                next_letter = next((L for L in DEMO_OPTION_LETTERS if L not in cur), None)
+                if next_letter is None:
+                    raise ValueError(f"최대 {len(DEMO_OPTION_LETTERS)}개(A-J)까지 보기를 추가할 수 있습니다.")
+                cur[next_letter] = ch_item.strip("'\"")
+        return dict(sorted(cur.items()))
+
+    # 2. Incremental DELETE (`- C` or `del C` or `- C, D`) with clean A..N re-indexing
+    if s.startswith("-") or s.lower().startswith("del "):
+        body = s[1:].strip() if s.startswith("-") else s[4:].strip()
+        rem_keys = {tok.strip(".,()[]: ").upper() for tok in re.split(r"[\s,|;]+", body) if tok.strip()}
+        kept_vals = [v for k, v in sorted(cur.items()) if k not in rem_keys]
+        if len(kept_vals) < 2:
+            raise ValueError("객관식 보기는 최소 2개 이상 남아야 합니다.")
+        return {DEMO_OPTION_LETTERS[i]: v for i, v in enumerate(kept_vals)}
+
+    # 3. Single-option in-place edit or append when only ONE `X: text` item is given (e.g. `D:약 75% 채움` or `B:약 55% 채움`)
+    if not any(sep in s for sep in ("|", ";", ",")) and not s.startswith("{"):
+        inline_parts = [p.strip() for p in _INLINE_OPT_SPLIT_RE.split(s) if p and p.strip()]
+        if len(inline_parts) == 1:
+            m_single = _OPT_PREFIX_RE.match(inline_parts[0])
+            if m_single:
+                cur[m_single.group(1).upper()] = m_single.group(2).strip().strip("'\"")
+                if len(cur) < 2:
+                    raise ValueError("객관식 보기는 최소 2개 이상이어야 합니다.")
+                return dict(sorted(cur.items()))
+
+    # 4. Full replacement (`A:..., B:..., C:...` or `35%, 50%, 100%`)
+    return parse_flexible_options_text(s)
 
 
 def _split_terminal_ref_tokens(raw_line: str) -> list:
@@ -1845,13 +1927,20 @@ def _edit_question_prompt(state: InteractiveSessionState, input_fn=input):
 
 
 def _edit_options_prompt(state: InteractiveSessionState, input_fn=input):
-    print("  [현재 등록된 전체 후보 Options]", flush=True)
+    print("  [현재 등록된 전체 후보 Options (최대 A~J 10개)]", flush=True)
     for k_opt, v_opt in state.options.items():
         print(f"    [{k_opt}] {v_opt}", flush=True)
-    print("  (입력 예시: A:약 35% 채움, B:약 50% 채움, C:약 100% 가득 참  또는  35% | 50% | 100%)", flush=True)
-    ans = input_fn("  > 새 보기 목록 입력 [Enter=현재 보기 그대로 유지] : ").strip()
+    print(
+        "  [보기 입력 방법]\n"
+        "    - 전체 새로 입력 : 약 35% 채움, 약 50% 채움, 약 100% 가득 참  (또는 A:35%, B:50%, C:100%)\n"
+        "    - 뒤에 보기 추가 : + 약 75% 채움  (여러 개 추가: + 약 75% 채움, 약 90% 채움)\n"
+        "    - 특정 보기 수정 : B:약 55% 채움  |  특정 보기 삭제 : - C",
+        flush=True,
+    )
+    ans = input_fn("  > 보기 입력/추가/삭제 [Enter=현재 보기 그대로 유지] : ").strip()
     if ans:
-        state.options = parse_flexible_options_text(ans)
+        state.options = apply_options_edit(state.options, ans)
+        print(f"  [업데이트된 전체 보기] {format_options_inline(state.options)}", flush=True)
 
 
 def run_setup_wizard(state: InteractiveSessionState, input_fn=input):
@@ -2013,11 +2102,20 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args, input_fn=input, run_wi
             if cmd_low in ("q", "/question", "question"):
                 _edit_question_prompt(state, input_fn=input_fn)
                 continue
-            if cmd_low in ("o", "/options", "options"):
+            if cmd_low in ("o", "/options", "options") or cmd_low.startswith("o ") or raw_line.startswith("+"):
                 if state.mode != "question-options" and state.question == DEFAULT_OPEN_QUESTION:
                     state.question = DEFAULT_MCQ_QUESTION
                 state.mode = "question-options"
-                _edit_options_prompt(state, input_fn=input_fn)
+                inline_opt_arg = ""
+                if cmd_low.startswith("o "):
+                    inline_opt_arg = raw_line[2:].strip()
+                elif raw_line.startswith("+"):
+                    inline_opt_arg = raw_line
+                if inline_opt_arg:
+                    state.options = apply_options_edit(state.options, inline_opt_arg)
+                    print(f"  [업데이트된 전체 보기] {format_options_inline(state.options)}", flush=True)
+                else:
+                    _edit_options_prompt(state, input_fn=input_fn)
                 continue
             if cmd_low in ("b", "/baseline", "baseline"):
                 state.include_baseline = not state.include_baseline
