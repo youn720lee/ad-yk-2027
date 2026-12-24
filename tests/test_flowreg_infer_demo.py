@@ -405,6 +405,11 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertEqual(grid_10["K"], "100%")
 
             self.assertIn("Continuous Estimate :", txt_on)
+            self.assertIn("FINAL RESULT SUMMARY", txt_on)
+            self.assertIn("Qwen (Baseline)", txt_on)
+            self.assertIn("Stage 1 (FlowReg)", txt_on)
+            self.assertIn("Stage 2 (Cascaded-FlowGRPO)", txt_on)
+            self.assertIn("SELECTED", txt_on)
 
             # 3. End-to-end scripted SSH terminal interactive session
             save_dir = root / "auto_vis"

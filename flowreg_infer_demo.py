@@ -41,7 +41,9 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import textwrap
 import time
+import unicodedata
 
 try:
     import readline as _readline
@@ -1532,11 +1534,244 @@ def format_telemetry_line(telem: dict) -> str:
     return f"VRAM: {vram_str} | FLOPs: {flops_str} | Params: {params_str} | Speed: {speed_str}"
 
 
-def format_demo_report(report):
+_STAGE_SHORT_NAMES = {
+    "baseline": "Qwen (Baseline)",
+    "flowreg": "Stage 1 (FlowReg)",
+    "cascaded": "Stage 2 (Cascaded-FlowGRPO)",
+}
+_ANSI_RESET = "\033[0m"
+_ANSI_BOLD = "\033[1m"
+_STAGE_ANSI = {
+    "baseline": "\033[1;33m",  # Bold Amber/Yellow
+    "flowreg": "\033[1;36m",   # Bold Cyan
+    "cascaded": "\033[1;32m",  # Bold Green
+}
+
+
+def _stdout_supports_color() -> bool:
+    return bool(hasattr(sys.stdout, "isatty") and sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+
+
+def _short_stage_title(m_key: str, m_res: dict) -> str:
+    return _STAGE_SHORT_NAMES.get(str(m_key), str(m_res.get("label") or m_key))
+
+
+def _char_display_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in str(text or ""))
+
+
+def _truncate_display(text: str, max_cols: int) -> str:
+    s = " ".join(str(text or "").split())
+    if _display_width(s) <= max_cols:
+        return s
+    out = []
+    used = 0
+    budget = max(1, max_cols - 3)
+    for ch in s:
+        w = _char_display_width(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + "..."
+
+
+def _pad_display(text: str, width: int, align: str = "left") -> str:
+    s = _truncate_display(text, width)
+    pad = max(0, int(width) - _display_width(s))
+    if align == "right":
+        return (" " * pad) + s
+    if align == "center":
+        left = pad // 2
+        return (" " * left) + s + (" " * (pad - left))
+    return s + (" " * pad)
+
+
+def _wrap_display_lines(text: str, max_cols: int, max_lines: int = 4) -> list:
+    s = " ".join(str(text or "").split())
+    if not s:
+        return ["-"]
+    lines = []
+    cur = []
+    cur_w = 0
+    for word in s.split(" "):
+        w_len = _display_width(word)
+        sep_w = 1 if cur else 0
+        if cur and (cur_w + sep_w + w_len) <= max_cols:
+            cur.append(word)
+            cur_w += sep_w + w_len
+        elif not cur and w_len <= max_cols:
+            cur = [word]
+            cur_w = w_len
+        else:
+            if cur:
+                lines.append(" ".join(cur))
+                cur = []
+                cur_w = 0
+            if w_len <= max_cols:
+                cur = [word]
+                cur_w = w_len
+            else:
+                chunk = []
+                cw = 0
+                for ch in word:
+                    chw = _char_display_width(ch)
+                    if cw + chw > max_cols and chunk:
+                        lines.append("".join(chunk))
+                        chunk = [ch]
+                        cw = chw
+                    else:
+                        chunk.append(ch)
+                        cw += chw
+                if chunk:
+                    cur = ["".join(chunk)]
+                    cur_w = cw
+    if cur:
+        lines.append(" ".join(cur))
+    if len(lines) > max_lines:
+        kept = lines[:max_lines]
+        kept[-1] = _truncate_display(kept[-1], max(4, max_cols - 3))
+        if not kept[-1].endswith("..."):
+            kept[-1] = _truncate_display(kept[-1] + "...", max_cols)
+        return kept
+    return lines or ["-"]
+
+
+def _extract_headline_pct(text: str) -> str:
+    s = str(text or "")
+    m_est = re.search(r"(?:fill|level|filled|percentage|충전율|수위|약)\D{0,18}(-?\d+(?:\.\d+)?)\s*%", s, re.IGNORECASE)
+    if m_est:
+        return f"{m_est.group(1)}%"
+    m_any = _PCT_SINGLE_RE.search(s)
+    return f"{m_any.group(1)}%" if m_any else "-"
+
+
+def _compact_speed_vram(telem: dict) -> str:
+    if not isinstance(telem, dict):
+        return "-"
+    ms = float(telem.get("latency_ms", 0.0))
+    fps = float(telem.get("fps", 0.0))
+    pk = float(telem.get("vram_peak_gb", 0.0))
+    v_tag = f"{pk:.1f}GB" if pk > 0.0 else "CPU"
+    return f"{ms:.0f}ms ({fps:.1f}FPS) / {v_tag}"
+
+
+def format_final_summary_box(report: dict, use_color: bool = False) -> list:
+    """Build a crystal-clear side-by-side scoreboard comparing Qwen vs Stage 1 vs Stage 2 final results."""
+    mode = report.get("mode")
+    models = report.get("models") or {}
+    c_bold = _ANSI_BOLD if use_color else ""
+    c_rst = _ANSI_RESET if use_color else ""
+
+    if mode == "custom_mcq":
+        has_cont = any(isinstance(m.get("continuous_estimate"), dict) for m in models.values())
+        w_m, w_ans, w_aux, w_spd = 28, 34, 20, 26
+        b_top = "+" + "=" * (w_m + 2) + "+" + "=" * (w_ans + 2) + "+" + "=" * (w_aux + 2) + "+" + "=" * (w_spd + 2) + "+"
+        b_mid = "+" + "-" * (w_m + 2) + "+" + "-" * (w_ans + 2) + "+" + "-" * (w_aux + 2) + "+" + "-" * (w_spd + 2) + "+"
+        inner_w = len(b_top) - 2
+        title = _pad_display(">>> FINAL RESULT SUMMARY  (Qwen vs Stage 1 vs Stage 2 최종 결과 한눈에 비교) <<<", inner_w, "center")
+        aux_hdr = "Continuous % (보간)" if has_cont else "1-Token Confidence"
+
+        out = [
+            b_top,
+            f"|{c_bold}{title}{c_rst}|",
+            b_mid,
+            f"| {_pad_display('Model', w_m)} | {_pad_display('Final Selected Answer (최종 선정)', w_ans)} | {_pad_display(aux_hdr, w_aux)} | {_pad_display('Speed / VRAM', w_spd)} |",
+            b_mid,
+        ]
+        for m_key, m_res in models.items():
+            st_name = _short_stage_title(m_key, m_res)
+            d = m_res["direct"]
+            ans_str = f"[{m_res['final_pred']}] {m_res['final_text']}"
+            c_est = m_res.get("continuous_estimate")
+            if isinstance(c_est, dict):
+                aux_str = f"{c_est['expected_pct']:5.1f}% (T2:{c_est['top2_interp_pct']:.1f}%)"
+            else:
+                aux_str = f"conf {100.0 * float(d['confidence']):5.1f}%"
+            spd_str = _compact_speed_vram(m_res.get("telemetry"))
+            c_row = _STAGE_ANSI.get(m_key, "") if use_color else ""
+            out.append(
+                f"| {c_row}{_pad_display(st_name, w_m)}{c_rst} | {c_row}{_pad_display(ans_str, w_ans)}{c_rst} | "
+                f"{c_row}{_pad_display(aux_str, w_aux)}{c_rst} | {_pad_display(spd_str, w_spd)} |"
+            )
+        out.append(b_top)
+        return out
+
+    if mode == "custom_open":
+        w_m, w_pct, w_ans, w_spd = 28, 10, 44, 26
+        b_top = "+" + "=" * (w_m + 2) + "+" + "=" * (w_pct + 2) + "+" + "=" * (w_ans + 2) + "+" + "=" * (w_spd + 2) + "+"
+        b_mid = "+" + "-" * (w_m + 2) + "+" + "-" * (w_pct + 2) + "+" + "-" * (w_ans + 2) + "+" + "-" * (w_spd + 2) + "+"
+        inner_w = len(b_top) - 2
+        title = _pad_display(">>> FINAL RESULT SUMMARY  (Qwen vs Stage 1 vs Stage 2 최종 결과 한눈에 비교) <<<", inner_w, "center")
+        out = [
+            b_top,
+            f"|{c_bold}{title}{c_rst}|",
+            b_mid,
+            f"| {_pad_display('Model', w_m)} | {_pad_display('핵심 수치', w_pct, 'center')} | {_pad_display('Final Response (최종 답변 요약)', w_ans)} | {_pad_display('Speed / VRAM', w_spd)} |",
+            b_mid,
+        ]
+        items_m = list(models.items())
+        for idx_m, (m_key, m_res) in enumerate(items_m):
+            st_name = _short_stage_title(m_key, m_res)
+            pct_badge = _extract_headline_pct(m_res.get("response", ""))
+            ans_lines = _wrap_display_lines(m_res.get("response", ""), w_ans, max_lines=3)
+            spd_str = _compact_speed_vram(m_res.get("telemetry"))
+            c_row = _STAGE_ANSI.get(m_key, "") if use_color else ""
+            for li, a_ln in enumerate(ans_lines):
+                col_m = _pad_display(st_name if li == 0 else "", w_m)
+                col_p = _pad_display(pct_badge if li == 0 else "", w_pct, "center")
+                col_a = _pad_display(a_ln, w_ans)
+                col_s = _pad_display(spd_str if li == 0 else "", w_spd)
+                out.append(f"| {c_row}{col_m}{c_rst} | {c_row}{col_p}{c_rst} | {c_row}{col_a}{c_rst} | {col_s} |")
+            if idx_m + 1 < len(items_m):
+                out.append(b_mid)
+        out.append(b_top)
+        return out
+
+    # auto_suite mode
+    w_m, w_vrd, w_pdef, w_loc, w_spd = 28, 18, 10, 24, 26
+    b_top = "+" + "=" * (w_m + 2) + "+" + "=" * (w_vrd + 2) + "+" + "=" * (w_pdef + 2) + "+" + "=" * (w_loc + 2) + "+" + "=" * (w_spd + 2) + "+"
+    b_mid = "+" + "-" * (w_m + 2) + "+" + "-" * (w_vrd + 2) + "+" + "-" * (w_pdef + 2) + "+" + "-" * (w_loc + 2) + "+" + "-" * (w_spd + 2) + "+"
+    inner_w = len(b_top) - 2
+    title = _pad_display(">>> FINAL RESULT SUMMARY  (Qwen vs Stage 1 vs Stage 2 최종 판정 한눈에 비교) <<<", inner_w, "center")
+    out = [
+        b_top,
+        f"|{c_bold}{title}{c_rst}|",
+        b_mid,
+        f"| {_pad_display('Model', w_m)} | {_pad_display('Final Verdict', w_vrd)} | {_pad_display('P(Defect)', w_pdef, 'right')} | {_pad_display('Location / Box(px)', w_loc)} | {_pad_display('Speed / VRAM', w_spd)} |",
+        b_mid,
+    ]
+    for m_key, m_res in models.items():
+        st_name = _short_stage_title(m_key, m_res)
+        p_yes = 100.0 * float(m_res["ad_direct"]["probs"].get("B", 0.0))
+        dl = m_res.get("dl_direct")
+        boxes_px = m_res["ad_thinking"].get("boxes_px") or []
+        if m_res.get("is_defective"):
+            dl_short = f"({dl['pred']}) {dl['pred_text']}" if isinstance(dl, dict) else "Defective"
+            loc_str = f"{dl_short} {boxes_px[0]}" if boxes_px else dl_short
+        else:
+            loc_str = "- (정상)"
+        spd_str = _compact_speed_vram(m_res.get("telemetry"))
+        c_row = _STAGE_ANSI.get(m_key, "") if use_color else ""
+        out.append(
+            f"| {c_row}{_pad_display(st_name, w_m)}{c_rst} | {c_row}{_pad_display(m_res['verdict'], w_vrd)}{c_rst} | "
+            f"{c_row}{_pad_display(f'{p_yes:.1f}%', w_pdef, 'right')}{c_rst} | {_pad_display(loc_str, w_loc)} | {_pad_display(spd_str, w_spd)} |"
+        )
+    out.append(b_top)
+    return out
+
+
+def format_demo_report(report, use_color=False):
     """Render a clean, SSH-terminal-friendly comparison report across loaded models."""
     lines = []
-    sep = "=" * 104
-    sub = "-" * 104
+    sep = "=" * 116
+    sub = "-" * 116
     lines.append(sep)
     ref_paths = report.get("ref_paths") or ([report["ref_path"]] if report.get("ref_path") else [])
     ref_labels = report.get("ref_labels") or []
@@ -1576,7 +1811,10 @@ def format_demo_report(report):
     lines.append(sep)
 
     for m_key, m_res in report["models"].items():
-        lines.append(f"  >>> [{m_res['label']}]")
+        short_lbl = _short_stage_title(m_key, m_res)
+        c_row = _STAGE_ANSI.get(m_key, "") if use_color else ""
+        c_rst = _ANSI_RESET if use_color else ""
+        lines.append(f"  >>> {c_row}[{short_lbl}]{c_rst}  ({m_res['label']})")
         if "telemetry" in m_res:
             lines.append(f"    [Metrics] {format_telemetry_line(m_res['telemetry'])}")
 
@@ -1592,7 +1830,7 @@ def format_demo_report(report):
             if d["l0_peak_ratio"] is not None:
                 flow_str += f" | L0_peak={d['l0_peak_ratio']:.2f}x"
             lines.append(
-                f"    1) 판정 (Verdict)   : {m_res['verdict']}  [{m_res['route']}]"
+                f"    1) 판정 (Verdict)   : {c_row}{m_res['verdict']}{c_rst}  [{m_res['route']}]"
             )
             lines.append(
                 f"       1-Token Direct   : P(A:{ad_opts.get('A', 'No.')})={p_no:5.1f}%  "
@@ -1619,7 +1857,7 @@ def format_demo_report(report):
             d = m_res["direct"]
             th = m_res["thinking"]
             final_p = m_res["final_pred"]
-            lines.append(f"    Selected Option     : ({final_p}) {m_res['final_text']}  [{m_res['route']}]")
+            lines.append(f"    Selected Option     : {c_row}({final_p}) {m_res['final_text']}{c_rst}  [{m_res['route']}]")
             flow_str = f"||dR||_rms={d['transport_norm']:.4f}" if d["transport_norm"] is not None else "no-flow"
             if d["l0_peak_ratio"] is not None:
                 flow_str += f", L0_peak={d['l0_peak_ratio']:.2f}x"
@@ -1638,12 +1876,13 @@ def format_demo_report(report):
                 if k_opt == th["pred"] and th["pred"] != final_p:
                     tags.append("<think> Top1")
                 mark = f"  <-- [{' / '.join(tags)}]" if tags else ""
-                lines.append(f"       [{k_opt}] [{_prob_bar(pv)}] {100.0*pv:5.1f}%  {txt_opt}{mark}")
+                row_txt = f"       [{k_opt}] [{_prob_bar(pv)}] {100.0*pv:5.1f}%  {txt_opt}{mark}"
+                lines.append(f"{c_row}{row_txt}{c_rst}" if k_opt == final_p else row_txt)
             c_est = m_res.get("continuous_estimate")
             if isinstance(c_est, dict):
                 lines.append(
-                    f"    Continuous Estimate : {c_est['expected_pct']:.1f}% (±{c_est['std_pct']:.1f}%p, Soft-Bin Expectation)  "
-                    f"|  Top-2 Local Interp: {c_est['top2_interp_pct']:.1f}%"
+                    f"    Continuous Estimate : {c_row}{c_est['expected_pct']:.1f}%{c_rst} (±{c_est['std_pct']:.1f}%p, Soft-Bin Expectation)  "
+                    f"|  Top-2 Local Interp: {c_row}{c_est['top2_interp_pct']:.1f}%{c_rst}"
                 )
             box_str = f" | Box(px)={th['boxes_px']}" if th["boxes_px"] else ""
             th_opt_txt = m_res["options"].get(th["pred"], "")
@@ -1657,12 +1896,22 @@ def format_demo_report(report):
             lines.append(f"    Latent Telemetry    : {flow_str} | {m_res['latency_ms']:.0f} ms")
             if m_res["boxes_px"]:
                 lines.append(f"    Detected Box (px)   : {m_res['boxes_px']}")
-            lines.append(f"    Response            : {m_res['response']}")
+            lines.append(f"    Response            : {c_row}{m_res['response']}{c_rst}")
         lines.append(sub)
+
+    # Always append the crystal-clear side-by-side scoreboard at the bottom so it sits right above the prompt!
+    lines.extend(format_final_summary_box(report, use_color=use_color))
     return "\n".join(lines)
 
 
 _FONT_CACHE = {}
+_CJK_BOLD_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Bold.otf",
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
+    "C:/Windows/Fonts/malgunbd.ttf",
+)
 _CJK_FONT_CANDIDATES = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.otf",
@@ -1673,6 +1922,11 @@ _CJK_FONT_CANDIDATES = (
     "C:/Windows/Fonts/malgun.ttf",
     "C:/Windows/Fonts/gulim.ttc",
 )
+_ASCII_BOLD_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+)
 _ASCII_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -1680,28 +1934,34 @@ _ASCII_FONT_CANDIDATES = (
 )
 
 
-def _get_card_font(size=14):
-    """Return `(PIL_Font, supports_unicode)` with automatic Linux/Windows CJK font discovery."""
-    key = int(size)
+def _get_card_font(size=14, bold=False):
+    """Return `(PIL_Font, supports_unicode)` with automatic Linux/Windows Bold & Regular CJK font discovery."""
+    key = (int(size), bool(bold))
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
-    for fp in _CJK_FONT_CANDIDATES:
+    cjk_list = (_CJK_BOLD_FONT_CANDIDATES + _CJK_FONT_CANDIDATES) if bold else _CJK_FONT_CANDIDATES
+    for fp in cjk_list:
         if os.path.isfile(fp):
             try:
-                fnt = ImageFont.truetype(fp, key)
+                fnt = ImageFont.truetype(fp, int(size))
                 _FONT_CACHE[key] = (fnt, True)
                 return _FONT_CACHE[key]
             except Exception:
                 continue
-    for fp in _ASCII_FONT_CANDIDATES:
+    asc_list = (_ASCII_BOLD_FONT_CANDIDATES + _ASCII_FONT_CANDIDATES) if bold else _ASCII_FONT_CANDIDATES
+    for fp in asc_list:
         if os.path.isfile(fp):
             try:
-                fnt = ImageFont.truetype(fp, key)
+                fnt = ImageFont.truetype(fp, int(size))
                 _FONT_CACHE[key] = (fnt, False)
                 return _FONT_CACHE[key]
             except Exception:
                 continue
-    _FONT_CACHE[key] = (ImageFont.load_default(), False)
+    try:
+        default_fnt = ImageFont.load_default(size=int(size))
+    except TypeError:
+        default_fnt = ImageFont.load_default()
+    _FONT_CACHE[key] = (default_fnt, False)
     return _FONT_CACHE[key]
 
 
@@ -1712,7 +1972,7 @@ def _sanitize_card_text(text: str, supports_unicode: bool) -> str:
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
-def _fit_panel(im: Image.Image, target_h=440):
+def _fit_panel(im: Image.Image, target_h=400):
     w, h = im.size
     scale = float(target_h) / float(max(1, h))
     new_w = max(80, int(round(w * scale)))
@@ -1720,22 +1980,25 @@ def _fit_panel(im: Image.Image, target_h=440):
 
 
 def render_demo_card_image(report, out_path):
-    """Save a visual side-by-side PNG card (`[Ref(s)] | [Query + 3x3 Grid + Boxes] + Options & Telemetry`)."""
+    """Save a high-visibility visual scoreboard PNG comparing Qwen vs Stage 1 vs Stage 2 side-by-side."""
     out_p = Path(out_path)
     if out_p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
         out_p = build_timestamped_vis_path(out_p, prefix=Path(report["query_path"]).stem)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    font_hdr, uni_ok = _get_card_font(15)
-    font_body, _ = _get_card_font(13)
+    font_title, uni_ok = _get_card_font(18, bold=True)
+    font_hero, _ = _get_card_font(21, bold=True)
+    font_subhero, _ = _get_card_font(15, bold=True)
+    font_hdr, _ = _get_card_font(14, bold=True)
+    font_body, _ = _get_card_font(13, bold=False)
+    font_small, _ = _get_card_font(12, bold=False)
 
-    panel_h = 420
+    panel_h = 380
     with Image.open(report["query_path"]) as q_raw:
         q_orig = q_raw.convert("RGB")
     q_panel, q_scale = _fit_panel(q_orig, target_h=panel_h)
     q_draw = ImageDraw.Draw(q_panel)
 
-    # Subtle 3x3 spatial grid lines on Query panel
     qw, qh = q_panel.size
     for frac in (1.0 / 3.0, 2.0 / 3.0):
         gx = int(round(qw * frac))
@@ -1744,55 +2007,25 @@ def render_demo_card_image(report, out_path):
         q_draw.line([(0, gy), (qw, gy)], fill=(200, 210, 225), width=1)
 
     palette = {
-        "flowreg": (56, 189, 248),     # Sky blue
-        "cascaded": (16, 185, 129),    # Emerald green
-        "baseline": (251, 191, 36),    # Amber
+        "baseline": (245, 158, 11),    # Amber (Qwen Baseline)
+        "flowreg": (56, 189, 248),     # Sky Blue (Stage 1: FlowReg)
+        "cascaded": (16, 185, 129),    # Emerald Green (Stage 2: Cascaded-FlowGRPO)
     }
-    summary_rows = []
-    if report.get("question"):
-        summary_rows.append(((148, 163, 184), f"Q: {report['question']}"))
-    if report.get("options"):
-        all_opts_str = "  |  ".join(f"[{k}] {v}" for k, v in report["options"].items())
-        summary_rows.append(((191, 219, 254), f"Options Pool: {all_opts_str}"))
+    dark_tint = {
+        "baseline": (45, 32, 12),
+        "flowreg": (14, 38, 62),
+        "cascaded": (12, 46, 36),
+    }
 
-    for idx_m, (m_key, m_res) in enumerate(report["models"].items()):
+    models_items = list(report["models"].items())
+    for idx_m, (m_key, m_res) in enumerate(models_items):
         color = palette.get(m_key, (244, 114, 182))
-        boxes_px = []
         if report["mode"] == "auto_suite":
             boxes_px = (m_res["ad_thinking"].get("boxes_px") or []) if m_res.get("is_defective") else []
-            tn = m_res["ad_direct"].get("transport_norm")
-            summary_rows.append(
-                (color, f"[{m_res['label']}] {m_res['verdict']} | P(Def)={100.0*m_res['ad_direct']['probs'].get('B', 0.0):.1f}% | dR={tn} | Box={boxes_px or 'none'}")
-            )
         elif report["mode"] == "custom_mcq":
             boxes_px = m_res["thinking"].get("boxes_px") or []
-            tn = m_res["direct"].get("transport_norm")
-            final_p = m_res["final_pred"]
-            c_est = m_res.get("continuous_estimate")
-            cont_tag = (
-                f" | Continuous={c_est['expected_pct']:.1f}% (Top2={c_est['top2_interp_pct']:.1f}%)"
-                if isinstance(c_est, dict)
-                else ""
-            )
-            summary_rows.append(
-                (color, f"[{m_res['label']}] Selected=({final_p}) {m_res['final_text']}{cont_tag} | conf={100.0*m_res['direct']['confidence']:.1f}% | dR={tn}")
-            )
-            dist_parts = []
-            for k_opt, txt_opt in m_res["options"].items():
-                pv = 100.0 * float(m_res["direct"]["probs"].get(k_opt, 0.0))
-                star = "*" if k_opt == final_p else ""
-                tag_sel = " [SELECTED]" if k_opt == final_p else ""
-                dist_parts.append(f"{star}[{k_opt}] {txt_opt}: {pv:.1f}%{tag_sel}")
-            summary_rows.append((color, "   Candidates: " + "  |  ".join(dist_parts)))
         else:
             boxes_px = m_res.get("boxes_px") or []
-            tn = m_res.get("transport_norm")
-            short_resp = " ".join(str(m_res.get("response", "")).split())[:110]
-            summary_rows.append((color, f"[{m_res['label']}] dR={tn} | {short_resp}"))
-
-        if "telemetry" in m_res:
-            summary_rows.append(((148, 163, 184), f"   Metrics: {format_telemetry_line(m_res['telemetry'])}"))
-
         for bx in boxes_px:
             sx1 = max(0, min(qw - 1, int(round(bx[0] * q_scale)) + idx_m * 2))
             sy1 = max(0, min(qh - 1, int(round(bx[1] * q_scale)) + idx_m * 2))
@@ -1808,68 +2041,258 @@ def render_demo_card_image(report, out_path):
                 r_panel, _ = _fit_panel(r_raw.convert("RGB"), target_h=panel_h)
             if ref_labels and ref_labels[0]:
                 rd0 = ImageDraw.Draw(r_panel)
-                lbl0 = _sanitize_card_text(f"Ref: {ref_labels[0]}", uni_ok)
-                rd0.rectangle([6, 6, min(r_panel.size[0] - 6, 18 + 8 * len(lbl0)), 28], fill=(15, 23, 42))
-                rd0.text((10, 9), lbl0, fill=(125, 211, 252), font=font_body)
+                lbl0 = _sanitize_card_text(f"REF: {ref_labels[0]}", uni_ok)[:46]
+                rd0.rectangle([6, 6, min(r_panel.size[0] - 6, 20 + 8 * len(lbl0)), 30], fill=(15, 23, 42))
+                rd0.text((10, 9), lbl0, fill=(125, 211, 252), font=font_hdr)
         else:
-            sub_h = max(80, (panel_h - 6 * (len(ref_paths) - 1)) // len(ref_paths))
+            gap_r = 8
+            sub_w_list = []
             sub_panels = []
-            max_w = 180
-            for idx_rp, rp in enumerate(ref_paths):
-                with Image.open(rp) as r_raw:
-                    sp, _ = _fit_panel(r_raw.convert("RGB"), target_h=sub_h)
-                if idx_rp < len(ref_labels) and ref_labels[idx_rp]:
-                    spd = ImageDraw.Draw(sp)
-                    lbl_i = _sanitize_card_text(f"#{idx_rp+1}: {ref_labels[idx_rp]}", uni_ok)
-                    spd.rectangle([4, 4, min(sp.size[0] - 4, 16 + 8 * len(lbl_i)), 24], fill=(15, 23, 42))
-                    spd.text((8, 6), lbl_i, fill=(125, 211, 252), font=font_body)
-                sub_panels.append(sp)
-                max_w = max(max_w, sp.size[0])
-            r_panel = Image.new("RGB", (max_w, panel_h), (15, 23, 42))
-            y_cur = 0
-            for sp in sub_panels:
-                r_panel.paste(sp, ((max_w - sp.size[0]) // 2, min(panel_h - sp.size[1], y_cur)))
-                y_cur += sp.size[1] + 6
+            # Arrange 2 references side-by-side if 2 refs, or vertical stack if >=3
+            if len(ref_paths) == 2:
+                for idx_rp, rp in enumerate(ref_paths):
+                    with Image.open(rp) as r_raw:
+                        sp, _ = _fit_panel(r_raw.convert("RGB"), target_h=panel_h)
+                    if idx_rp < len(ref_labels) and ref_labels[idx_rp]:
+                        spd = ImageDraw.Draw(sp)
+                        lbl_i = _sanitize_card_text(f"REF #{idx_rp+1}: {ref_labels[idx_rp]}", uni_ok)[:38]
+                        spd.rectangle([6, 6, min(sp.size[0] - 6, 18 + 8 * len(lbl_i)), 30], fill=(15, 23, 42))
+                        spd.text((10, 9), lbl_i, fill=(125, 211, 252), font=font_hdr)
+                    sub_panels.append(sp)
+                    sub_w_list.append(sp.size[0])
+                r_panel = Image.new("RGB", (sum(sub_w_list) + gap_r, panel_h), (15, 23, 42))
+                r_panel.paste(sub_panels[0], (0, 0))
+                r_panel.paste(sub_panels[1], (sub_w_list[0] + gap_r, 0))
+            else:
+                sub_h = max(80, (panel_h - 6 * (len(ref_paths) - 1)) // len(ref_paths))
+                max_w = 200
+                for idx_rp, rp in enumerate(ref_paths):
+                    with Image.open(rp) as r_raw:
+                        sp, _ = _fit_panel(r_raw.convert("RGB"), target_h=sub_h)
+                    if idx_rp < len(ref_labels) and ref_labels[idx_rp]:
+                        spd = ImageDraw.Draw(sp)
+                        lbl_i = _sanitize_card_text(f"#{idx_rp+1}: {ref_labels[idx_rp]}", uni_ok)[:36]
+                        spd.rectangle([4, 4, min(sp.size[0] - 4, 16 + 8 * len(lbl_i)), 26], fill=(15, 23, 42))
+                        spd.text((8, 6), lbl_i, fill=(125, 211, 252), font=font_body)
+                    sub_panels.append(sp)
+                    max_w = max(max_w, sp.size[0])
+                r_panel = Image.new("RGB", (max_w, panel_h), (15, 23, 42))
+                y_cur = 0
+                for sp in sub_panels:
+                    r_panel.paste(sp, ((max_w - sp.size[0]) // 2, min(panel_h - sp.size[1], y_cur)))
+                    y_cur += sp.size[1] + 6
     else:
-        r_panel = Image.new("RGB", (260, panel_h), (30, 41, 59))
+        r_panel = Image.new("RGB", (280, panel_h), (24, 34, 52))
         rd = ImageDraw.Draw(r_panel)
-        rd.rectangle([12, 12, 248, panel_h - 12], outline=(71, 85, 105), width=2)
-        rd.text((34, panel_h // 2 - 18), "NO REFERENCE IMAGE", fill=(148, 163, 184), font=font_body)
-        rd.text((38, panel_h // 2 + 6), "(Single-Image Mode)", fill=(100, 116, 139), font=font_body)
+        rd.rectangle([12, 12, 268, panel_h - 12], outline=(71, 85, 105), width=2)
+        rd.text((42, panel_h // 2 - 22), "NO REFERENCE IMAGE", fill=(148, 163, 184), font=font_hdr)
+        rd.text((48, panel_h // 2 + 6), "(0-Shot Single-Image)", fill=(100, 116, 139), font=font_body)
 
-    pad = 16
-    header_h = 42
-    row_h = 23
-    footer_h = row_h * max(1, len(summary_rows)) + 20
-    max_text_px = max((len(_sanitize_card_text(s, uni_ok)) * 8 + 48 for _, s in summary_rows), default=760)
-    canvas_w = max(780, min(1680, max_text_px), r_panel.size[0] + q_panel.size[0] + pad * 3)
-    canvas_h = header_h + panel_h + footer_h + pad * 2
-    canvas = Image.new("RGB", (canvas_w, canvas_h), (15, 23, 42))
+    n_cols = max(1, len(models_items))
+    pad = 18
+    col_gap = 14
+    min_card_w = 436 if n_cols >= 3 else 480
+    canvas_w = max(
+        n_cols * min_card_w + (n_cols - 1) * col_gap + pad * 2,
+        r_panel.size[0] + q_panel.size[0] + pad * 3 + 20,
+    )
+    card_w = (canvas_w - pad * 2 - col_gap * (n_cols - 1)) // n_cols
+
+    # Question / Options middle banner lines
+    q_lines = []
+    if report.get("question"):
+        q_clean = _sanitize_card_text(f"Question: {report['question']}", uni_ok)
+        q_lines = textwrap.wrap(q_clean, width=max(60, (canvas_w - pad * 2 - 24) // 8))[:2]
+    opt_pool_lines = []
+    if report.get("options"):
+        pool_s = _sanitize_card_text(
+            "Candidate Options:  " + "   |   ".join(f"[{k}] {v}" for k, v in report["options"].items()),
+            uni_ok,
+        )
+        opt_pool_lines = textwrap.wrap(pool_s, width=max(60, (canvas_w - pad * 2 - 24) // 8))[:2]
+
+    banner_rows = len(q_lines) + len(opt_pool_lines)
+    banner_h = (banner_rows * 21 + 18) if banner_rows > 0 else 0
+
+    # Compute dynamic height of side-by-side model verdict cards
+    n_opts = len(report.get("options") or {})
+    if report["mode"] == "custom_mcq":
+        body_h = max(120, n_opts * 24 + 16)
+    else:
+        body_h = 146
+    card_hdr_h = 38
+    hero_h = 74
+    telem_h = 50
+    card_h = card_hdr_h + hero_h + body_h + telem_h + 18
+
+    top_hdr_h = 44
+    section_title_h = 34
+    canvas_h = (
+        top_hdr_h
+        + panel_h
+        + pad
+        + (banner_h + 12 if banner_h > 0 else 0)
+        + section_title_h
+        + card_h
+        + pad
+    )
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (11, 17, 32))
     cd = ImageDraw.Draw(canvas)
 
-    ts_tag = f"  [{report['timestamp']}]" if report.get("timestamp") else ""
+    # 1. Top Header & Side-by-Side Reference / Query Image Panels
+    ts_tag = f"   [{report['timestamp']}]" if report.get("timestamp") else ""
     ref_hdr = (
-        f"Reference ({len(ref_paths)} provided)"
+        f"Reference Image(s) ({len(ref_paths)} provided)"
         if (report["has_reference"] and ref_paths)
-        else "Reference (Omitted)"
+        else "Reference Image (None / 0-Shot)"
     )
-    cd.text((pad, 12), _sanitize_card_text(ref_hdr, uni_ok), fill=(148, 163, 184), font=font_hdr)
+    total_img_w = r_panel.size[0] + q_panel.size[0] + 24
+    img_x0 = max(pad, (canvas_w - total_img_w) // 2)
+    qry_x0 = img_x0 + r_panel.size[0] + 24
+
+    cd.text((img_x0, 12), _sanitize_card_text(ref_hdr, uni_ok), fill=(148, 163, 184), font=font_hdr)
     cd.text(
-        (pad * 2 + r_panel.size[0], 12),
-        _sanitize_card_text(f"Query Image ({Path(report['query_path']).name}){ts_tag}", uni_ok),
+        (qry_x0, 12),
+        _sanitize_card_text(f"Query Inspection Image: {Path(report['query_path']).name}{ts_tag}", uni_ok),
         fill=(248, 250, 252),
         font=font_hdr,
     )
+    canvas.paste(r_panel, (img_x0, top_hdr_h))
+    canvas.paste(q_panel, (qry_x0, top_hdr_h))
+    cd.rectangle([img_x0 - 1, top_hdr_h - 1, img_x0 + r_panel.size[0], top_hdr_h + panel_h], outline=(51, 65, 85), width=1)
+    cd.rectangle([qry_x0 - 1, top_hdr_h - 1, qry_x0 + q_panel.size[0], top_hdr_h + panel_h], outline=(100, 116, 139), width=2)
 
-    canvas.paste(r_panel, (pad, header_h))
-    canvas.paste(q_panel, (pad * 2 + r_panel.size[0], header_h))
+    y_cur = top_hdr_h + panel_h + pad
 
-    y_txt = header_h + panel_h + 14
-    for col, line_s in summary_rows:
-        safe_s = _sanitize_card_text(line_s, uni_ok)
-        cd.rectangle([pad, y_txt + 3, pad + 10, y_txt + 13], fill=col)
-        cd.text((pad + 18, y_txt), safe_s, fill=(226, 232, 240), font=font_body)
-        y_txt += row_h
+    # 2. Question & Full Candidate Options Banner
+    if banner_h > 0:
+        cd.rectangle([pad, y_cur, canvas_w - pad, y_cur + banner_h], fill=(22, 32, 54), outline=(51, 65, 85), width=1)
+        by = y_cur + 9
+        for ql in q_lines:
+            cd.text((pad + 14, by), ql, fill=(226, 232, 240), font=font_body)
+            by += 21
+        for ol in opt_pool_lines:
+            cd.text((pad + 14, by), ol, fill=(147, 197, 253), font=font_body)
+            by += 21
+        y_cur += banner_h + 12
+
+    # 3. Section Title: Final Results Comparison
+    cd.text(
+        (pad, y_cur + 4),
+        _sanitize_card_text("FINAL RESULTS COMPARISON  (Qwen vs Stage 1 vs Stage 2)", uni_ok),
+        fill=(250, 204, 21),
+        font=font_title,
+    )
+    y_cur += section_title_h
+
+    # 4. Side-by-Side Model Verdict Scoreboard Cards
+    wrap_chars = max(28, (card_w - 28) // 8)
+    for idx_m, (m_key, m_res) in enumerate(models_items):
+        cx0 = pad + idx_m * (card_w + col_gap)
+        cx1 = cx0 + card_w
+        cy0 = y_cur
+        cy1 = cy0 + card_h
+
+        accent = palette.get(m_key, (244, 114, 182))
+        tint_bg = dark_tint.get(m_key, (30, 25, 45))
+        stage_title = _sanitize_card_text(_short_stage_title(m_key, m_res), uni_ok)
+
+        # Card container + colored header bar
+        cd.rectangle([cx0, cy0, cx1, cy1], fill=(19, 28, 46), outline=accent, width=2)
+        cd.rectangle([cx0, cy0, cx1, cy0 + card_hdr_h], fill=accent)
+        cd.text((cx0 + 12, cy0 + 9), stage_title, fill=(11, 17, 32), font=font_title)
+
+        # Hero Final Answer Box (Impossible to miss!)
+        hx0, hy0 = cx0 + 10, cy0 + card_hdr_h + 8
+        hx1, hy1 = cx1 - 10, hy0 + hero_h
+        cd.rectangle([hx0, hy0, hx1, hy1], fill=tint_bg, outline=accent, width=2)
+
+        if report["mode"] == "custom_mcq":
+            final_p = m_res["final_pred"]
+            hero_main = _sanitize_card_text(f"FINAL: [{final_p}] {m_res['final_text']}", uni_ok)
+            if len(hero_main) > wrap_chars:
+                hero_main = hero_main[: max(12, wrap_chars - 2)] + ".."
+            cd.text((hx0 + 12, hy0 + 10), hero_main, fill=(255, 255, 255), font=font_hero)
+
+            c_est = m_res.get("continuous_estimate")
+            conf_pct = 100.0 * float(m_res["direct"]["confidence"])
+            if isinstance(c_est, dict):
+                sub_line = f"Est: {c_est['expected_pct']:.1f}% (Top2: {c_est['top2_interp_pct']:.1f}%)  |  Conf: {conf_pct:.1f}%"
+            else:
+                sub_line = f"1-Token Confidence: {conf_pct:.1f}%"
+            cd.text((hx0 + 12, hy0 + 44), _sanitize_card_text(sub_line, uni_ok), fill=(253, 224, 71), font=font_subhero)
+
+            # Visual Probability Bars for ALL Candidate Options (selected + unselected)
+            oy = hy1 + 10
+            bar_x0 = cx0 + 14
+            bar_max_w = max(80, card_w - 28)
+            for k_opt, txt_opt in m_res["options"].items():
+                pv = max(0.0, min(1.0, float(m_res["direct"]["probs"].get(k_opt, 0.0))))
+                is_sel = (k_opt == final_p)
+                cd.rectangle([bar_x0, oy, bar_x0 + bar_max_w, oy + 19], fill=(30, 41, 59))
+                fill_w = max(2, int(round(bar_max_w * pv))) if pv > 0.002 else 0
+                if fill_w > 0:
+                    bar_col = accent if is_sel else (71, 85, 105)
+                    cd.rectangle([bar_x0, oy, bar_x0 + fill_w, oy + 19], fill=bar_col)
+                if is_sel:
+                    cd.rectangle([bar_x0, oy, bar_x0 + bar_max_w, oy + 19], outline=(255, 255, 255), width=1)
+                opt_lbl = _sanitize_card_text(f"[{k_opt}] {txt_opt}", uni_ok)
+                if len(opt_lbl) > max(14, wrap_chars - 12):
+                    opt_lbl = opt_lbl[: max(12, wrap_chars - 14)] + ".."
+                sel_badge = "  <SELECTED>" if is_sel else ""
+                txt_col = (255, 255, 255) if is_sel else (203, 213, 225)
+                cd.text((bar_x0 + 6, oy + 2), f"{100.0*pv:5.1f}%  {opt_lbl}{sel_badge}", fill=txt_col, font=font_small)
+                oy += 23
+
+        elif report["mode"] == "custom_open":
+            pct_h = _extract_headline_pct(m_res.get("response", ""))
+            hero_txt = f"FINAL ESTIMATE: {pct_h}" if pct_h != "-" else "FINAL RESPONSE"
+            cd.text((hx0 + 12, hy0 + 12), _sanitize_card_text(hero_txt, uni_ok), fill=(255, 255, 255), font=font_hero)
+            tn = m_res.get("transport_norm")
+            sub_t = f"Latent ||dR||_rms = {tn:.4f}" if tn is not None else "Pretrained Baseline (No Flow Registers)"
+            cd.text((hx0 + 12, hy0 + 45), _sanitize_card_text(sub_t, uni_ok), fill=(203, 213, 225), font=font_body)
+
+            resp_clean = _sanitize_card_text(m_res.get("response", ""), uni_ok)
+            wrapped_resp = textwrap.wrap(resp_clean, width=wrap_chars)[:6]
+            ry = hy1 + 12
+            for r_ln in wrapped_resp:
+                cd.text((cx0 + 14, ry), r_ln, fill=(226, 232, 240), font=font_body)
+                ry += 21
+
+        else:
+            is_def = bool(m_res.get("is_defective"))
+            v_col = (248, 113, 113) if is_def else (74, 222, 128)
+            p_def = 100.0 * float(m_res["ad_direct"]["probs"].get("B", 0.0))
+            cd.text((hx0 + 12, hy0 + 10), _sanitize_card_text(m_res["verdict"], uni_ok), fill=v_col, font=font_hero)
+            cd.text(
+                (hx0 + 12, hy0 + 44),
+                _sanitize_card_text(f"P(Defect): {p_def:.1f}%  |  P(Normal): {100.0 - p_def:.1f}%", uni_ok),
+                fill=(241, 245, 249),
+                font=font_subhero,
+            )
+            dl = m_res.get("dl_direct")
+            loc_line = f"3x3 Region: ({dl['pred']}) {dl['pred_text']}" if (is_def and isinstance(dl, dict)) else "3x3 Region: Normal / N/A"
+            diag_clean = _sanitize_card_text(m_res.get("open_diagnosis", ""), uni_ok)
+            ry = hy1 + 10
+            cd.text((cx0 + 14, ry), _sanitize_card_text(loc_line, uni_ok)[:wrap_chars + 4], fill=(147, 197, 253), font=font_body)
+            ry += 22
+            for d_ln in textwrap.wrap(diag_clean, width=wrap_chars)[:5]:
+                cd.text((cx0 + 14, ry), d_ln, fill=(226, 232, 240), font=font_small)
+                ry += 19
+
+        # Telemetry Footer Strip inside each card
+        ty0 = cy1 - telem_h
+        cd.line([(cx0 + 8, ty0), (cx1 - 8, ty0)], fill=(51, 65, 85), width=1)
+        telem = m_res.get("telemetry") or {}
+        pk_gb = float(telem.get("vram_peak_gb", 0.0))
+        vram_s = f"{pk_gb:.2f} GB" if pk_gb > 0.0 else "CPU"
+        t_line1 = f"Speed: {telem.get('latency_ms', 0.0):.1f} ms ({telem.get('fps', 0.0):.2f} FPS)  |  VRAM: {vram_s}"
+        gf_val = float(telem.get("gflops", 0.0))
+        gf_disp = f"{gf_val / 1000.0:.2f} TF" if gf_val >= 1000.0 else f"{gf_val:.1f} GF"
+        t_line2 = f"FLOPs: {gf_disp} (Flow={telem.get('flow_gflops', 0.0):.1f} GF)  |  Params: {telem.get('params_str', '-')}"
+        cd.text((cx0 + 12, ty0 + 7), _sanitize_card_text(t_line1, uni_ok), fill=(148, 163, 184), font=font_small)
+        cd.text((cx0 + 12, ty0 + 26), _sanitize_card_text(t_line2, uni_ok), fill=(148, 163, 184), font=font_small)
 
     canvas.save(out_p)
     return out_p
@@ -2240,7 +2663,7 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args, input_fn=input, run_wi
                 ref_labels=r_labels,
                 include_baseline=state.include_baseline,
             )
-            print(format_demo_report(rep), flush=True)
+            print(format_demo_report(rep, use_color=(input_fn is input and _stdout_supports_color())), flush=True)
 
             if state.auto_save:
                 ts_vis_path = build_timestamped_vis_path(state.save_target, prefix="demo")
@@ -2354,7 +2777,7 @@ def main(argv=None):
         ref_labels=r_labels,
         include_baseline=args.include_baseline,
     )
-    print(format_demo_report(report), flush=True)
+    print(format_demo_report(report, use_color=_stdout_supports_color()), flush=True)
 
     if args.save_vis is not None or not args.no_auto_save:
         vis_target = build_timestamped_vis_path(
