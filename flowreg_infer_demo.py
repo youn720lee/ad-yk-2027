@@ -32,17 +32,25 @@ Usage examples (from project root on B300 server):
 """
 import argparse
 from contextlib import contextmanager, nullcontext
+from datetime import datetime
 import json
+import glob
 import math
 import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import time
+
+try:
+    import readline as _readline
+except ImportError:
+    _readline = None
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 import torch
 
 from flowreg_eval_fast import (
@@ -70,6 +78,9 @@ DEFAULT_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-v2/b
 LEGACY_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO/best_direct")
 DEFAULT_MMAD_IMAGES = Path("data/mmad")
 DEFAULT_MMAD_JSON = Path("data/mmad/mmad.json")
+DEFAULT_AUTO_SAVE_DIR = Path("runs/demo_out")
+
+DEFAULT_OPEN_QUESTION = "참조 이미지와 비교하여 검사 이미지의 상태를 상세히 설명해 주세요."
 
 DEFAULT_AD_QUESTION = "Is there any defect in the object?"
 DEFAULT_AD_OPTIONS = {"A": "No.", "B": "Yes."}
@@ -222,9 +233,11 @@ def resolve_image_path(path_Like, mmad_images_root=DEFAULT_MMAD_IMAGES):
     if path_Like is None:
         return None
     s = str(path_Like).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
     if not s or s.lower() in ("none", "null", "-"):
         return None
-    p = Path(s)
+    p = Path(os.path.expanduser(s))
     if p.is_file():
         return p.resolve()
     if mmad_images_root is not None:
@@ -489,6 +502,275 @@ class ModelSlot:
         self.status = str(status)
 
 
+def format_param_count(num_params: int) -> str:
+    n = int(num_params)
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}K"
+    return str(n)
+
+
+def count_slot_parameters(base_model, slot: ModelSlot) -> dict:
+    """Count active backbone, FlowReg, and Upper-LoRA parameters for `slot`."""
+    base_params = 0
+    all_lora_params = 0
+    named_lora_params = 0
+    tag = f".{slot.adapter_name}." if slot.adapter_name else None
+    for name, p in base_model.named_parameters():
+        numel = int(p.numel())
+        if "lora_" in name:
+            all_lora_params += numel
+            if tag and tag in name:
+                named_lora_params += numel
+        else:
+            base_params += numel
+
+    if slot.adapter_name is not None:
+        lora_params = named_lora_params if named_lora_params > 0 else all_lora_params
+    else:
+        lora_params = 0
+
+    flow_params = (
+        int(sum(int(p.numel()) for p in slot.flowreg_module.parameters()))
+        if slot.flowreg_module is not None
+        else 0
+    )
+    added = flow_params + lora_params
+    total = base_params + added
+    added_pct = (100.0 * float(added) / float(max(1, total))) if total > 0 else 0.0
+    params_str = (
+        f"{format_param_count(total)} (+{format_param_count(added)}, {added_pct:.2f}%)"
+        if added > 0
+        else f"{format_param_count(total)} (base frozen)"
+    )
+    return {
+        "params_base": int(base_params),
+        "params_flow": int(flow_params),
+        "params_lora": int(lora_params),
+        "params_added": int(added),
+        "params_total": int(total),
+        "params_added_pct": round(added_pct, 3),
+        "params_str": params_str,
+    }
+
+
+def _infer_arch_dims(base_model):
+    """Extract ViT & LLM dimensions dynamically from real Qwen3-VL or mock test backbones."""
+    cfg = getattr(base_model, "config", None)
+    tcfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    vcfg = getattr(cfg, "vision_config", None) if cfg is not None else None
+
+    hidden_size = int(getattr(tcfg, "hidden_size", 0) or 0)
+    if hidden_size <= 0 and hasattr(base_model, "get_input_embeddings"):
+        emb = base_model.get_input_embeddings()
+        if emb is not None and hasattr(emb, "weight"):
+            hidden_size = int(emb.weight.shape[1])
+    if hidden_size <= 0:
+        hidden_size = 4096
+
+    vocab_size = int(getattr(tcfg, "vocab_size", 0) or 0)
+    if vocab_size <= 0 and hasattr(base_model, "get_input_embeddings"):
+        emb = base_model.get_input_embeddings()
+        if emb is not None and hasattr(emb, "weight"):
+            vocab_size = int(emb.weight.shape[0])
+    if vocab_size <= 0:
+        vocab_size = 151936
+
+    num_layers = int(getattr(tcfg, "num_hidden_layers", 0) or 0)
+    if num_layers <= 0 and hasattr(base_model, "decoder_layers"):
+        num_layers = len(base_model.decoder_layers)
+    if num_layers <= 0:
+        num_layers = 36
+
+    num_heads = int(getattr(tcfg, "num_attention_heads", 0) or 32)
+    num_kv_heads = int(getattr(tcfg, "num_key_value_heads", 0) or min(8, num_heads))
+    head_dim = int(getattr(tcfg, "head_dim", 0) or max(1, hidden_size // max(1, num_heads)))
+    inter_size = int(getattr(tcfg, "intermediate_size", 0) or (3 * hidden_size))
+
+    vit_depth = int(getattr(vcfg, "depth", 32) if vcfg is not None else (32 if hidden_size >= 1024 else 2))
+    vit_dim = int(getattr(vcfg, "hidden_size", 1152) if vcfg is not None else min(1152, hidden_size * 2))
+    vit_inter = int(getattr(vcfg, "intermediate_size", 4304) if vcfg is not None else (vit_dim * 4))
+    merge_sz = int(getattr(vcfg, "spatial_merge_size", 2) if vcfg is not None else 2)
+
+    return {
+        "hidden_size": hidden_size,
+        "vocab_size": vocab_size,
+        "num_layers": num_layers,
+        "num_heads": num_heads,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "inter_size": inter_size,
+        "vit_depth": vit_depth,
+        "vit_dim": vit_dim,
+        "vit_inter": vit_inter,
+        "merge_sz": merge_sz,
+        "image_token_id": int(getattr(cfg, "image_token_id", 151655) or 151655),
+        "vision_end_id": int(getattr(cfg, "vision_end_token_id", 151653) or 151653),
+    }
+
+
+def estimate_call_gflops(
+    base_model,
+    slot: ModelSlot,
+    inputs_dict,
+    generated_tokens: int = 1,
+    include_vision: bool = True,
+    stop_at_l4: bool = False,
+    logits_kept: int = 1,
+) -> dict:
+    """Analytical input-aware forward FLOPs (`GFLOPs = FLOPs / 1e9`, `1 MAC = 2 FLOPs`)."""
+    arch = _infer_arch_dims(base_model)
+    ids = inputs_dict["input_ids"]
+    seq_len = int(ids.shape[1])
+    img_tok_id = arch["image_token_id"]
+    ve_id = arch["vision_end_id"]
+
+    ids_1d = ids[0].tolist()
+    ve_indices = [i for i, t in enumerate(ids_1d) if t == ve_id]
+    if len(ve_indices) >= 2:
+        last_prev_ve = ve_indices[-2]
+        n_ref_tok = sum(1 for t in ids_1d[: last_prev_ve + 1] if t == img_tok_id)
+        n_qry_tok = sum(1 for t in ids_1d[last_prev_ve + 1 :] if t == img_tok_id)
+    else:
+        n_ref_tok = 0
+        n_qry_tok = sum(1 for t in ids_1d if t == img_tok_id)
+    n_vis_tok = n_ref_tok + n_qry_tok
+
+    # 1. Frozen ViT FLOPs
+    vision_flops = 0.0
+    if include_vision and n_vis_tok > 0:
+        grid_thw = inputs_dict.get("image_grid_thw")
+        if torch.is_tensor(grid_thw) and grid_thw.ndim == 2 and grid_thw.shape[1] == 3:
+            raw_patches = int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
+        else:
+            raw_patches = n_vis_tok * (arch["merge_sz"] ** 2)
+        dv = float(arch["vit_dim"])
+        dv_ff = float(arch["vit_inter"])
+        lv = float(arch["vit_depth"])
+        # Linear QKV + Out + MLP + windowed/full attention (avg window ~64..full)
+        attn_win = min(float(max(1, raw_patches)), 256.0)
+        per_vit_layer = 2.0 * raw_patches * (4.0 * dv * dv + 2.0 * dv * dv_ff) + 4.0 * raw_patches * attn_win * dv
+        merger_flops = 2.0 * n_vis_tok * ((arch["merge_sz"] ** 2) * dv * arch["hidden_size"] + arch["hidden_size"] ** 2)
+        vision_flops = lv * per_vit_layer + merger_flops
+
+    # 2. FlowReg (L0 BiSNR+Mass + L4 4-Step ODE) FLOPs
+    flow_flops = 0.0
+    k_reg = 0
+    if slot.flowreg_module is not None:
+        fcfg = slot.flowreg_module.config
+        k_reg = int(fcfg.get("num_registers", 24))
+        df = float(fcfg.get("flow_dim", 1024))
+        n_blk = int(fcfg.get("num_blocks", 4))
+        s_ode = int(fcfg.get("ode_steps", 4))
+        d_llm = float(arch["hidden_size"])
+        n_txt = max(1, seq_len - n_vis_tok)
+
+        if bool(fcfg.get("use_l0_comparison")) and n_ref_tok > 0 and n_qry_tok > 0:
+            dc = min(512.0, max(64.0, df / 2.0))
+            # Q, K, V projections + bidirectional cross-attention + SiLU fuse + out_proj
+            l0_proj = 2.0 * (n_ref_tok + n_qry_tok) * (3.0 * d_llm * dc + 2.0 * dc * dc + dc * df)
+            l0_attn = 2.0 * (4.0 * float(n_qry_tok) * float(n_ref_tok) * dc)
+            flow_flops += l0_proj + l0_attn
+
+        # Pre-projection of visual & prompt context once + S ODE evaluations of n_blk AdaLN-Zero blocks
+        pre_proj = 2.0 * n_vis_tok * (d_llm * df) + 2.0 * n_txt * (d_llm * df)
+        topk = int(fcfg.get("saliency_topk", 64) or 0)
+        eff_vis_keys = (0.5 * n_vis_tok + 0.5 * min(n_vis_tok, topk)) if topk > 0 else float(n_vis_tok)
+        per_ada_blk = (
+            2.0 * k_reg * (4.0 * df * df + 2.0 * df * df + 2.0 * df * df + 2.0 * df * (2.5 * df))
+            + 4.0 * (k_reg * k_reg + k_reg * n_txt + k_reg * eff_vis_keys) * df
+            + 2.0 * df * (12.0 * df)
+        )
+        ode_step_flops = 2.0 * k_reg * (d_llm * df + df * d_llm) + n_blk * per_ada_blk
+        flow_flops += pre_proj + s_ode * ode_step_flops
+
+    # 3. LLM Decoder FLOPs (Prefill + Cached Autoregressive Decode)
+    d = float(arch["hidden_size"])
+    d_attn = float(arch["num_heads"] * arch["head_dim"])
+    d_kv = float(arch["num_kv_heads"] * arch["head_dim"])
+    d_ff = float(arch["inter_size"])
+    n_layers_active = min(5, arch["num_layers"]) if stop_at_l4 else arch["num_layers"]
+    l_pre = seq_len + k_reg
+
+    per_tok_layer_lin = 2.0 * (d * (d_attn + 2.0 * d_kv + d_attn) + 3.0 * d * d_ff)
+    if slot.adapter_name is not None:
+        # Upper-LoRA r=16 across q,k,v,o on layers 5..N-1
+        per_tok_layer_lin += 2.0 * 4.0 * (2.0 * d * 16.0)
+
+    prefill_flops = (
+        float(n_layers_active) * (l_pre * per_tok_layer_lin + 2.0 * (l_pre ** 2) * d_attn)
+        + (0.0 if stop_at_l4 else 2.0 * float(max(1, logits_kept)) * d * float(arch["vocab_size"]))
+    )
+
+    decode_steps = 0 if stop_at_l4 else max(0, int(generated_tokens) - 1)
+    decode_flops = 0.0
+    if decode_steps > 0:
+        avg_ctx = float(l_pre) + 0.5 * float(decode_steps)
+        per_dec_tok = (
+            float(arch["num_layers"]) * (per_tok_layer_lin + 4.0 * avg_ctx * d_attn)
+            + 2.0 * d * float(arch["vocab_size"])
+        )
+        decode_flops = float(decode_steps) * per_dec_tok
+
+    llm_flops = prefill_flops + decode_flops
+    total_flops = vision_flops + flow_flops + llm_flops
+    return {
+        "total_gflops": total_flops / 1e9,
+        "vision_gflops": vision_flops / 1e9,
+        "flow_gflops": flow_flops / 1e9,
+        "llm_gflops": llm_flops / 1e9,
+    }
+
+
+def _sync_and_reset_cuda_peak(device):
+    if device is not None and getattr(device, "type", "cpu") == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _sync_and_read_cuda_vram_gb(device) -> dict:
+    if device is not None and getattr(device, "type", "cpu") == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+        scale = float(1024 ** 3)
+        return {
+            "vram_alloc_gb": round(float(torch.cuda.memory_allocated(device)) / scale, 2),
+            "vram_peak_gb": round(float(torch.cuda.max_memory_allocated(device)) / scale, 2),
+            "vram_reserved_gb": round(float(torch.cuda.memory_reserved(device)) / scale, 2),
+        }
+    return {"vram_alloc_gb": 0.0, "vram_peak_gb": 0.0, "vram_reserved_gb": 0.0}
+
+
+def build_timestamped_vis_path(save_target=DEFAULT_AUTO_SAVE_DIR, prefix="demo", now_dt=None) -> Path:
+    """Build a unique timestamped `.png` path (`YYYYMMDD_HHMMSS_mmm.png`) that never overwrites earlier runs."""
+    dt = now_dt if isinstance(now_dt, datetime) else datetime.now()
+    ts = f"{dt.strftime('%Y%m%d_%H%M%S')}_{dt.microsecond // 1000:03d}"
+
+    target = Path(save_target) if save_target is not None else Path(DEFAULT_AUTO_SAVE_DIR)
+    if target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+        base_dir = target.parent
+        stem = target.stem
+        ext = target.suffix
+        cand = base_dir / f"{stem}_{ts}{ext}"
+    else:
+        base_dir = target
+        stem = str(prefix or "demo").strip() or "demo"
+        ext = ".png"
+        cand = base_dir / f"{stem}_{ts}{ext}"
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if not cand.exists():
+        return cand
+    idx = 2
+    while True:
+        alt = base_dir / f"{stem}_{ts}_{idx}{ext}"
+        if not alt.exists():
+            return alt
+        idx += 1
+
+
 class FlowRegDemoEngine:
     """Multi-model inference engine sharing ONE base VLM across FlowReg & Cascaded-FlowGRPO."""
 
@@ -517,6 +799,25 @@ class FlowRegDemoEngine:
             if first_flow is not None
             else None
         )
+        # Always keep a zero-overhead Baseline slot descriptor ready so `--interactive` can toggle
+        # `include-baseline` ON/OFF anytime without reloading the 8B backbone in GPU VRAM.
+        existing_base = next((s for s in self.slots if s.key == "baseline"), None)
+        self.baseline_slot = existing_base or ModelSlot("baseline", "Qwen3-VL-8B (Baseline)", None, None, None, "pretrained")
+        self._param_cache = {}
+
+    def _slot_param_info(self, slot: ModelSlot) -> dict:
+        if slot.key not in self._param_cache:
+            self._param_cache[slot.key] = count_slot_parameters(self.base_model, slot)
+        return self._param_cache[slot.key]
+
+    def get_active_slots(self, include_baseline=None):
+        """Return active slots, allowing dynamic zero-reload `include_baseline` toggling."""
+        if include_baseline is None:
+            return list(self.slots)
+        non_base = [s for s in self.slots if s.key != "baseline"]
+        if bool(include_baseline):
+            return [self.baseline_slot] + non_base
+        return non_base if non_base else [self.baseline_slot]
 
     @classmethod
     def from_checkpoints(
@@ -646,10 +947,11 @@ class FlowRegDemoEngine:
         }
 
     @torch.inference_mode()
-    def predict_mcq_direct(self, slot: ModelSlot, inputs_cpu, options):
-        """1-Token Direct inference returning prediction, exact option probabilities, transport_norm, and L0 peak."""
-        t0 = time.perf_counter()
+    def predict_mcq_direct(self, slot: ModelSlot, inputs_cpu, options, include_vision_flops=True):
+        """1-Token Direct inference returning prediction, exact option probabilities, transport_norm, L0 peak, and telemetry."""
         inp_gpu = self._to_device(inputs_cpu)
+        _sync_and_reset_cuda_peak(self.device)
+        t0 = time.perf_counter()
         with self._activate_slot(slot) as active_model:
             if isinstance(active_model, FlowRegWrapper):
                 out, ctx, _ = active_model.forward_with_registers(inp_gpu, use_cache=False, logits_to_keep=1)
@@ -660,6 +962,11 @@ class FlowRegDemoEngine:
                 out = active_model(**inp_gpu, use_cache=False)
                 tnorm = None
                 l0_peak = None
+        vram = _sync_and_read_cuda_vram_gb(self.device)
+        ms = (time.perf_counter() - t0) * 1000.0
+        flops = estimate_call_gflops(
+            self.base_model, slot, inp_gpu, generated_tokens=1, include_vision=include_vision_flops, logits_kept=1
+        )
         logits_1d = out.logits[0, -1, :].float()
         lp_dict = extract_option_logprob_dict(logits_1d, options, self.letter_ids) or {}
         probs = {k: float(math.exp(v)) for k, v in lp_dict.items()}
@@ -675,7 +982,6 @@ class FlowRegDemoEngine:
             pred, _ = parse_prediction(raw_tok, options)
             top1 = 0.0
             margin = 0.0
-        ms = (time.perf_counter() - t0) * 1000.0
         return {
             "pred": pred,
             "pred_text": options.get(pred, ""),
@@ -685,14 +991,19 @@ class FlowRegDemoEngine:
             "transport_norm": round(tnorm, 4) if tnorm is not None else None,
             "l0_peak_ratio": round(l0_peak, 3) if l0_peak is not None else None,
             "latency_ms": round(ms, 1),
+            "generated_tokens": 1,
+            "gflops": round(flops["total_gflops"], 6),
+            "flow_gflops": round(flops["flow_gflops"], 6),
+            **vram,
         }
 
     @torch.inference_mode()
-    def predict_mcq_thinking(self, slot: ModelSlot, inputs_cpu, options, query_size=None, max_new_tokens=128):
-        """Grounded `<think>...</think>\\nAnswer: X` inference + normalized/pixel bounding box extraction."""
-        t0 = time.perf_counter()
+    def predict_mcq_thinking(self, slot: ModelSlot, inputs_cpu, options, query_size=None, max_new_tokens=128, include_vision_flops=True):
+        """Grounded `<think>...</think>\\nAnswer: X` inference + normalized/pixel bounding box extraction & telemetry."""
         inp_gpu = self._to_device(inputs_cpu)
         prompt_len = int(inp_gpu["input_ids"].shape[1])
+        _sync_and_reset_cuda_peak(self.device)
+        t0 = time.perf_counter()
         with self._activate_slot(slot) as active_model:
             gen_out = active_model.generate(
                 **inp_gpu,
@@ -701,13 +1012,18 @@ class FlowRegDemoEngine:
                 max_new_tokens=int(max_new_tokens),
                 pad_token_id=self.pad_token_id,
             )
+        vram = _sync_and_read_cuda_vram_gb(self.device)
+        ms = (time.perf_counter() - t0) * 1000.0
         seqs = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
         gen_ids = seqs[0, prompt_len:]
+        n_gen = max(1, int(gen_ids.numel()))
+        flops = estimate_call_gflops(
+            self.base_model, slot, inp_gpu, generated_tokens=n_gen, include_vision=include_vision_flops, logits_kept=1
+        )
         raw_text = self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
         pred, cleaned = parse_thinking_prediction(raw_text, options)
         box_info = extract_boxes_from_text(cleaned, image_size=query_size)
         rationale = cleaned.split("</think>", 1)[0].replace("<think>", "").strip() if "</think>" in cleaned else cleaned
-        ms = (time.perf_counter() - t0) * 1000.0
         return {
             "pred": pred,
             "pred_text": options.get(pred, ""),
@@ -717,17 +1033,33 @@ class FlowRegDemoEngine:
             "boxes_norm_1000": box_info["boxes_norm_1000"],
             "boxes_px": box_info["boxes_px"],
             "latency_ms": round(ms, 1),
+            "generated_tokens": n_gen,
+            "gflops": round(flops["total_gflops"], 6),
+            "flow_gflops": round(flops["flow_gflops"], 6),
+            **vram,
         }
 
     @torch.inference_mode()
-    def generate_freeform(self, slot: ModelSlot, inputs_cpu, max_new_tokens=160, probe_flow_stats=False, use_clean_multilingual_head=False):
-        """Open-ended visual inspection response generation (plus optional Layer-0/4 latent flow telemetry)."""
-        t0 = time.perf_counter()
+    def generate_freeform(
+        self,
+        slot: ModelSlot,
+        inputs_cpu,
+        max_new_tokens=160,
+        probe_flow_stats=False,
+        use_clean_multilingual_head=False,
+        include_vision_flops=True,
+    ):
+        """Open-ended visual inspection response generation (plus Layer-0/4 latent flow & hardware telemetry)."""
         inp_gpu = self._to_device(inputs_cpu)
         prompt_len = int(inp_gpu["input_ids"].shape[1])
         tnorm = None
         l0_peak = None
+        probe_gflops = 0.0
+        probe_flow_gflops = 0.0
+        _sync_and_reset_cuda_peak(self.device)
+        t0 = time.perf_counter()
         if use_clean_multilingual_head:
+            eff_slot = self.baseline_slot
             with _disable_adapter_ctx(self.base_model):
                 gen_out = self.base_model.generate(
                     **inp_gpu,
@@ -737,6 +1069,7 @@ class FlowRegDemoEngine:
                     pad_token_id=self.pad_token_id,
                 )
         else:
+            eff_slot = slot
             with self._activate_slot(slot) as active_model:
                 if probe_flow_stats and isinstance(active_model, FlowRegWrapper):
                     _, ctx_p, _ = active_model.forward_with_registers(
@@ -745,6 +1078,11 @@ class FlowRegDemoEngine:
                     tnorm = float(ctx_p.get("transport_norm", 0.0))
                     l0_peaks = compute_l0_spatial_peak_ratios(ctx_p)
                     l0_peak = float(l0_peaks[0].item()) if (torch.is_tensor(l0_peaks) and l0_peaks.numel() > 0) else None
+                    pf = estimate_call_gflops(
+                        self.base_model, slot, inp_gpu, generated_tokens=1, include_vision=True, stop_at_l4=True
+                    )
+                    probe_gflops = pf["total_gflops"]
+                    probe_flow_gflops = pf["flow_gflops"]
                 gen_out = active_model.generate(
                     **inp_gpu,
                     do_sample=False,
@@ -752,15 +1090,56 @@ class FlowRegDemoEngine:
                     max_new_tokens=int(max_new_tokens),
                     pad_token_id=self.pad_token_id,
                 )
+        vram = _sync_and_read_cuda_vram_gb(self.device)
+        ms = (time.perf_counter() - t0) * 1000.0
         seqs = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
         gen_ids = seqs[0, prompt_len:]
+        n_gen = max(1, int(gen_ids.numel()))
+        flops = estimate_call_gflops(
+            self.base_model, eff_slot, inp_gpu, generated_tokens=n_gen, include_vision=include_vision_flops, logits_kept=1
+        )
         text = self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-        ms = (time.perf_counter() - t0) * 1000.0
         return {
             "response": text,
             "transport_norm": round(tnorm, 4) if tnorm is not None else None,
             "l0_peak_ratio": round(l0_peak, 3) if l0_peak is not None else None,
             "latency_ms": round(ms, 1),
+            "generated_tokens": n_gen,
+            "gflops": round(flops["total_gflops"] + probe_gflops, 6),
+            "flow_gflops": round(flops["flow_gflops"] + probe_flow_gflops, 6),
+            **vram,
+        }
+
+    def _aggregate_slot_telemetry(self, slot: ModelSlot, call_records: list) -> dict:
+        pinfo = self._slot_param_info(slot)
+        total_ms = max(0.1, sum(float(r.get("latency_ms", 0.0)) for r in call_records if r))
+        total_gf = sum(float(r.get("gflops", 0.0)) for r in call_records if r)
+        flow_gf = sum(float(r.get("flow_gflops", 0.0)) for r in call_records if r)
+        total_tok = sum(int(r.get("generated_tokens", 0)) for r in call_records if r)
+        peak_vram = max((float(r.get("vram_peak_gb", 0.0)) for r in call_records if r), default=0.0)
+        alloc_vram = max((float(r.get("vram_alloc_gb", 0.0)) for r in call_records if r), default=0.0)
+        res_vram = max((float(r.get("vram_reserved_gb", 0.0)) for r in call_records if r), default=0.0)
+
+        primary_ms = float(call_records[0].get("latency_ms", total_ms)) if call_records else total_ms
+        primary_gf = float(call_records[0].get("gflops", total_gf)) if call_records else total_gf
+        fps_total = 1000.0 / max(1e-3, total_ms)
+        fps_primary = 1000.0 / max(1e-3, primary_ms)
+        tok_per_s = 1000.0 * float(max(1, total_tok)) / max(1e-3, total_ms)
+        return {
+            **pinfo,
+            "gflops": round(total_gf, 6),
+            "tflops": round(total_gf / 1000.0, 6),
+            "primary_gflops": round(primary_gf, 6),
+            "flow_gflops": round(flow_gf, 6),
+            "vram_alloc_gb": round(alloc_vram, 2),
+            "vram_peak_gb": round(peak_vram, 2),
+            "vram_reserved_gb": round(res_vram, 2),
+            "latency_ms": round(total_ms, 1),
+            "primary_latency_ms": round(primary_ms, 1),
+            "fps": round(fps_total, 2),
+            "primary_fps": round(fps_primary, 2),
+            "generated_tokens": int(total_tok),
+            "tokens_per_sec": round(tok_per_s, 1),
         }
 
     def inspect_image(
@@ -773,8 +1152,9 @@ class FlowRegDemoEngine:
         max_new_tokens=160,
         adaptive_margin=0.22,
         ref_labels=None,
+        include_baseline=None,
     ):
-        """Run end-to-end demo across all loaded slots (`FlowReg`, `Cascaded-FlowGRPO`, optional `Baseline`)."""
+        """Run end-to-end demo across active slots (`FlowReg`, `Cascaded-FlowGRPO`, optional `Baseline`)."""
         has_ref = bool(ref_path) if isinstance(ref_path, (list, tuple)) else (ref_path is not None)
         if question is None and options is None:
             mode = "auto_suite"
@@ -802,8 +1182,9 @@ class FlowRegDemoEngine:
         q_size = bundle["query_size"]
         inp_list = bundle["inputs_list"]
 
+        active_slots = self.get_active_slots(include_baseline=include_baseline)
         results_by_model = {}
-        for slot in self.slots:
+        for slot in active_slots:
             if mode == "auto_suite":
                 ad_dir = self.predict_mcq_direct(slot, inp_list[0], DEFAULT_AD_OPTIONS)
                 ad_th = self.predict_mcq_thinking(
@@ -837,6 +1218,8 @@ class FlowRegDemoEngine:
                     probe_flow_stats=False,
                     use_clean_multilingual_head=True,
                 )
+                calls = [ad_dir, ad_th] + ([dl_dir] if dl_dir is not None else []) + [open_res]
+                telem = self._aggregate_slot_telemetry(slot, calls)
                 results_by_model[slot.key] = {
                     "label": slot.label,
                     "ckpt_dir": str(slot.ckpt_dir) if slot.ckpt_dir else None,
@@ -844,11 +1227,14 @@ class FlowRegDemoEngine:
                     "verdict": "DEFECTIVE (불량)" if is_defective else "NORMAL (정상)",
                     "is_defective": is_defective,
                     "route": route_note,
+                    "ad_options": dict(DEFAULT_AD_OPTIONS),
+                    "dl_options": dict(DEFAULT_DL_OPTIONS),
                     "ad_direct": ad_dir,
                     "ad_thinking": ad_th,
                     "dl_direct": dl_dir,
                     "open_diagnosis": open_res["response"],
                     "open_latency_ms": open_res["latency_ms"],
+                    "telemetry": telem,
                 }
             elif mode == "custom_mcq":
                 m_dir = self.predict_mcq_direct(slot, inp_list[0], options)
@@ -864,23 +1250,26 @@ class FlowRegDemoEngine:
                         transport_ratio=None, median_transport_ratio=None,
                     )
                     route_note = f"Routed to <think> ({gate_tag})"
+                telem = self._aggregate_slot_telemetry(slot, [m_dir, m_th])
                 results_by_model[slot.key] = {
                     "label": slot.label,
                     "ckpt_dir": str(slot.ckpt_dir) if slot.ckpt_dir else None,
                     "status": slot.status,
                     "question": specs[0]["question"],
-                    "options": options,
+                    "options": dict(options),
                     "final_pred": final_p,
                     "final_text": options.get(final_p, ""),
                     "route": route_note,
                     "direct": m_dir,
                     "thinking": m_th,
+                    "telemetry": telem,
                 }
             else:
                 op = self.generate_freeform(
                     slot, inp_list[0], max_new_tokens=max_new_tokens, probe_flow_stats=True
                 )
                 box_info = extract_boxes_from_text(op["response"], image_size=q_size)
+                telem = self._aggregate_slot_telemetry(slot, [op])
                 results_by_model[slot.key] = {
                     "label": slot.label,
                     "ckpt_dir": str(slot.ckpt_dir) if slot.ckpt_dir else None,
@@ -892,10 +1281,12 @@ class FlowRegDemoEngine:
                     "boxes_norm_1000": box_info["boxes_norm_1000"],
                     "boxes_px": box_info["boxes_px"],
                     "latency_ms": op["latency_ms"],
+                    "telemetry": telem,
                 }
 
         return {
             "mode": mode,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "query_path": bundle["query_path"],
             "ref_path": bundle["ref_path"],
             "ref_paths": bundle["ref_paths"],
@@ -904,8 +1295,76 @@ class FlowRegDemoEngine:
             "query_size": list(bundle["query_size"]),
             "ref_size": list(bundle["ref_size"]) if bundle["ref_size"] else None,
             "ref_sizes": bundle["ref_sizes"],
+            "question": specs[0]["question"] if mode != "auto_suite" else None,
+            "options": dict(options) if (mode == "custom_mcq" and options) else None,
             "models": results_by_model,
         }
+
+
+DEFAULT_MCQ_QUESTION = "참조 이미지와 비교할 때 검사 이미지의 상태에 가장 부합하는 항목은 무엇입니까?"
+DEFAULT_MCQ_OPTIONS = {
+    "A": "Normal / 기준 상태와 동일",
+    "B": "Abnormal / 기준 대비 변화 또는 불량 존재",
+}
+_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ea-e]\)?\s*[:.\-)])")
+
+
+def format_options_inline(options: dict) -> str:
+    if not options:
+        return "(none)"
+    return "  |  ".join(f"[{k}] {v}" for k, v in options.items())
+
+
+def parse_flexible_options_text(raw_text: str) -> dict:
+    """Terminal-friendly option parser supporting comma, pipe, semicolon, inline `A: ... B: ...`, shlex, or JSON."""
+    s = str(raw_text or "").strip()
+    if not s:
+        raise ValueError("Empty options input.")
+    if s.startswith("{"):
+        return parse_cli_options([s])
+
+    for sep in ("|", ";", ","):
+        if sep in s:
+            chunks = [c.strip().strip("'\"") for c in s.split(sep) if c.strip().strip("'\"")]
+            if len(chunks) >= 2:
+                return parse_cli_options(chunks)
+
+    inline_parts = [p.strip().strip("'\"") for p in _INLINE_OPT_SPLIT_RE.split(s) if p and p.strip().strip("'\"")]
+    if len(inline_parts) >= 2 and all(_OPT_PREFIX_RE.match(p) for p in inline_parts):
+        return parse_cli_options(inline_parts)
+
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        toks = [t for t in s.split() if t]
+    return parse_cli_options(toks)
+
+
+def _split_terminal_ref_tokens(raw_line: str) -> list:
+    """Split terminal reference input supporting unquoted Korean labels (`100% 채움=/path/a.jpg, 35% 채움=/path/b.jpg`)."""
+    s = str(raw_line or "").strip()
+    if not s:
+        return []
+    for sep in ("|", ";", ","):
+        if sep in s:
+            return [c.strip().strip("'\"") for c in s.split(sep) if c.strip().strip("'\"")]
+
+    if s.count("=") == 1:
+        try:
+            toks = shlex.split(s)
+        except ValueError:
+            toks = [s]
+        if len(toks) == 1:
+            return toks
+        # Unquoted single `label with spaces=path`
+        lhs, rhs = s.split("=", 1)
+        if lhs.strip() and rhs.strip() and " " not in rhs.strip():
+            return [f"{lhs.strip()}={rhs.strip().strip(chr(39) + chr(34))}"]
+
+    try:
+        return shlex.split(s)
+    except ValueError:
+        return [t.strip() for t in s.split() if t.strip()]
 
 
 def _prob_bar(prob_val, width=16):
@@ -913,11 +1372,42 @@ def _prob_bar(prob_val, width=16):
     return "#" * filled + "." * (width - filled)
 
 
+def format_telemetry_line(telem: dict) -> str:
+    """Format `VRAM / GFLOPs / Params / FPS (Latency)` into a single terminal-safe ASCII line."""
+    if not isinstance(telem, dict):
+        return "Telemetry unavailable"
+    peak_gb = float(telem.get("vram_peak_gb", 0.0))
+    alloc_gb = float(telem.get("vram_alloc_gb", 0.0))
+    if peak_gb > 0.0 or alloc_gb > 0.0:
+        vram_str = f"peak={peak_gb:.2f} GB (alloc={alloc_gb:.2f} GB)"
+    else:
+        vram_str = "peak=0.00 GB (CPU)"
+
+    gf = float(telem.get("gflops", 0.0))
+    tf = float(telem.get("tflops", gf / 1000.0))
+    flow_gf = float(telem.get("flow_gflops", 0.0))
+    flops_str = f"{gf:,.1f} GFLOPs ({tf:.3f} TF, Flow={flow_gf:.1f} GF)"
+
+    params_str = str(telem.get("params_str") or format_param_count(telem.get("params_total", 0)))
+
+    lat_ms = float(telem.get("latency_ms", 0.0))
+    fps = float(telem.get("fps", 0.0))
+    prim_ms = float(telem.get("primary_latency_ms", lat_ms))
+    prim_fps = float(telem.get("primary_fps", fps))
+    tok_s = float(telem.get("tokens_per_sec", 0.0))
+    if abs(lat_ms - prim_ms) > 1.0:
+        speed_str = f"{lat_ms:.1f} ms ({fps:.2f} FPS | 1-tok={prim_ms:.1f} ms, {prim_fps:.2f} FPS | {tok_s:.1f} tok/s)"
+    else:
+        speed_str = f"{lat_ms:.1f} ms ({fps:.2f} FPS | {tok_s:.1f} tok/s)"
+
+    return f"VRAM: {vram_str} | FLOPs: {flops_str} | Params: {params_str} | Speed: {speed_str}"
+
+
 def format_demo_report(report):
-    """Render a clean, readable terminal comparison report across loaded models."""
+    """Render a clean, SSH-terminal-friendly comparison report across loaded models."""
     lines = []
-    sep = "=" * 100
-    sub = "-" * 100
+    sep = "=" * 104
+    sub = "-" * 104
     lines.append(sep)
     ref_paths = report.get("ref_paths") or ([report["ref_path"]] if report.get("ref_path") else [])
     ref_labels = report.get("ref_labels") or []
@@ -932,18 +1422,41 @@ def format_demo_report(report):
             parts_r.append(f"{tag_txt}{rp}{sz_txt}")
         ref_desc = "  |  ".join(parts_r)
     else:
-        ref_desc = "NONE (Single-Image Standalone Mode — 양품 참조 미사용)"
+        ref_desc = "NONE (Single-Image Standalone Mode — 참조 미사용)"
+
+    mode_labels = {
+        "custom_open": "question (자유 질문 응답 모드)",
+        "custom_mcq": "question-options (객관식 후보 비교 모드)",
+        "auto_suite": "auto_suite (자동 종합 불량 진단 모드)",
+    }
+    has_base = "baseline" in (report.get("models") or {})
+    if report.get("timestamp"):
+        lines.append(f"  Timestamp       : {report['timestamp']}")
     lines.append(f"  Query Image     : {report['query_path']} ({report['query_size'][0]}x{report['query_size'][1]})")
     lines.append(f"  Reference(s)    : {ref_desc}")
-    lines.append(f"  Inspection Mode : {report['mode']}")
+    lines.append(
+        f"  Inspection Mode : {mode_labels.get(report['mode'], report['mode'])}  "
+        f"|  Include-Baseline: {'ON' if has_base else 'OFF'}"
+    )
+    if report.get("question"):
+        lines.append(f"  Question        : {report['question']}")
+    if report.get("options"):
+        lines.append("  Candidate Pool  : (선정 여부와 무관한 전체 입력 보기 목록)")
+        for k_opt, txt_opt in report["options"].items():
+            lines.append(f"                    [{k_opt}] {txt_opt}")
     lines.append(sep)
 
     for m_key, m_res in report["models"].items():
         lines.append(f"  >>> [{m_res['label']}]")
+        if "telemetry" in m_res:
+            lines.append(f"    [Metrics] {format_telemetry_line(m_res['telemetry'])}")
+
         if report["mode"] == "auto_suite":
             d = m_res["ad_direct"]
             th = m_res["ad_thinking"]
             dl = m_res["dl_direct"]
+            ad_opts = m_res.get("ad_options") or DEFAULT_AD_OPTIONS
+            dl_opts = m_res.get("dl_options") or DEFAULT_DL_OPTIONS
             p_no = d["probs"].get("A", 0.0) * 100.0
             p_yes = d["probs"].get("B", 0.0) * 100.0
             flow_str = f"||dR||_rms={d['transport_norm']:.4f}" if d["transport_norm"] is not None else "||dR||_rms=N/A"
@@ -953,8 +1466,8 @@ def format_demo_report(report):
                 f"    1) 판정 (Verdict)   : {m_res['verdict']}  [{m_res['route']}]"
             )
             lines.append(
-                f"       1-Token Direct   : P(Normal/A)={p_no:5.1f}%  P(Defective/B)={p_yes:5.1f}%  "
-                f"| {flow_str} | {d['latency_ms']:.0f} ms"
+                f"       1-Token Direct   : P(A:{ad_opts.get('A', 'No.')})={p_no:5.1f}%  "
+                f"P(B:{ad_opts.get('B', 'Yes.')})={p_yes:5.1f}%  | {flow_str} | {d['latency_ms']:.0f} ms"
             )
             box_str = (
                 f"norm={th['boxes_norm_1000']} -> px={th['boxes_px']}"
@@ -964,37 +1477,104 @@ def format_demo_report(report):
             lines.append(f"    2) 잠재 근거 (<think>): {th['rationale']}  (Answer: {th['pred']} | {box_str})")
             if m_res["is_defective"] and isinstance(dl, dict):
                 lines.append(
-                    f"    3) 3x3 영역 위치(DL) : {dl['pred']}. {dl['pred_text']} (conf={100.0 * dl['confidence']:.1f}%)"
+                    f"    3) 3x3 영역 위치(DL) : ({dl['pred']}) {dl['pred_text']} (conf={100.0 * dl['confidence']:.1f}%)"
                 )
+                for k_dl, txt_dl in dl_opts.items():
+                    pv_dl = dl["probs"].get(k_dl, 0.0)
+                    mark_dl = " <-- [SELECTED]" if k_dl == dl["pred"] else ""
+                    lines.append(f"         [{k_dl}] [{_prob_bar(pv_dl, 12)}] {100.0*pv_dl:5.1f}%  {txt_dl}{mark_dl}")
             else:
                 lines.append("    3) 3x3 영역 위치(DL) : 해당 없음 (정상 판정)")
             lines.append(f"    4) 종합 소견        : {m_res['open_diagnosis']}")
         elif report["mode"] == "custom_mcq":
             d = m_res["direct"]
             th = m_res["thinking"]
-            lines.append(f"    Question            : {m_res['question']}")
-            lines.append(f"    Final Choice        : ({m_res['final_pred']}) {m_res['final_text']}  [{m_res['route']}]")
+            final_p = m_res["final_pred"]
+            lines.append(f"    Selected Option     : ({final_p}) {m_res['final_text']}  [{m_res['route']}]")
             flow_str = f"||dR||_rms={d['transport_norm']:.4f}" if d["transport_norm"] is not None else "no-flow"
             if d["l0_peak_ratio"] is not None:
                 flow_str += f", L0_peak={d['l0_peak_ratio']:.2f}x"
-            lines.append(f"    1-Token Direct      : ({d['pred']}) conf={100.0*d['confidence']:.1f}% | {flow_str} | {d['latency_ms']:.0f} ms")
+            lines.append(
+                f"    1-Token Direct      : ({d['pred']}) {m_res['options'].get(d['pred'], '')} "
+                f"(conf={100.0*d['confidence']:.1f}%) | {flow_str} | {d['latency_ms']:.0f} ms"
+            )
+            lines.append("    All Candidate Options (전체 보기별 확률 및 최종 선정 표시):")
             for k_opt, txt_opt in m_res["options"].items():
                 pv = d["probs"].get(k_opt, 0.0)
-                mark = "<--" if k_opt == d["pred"] else ""
-                lines.append(f"       {k_opt}. [{_prob_bar(pv)}] {100.0*pv:5.1f}%  {txt_opt} {mark}")
+                tags = []
+                if k_opt == final_p:
+                    tags.append("SELECTED")
+                if k_opt == d["pred"] and d["pred"] != final_p:
+                    tags.append("1-Tok Top1")
+                if k_opt == th["pred"] and th["pred"] != final_p:
+                    tags.append("<think> Top1")
+                mark = f"  <-- [{' / '.join(tags)}]" if tags else ""
+                lines.append(f"       [{k_opt}] [{_prob_bar(pv)}] {100.0*pv:5.1f}%  {txt_opt}{mark}")
             box_str = f" | Box(px)={th['boxes_px']}" if th["boxes_px"] else ""
-            lines.append(f"    Grounded <think>    : {th['rationale']} -> Answer: {th['pred']}{box_str} ({th['latency_ms']:.0f} ms)")
+            th_opt_txt = m_res["options"].get(th["pred"], "")
+            lines.append(
+                f"    Grounded <think>    : {th['rationale']} -> Answer: ({th['pred']}) {th_opt_txt}{box_str} ({th['latency_ms']:.0f} ms)"
+            )
         else:
             flow_str = f"||dR||_rms={m_res['transport_norm']:.4f}" if m_res["transport_norm"] is not None else "no-flow"
             if m_res["l0_peak_ratio"] is not None:
                 flow_str += f", L0_peak={m_res['l0_peak_ratio']:.2f}x"
-            lines.append(f"    Question            : {m_res['question']}")
             lines.append(f"    Latent Telemetry    : {flow_str} | {m_res['latency_ms']:.0f} ms")
             if m_res["boxes_px"]:
                 lines.append(f"    Detected Box (px)   : {m_res['boxes_px']}")
             lines.append(f"    Response            : {m_res['response']}")
         lines.append(sub)
     return "\n".join(lines)
+
+
+_FONT_CACHE = {}
+_CJK_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.otf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
+    "/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "C:/Windows/Fonts/malgun.ttf",
+    "C:/Windows/Fonts/gulim.ttc",
+)
+_ASCII_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+)
+
+
+def _get_card_font(size=14):
+    """Return `(PIL_Font, supports_unicode)` with automatic Linux/Windows CJK font discovery."""
+    key = int(size)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    for fp in _CJK_FONT_CANDIDATES:
+        if os.path.isfile(fp):
+            try:
+                fnt = ImageFont.truetype(fp, key)
+                _FONT_CACHE[key] = (fnt, True)
+                return _FONT_CACHE[key]
+            except Exception:
+                continue
+    for fp in _ASCII_FONT_CANDIDATES:
+        if os.path.isfile(fp):
+            try:
+                fnt = ImageFont.truetype(fp, key)
+                _FONT_CACHE[key] = (fnt, False)
+                return _FONT_CACHE[key]
+            except Exception:
+                continue
+    _FONT_CACHE[key] = (ImageFont.load_default(), False)
+    return _FONT_CACHE[key]
+
+
+def _sanitize_card_text(text: str, supports_unicode: bool) -> str:
+    s = " ".join(str(text or "").split())
+    if supports_unicode:
+        return s
+    return s.encode("ascii", errors="replace").decode("ascii")
 
 
 def _fit_panel(im: Image.Image, target_h=440):
@@ -1005,11 +1585,14 @@ def _fit_panel(im: Image.Image, target_h=440):
 
 
 def render_demo_card_image(report, out_path):
-    """Save a visual side-by-side PNG card (`[Normal Ref (if given)] | [Query + 3x3 Grid + Model Boxes]`)."""
+    """Save a visual side-by-side PNG card (`[Ref(s)] | [Query + 3x3 Grid + Boxes] + Options & Telemetry`)."""
     out_p = Path(out_path)
     if out_p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
-        out_p = out_p / f"{Path(report['query_path']).stem}_demo.png"
+        out_p = build_timestamped_vis_path(out_p, prefix=Path(report["query_path"]).stem)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    font_hdr, uni_ok = _get_card_font(15)
+    font_body, _ = _get_card_font(13)
 
     panel_h = 420
     with Image.open(report["query_path"]) as q_raw:
@@ -1031,6 +1614,12 @@ def render_demo_card_image(report, out_path):
         "baseline": (251, 191, 36),    # Amber
     }
     summary_rows = []
+    if report.get("question"):
+        summary_rows.append(((148, 163, 184), f"Q: {report['question']}"))
+    if report.get("options"):
+        all_opts_str = "  |  ".join(f"[{k}] {v}" for k, v in report["options"].items())
+        summary_rows.append(((191, 219, 254), f"Options Pool: {all_opts_str}"))
+
     for idx_m, (m_key, m_res) in enumerate(report["models"].items()):
         color = palette.get(m_key, (244, 114, 182))
         boxes_px = []
@@ -1043,14 +1632,25 @@ def render_demo_card_image(report, out_path):
         elif report["mode"] == "custom_mcq":
             boxes_px = m_res["thinking"].get("boxes_px") or []
             tn = m_res["direct"].get("transport_norm")
+            final_p = m_res["final_pred"]
             summary_rows.append(
-                (color, f"[{m_res['label']}] Ans=({m_res['final_pred']}) {m_res['final_text']} | conf={100.0*m_res['direct']['confidence']:.1f}% | dR={tn}")
+                (color, f"[{m_res['label']}] Selected=({final_p}) {m_res['final_text']} | conf={100.0*m_res['direct']['confidence']:.1f}% | dR={tn}")
             )
+            dist_parts = []
+            for k_opt, txt_opt in m_res["options"].items():
+                pv = 100.0 * float(m_res["direct"]["probs"].get(k_opt, 0.0))
+                star = "*" if k_opt == final_p else ""
+                tag_sel = " [SELECTED]" if k_opt == final_p else ""
+                dist_parts.append(f"{star}[{k_opt}] {txt_opt}: {pv:.1f}%{tag_sel}")
+            summary_rows.append((color, "   Candidates: " + "  |  ".join(dist_parts)))
         else:
             boxes_px = m_res.get("boxes_px") or []
             tn = m_res.get("transport_norm")
-            short_resp = " ".join(str(m_res.get("response", "")).split())[:95]
+            short_resp = " ".join(str(m_res.get("response", "")).split())[:110]
             summary_rows.append((color, f"[{m_res['label']}] dR={tn} | {short_resp}"))
+
+        if "telemetry" in m_res:
+            summary_rows.append(((148, 163, 184), f"   Metrics: {format_telemetry_line(m_res['telemetry'])}"))
 
         for bx in boxes_px:
             sx1 = max(0, min(qw - 1, int(round(bx[0] * q_scale)) + idx_m * 2))
@@ -1060,17 +1660,28 @@ def render_demo_card_image(report, out_path):
             q_draw.rectangle([sx1, sy1, sx2, sy2], outline=color, width=3)
 
     ref_paths = report.get("ref_paths") or ([report["ref_path"]] if report.get("ref_path") else [])
+    ref_labels = report.get("ref_labels") or []
     if report["has_reference"] and ref_paths:
         if len(ref_paths) == 1:
             with Image.open(ref_paths[0]) as r_raw:
                 r_panel, _ = _fit_panel(r_raw.convert("RGB"), target_h=panel_h)
+            if ref_labels and ref_labels[0]:
+                rd0 = ImageDraw.Draw(r_panel)
+                lbl0 = _sanitize_card_text(f"Ref: {ref_labels[0]}", uni_ok)
+                rd0.rectangle([6, 6, min(r_panel.size[0] - 6, 18 + 8 * len(lbl0)), 28], fill=(15, 23, 42))
+                rd0.text((10, 9), lbl0, fill=(125, 211, 252), font=font_body)
         else:
             sub_h = max(80, (panel_h - 6 * (len(ref_paths) - 1)) // len(ref_paths))
             sub_panels = []
             max_w = 180
-            for rp in ref_paths:
+            for idx_rp, rp in enumerate(ref_paths):
                 with Image.open(rp) as r_raw:
                     sp, _ = _fit_panel(r_raw.convert("RGB"), target_h=sub_h)
+                if idx_rp < len(ref_labels) and ref_labels[idx_rp]:
+                    spd = ImageDraw.Draw(sp)
+                    lbl_i = _sanitize_card_text(f"#{idx_rp+1}: {ref_labels[idx_rp]}", uni_ok)
+                    spd.rectangle([4, 4, min(sp.size[0] - 4, 16 + 8 * len(lbl_i)), 24], fill=(15, 23, 42))
+                    spd.text((8, 6), lbl_i, fill=(125, 211, 252), font=font_body)
                 sub_panels.append(sp)
                 max_w = max(max_w, sp.size[0])
             r_panel = Image.new("RGB", (max_w, panel_h), (15, 23, 42))
@@ -1082,101 +1693,408 @@ def render_demo_card_image(report, out_path):
         r_panel = Image.new("RGB", (260, panel_h), (30, 41, 59))
         rd = ImageDraw.Draw(r_panel)
         rd.rectangle([12, 12, 248, panel_h - 12], outline=(71, 85, 105), width=2)
-        rd.text((34, panel_h // 2 - 18), "NO NORMAL REFERENCE", fill=(148, 163, 184))
-        rd.text((38, panel_h // 2 + 4), "(Single-Image Mode)", fill=(100, 116, 139))
+        rd.text((34, panel_h // 2 - 18), "NO REFERENCE IMAGE", fill=(148, 163, 184), font=font_body)
+        rd.text((38, panel_h // 2 + 6), "(Single-Image Mode)", fill=(100, 116, 139), font=font_body)
 
     pad = 16
-    header_h = 40
-    footer_h = 26 * max(1, len(summary_rows)) + 20
-    canvas_w = max(680, r_panel.size[0] + q_panel.size[0] + pad * 3)
+    header_h = 42
+    row_h = 23
+    footer_h = row_h * max(1, len(summary_rows)) + 20
+    max_text_px = max((len(_sanitize_card_text(s, uni_ok)) * 8 + 48 for _, s in summary_rows), default=760)
+    canvas_w = max(780, min(1680, max_text_px), r_panel.size[0] + q_panel.size[0] + pad * 3)
     canvas_h = header_h + panel_h + footer_h + pad * 2
     canvas = Image.new("RGB", (canvas_w, canvas_h), (15, 23, 42))
     cd = ImageDraw.Draw(canvas)
 
-    ref_hdr = "Normal Reference (Provided)" if report["has_reference"] else "Normal Reference (Omitted)"
-    cd.text((pad, 12), ref_hdr, fill=(148, 163, 184))
-    cd.text((pad * 2 + r_panel.size[0], 12), f"Query Inspection Image ({Path(report['query_path']).name})", fill=(248, 250, 252))
+    ts_tag = f"  [{report['timestamp']}]" if report.get("timestamp") else ""
+    ref_hdr = (
+        f"Reference ({len(ref_paths)} provided)"
+        if (report["has_reference"] and ref_paths)
+        else "Reference (Omitted)"
+    )
+    cd.text((pad, 12), _sanitize_card_text(ref_hdr, uni_ok), fill=(148, 163, 184), font=font_hdr)
+    cd.text(
+        (pad * 2 + r_panel.size[0], 12),
+        _sanitize_card_text(f"Query Image ({Path(report['query_path']).name}){ts_tag}", uni_ok),
+        fill=(248, 250, 252),
+        font=font_hdr,
+    )
 
     canvas.paste(r_panel, (pad, header_h))
     canvas.paste(q_panel, (pad * 2 + r_panel.size[0], header_h))
 
     y_txt = header_h + panel_h + 14
     for col, line_s in summary_rows:
-        # Ensure ASCII-safe fallback for PIL's built-in bitmap font
-        safe_s = line_s.encode("ascii", errors="ignore").decode("ascii")
-        cd.rectangle([pad, y_txt + 2, pad + 10, y_txt + 12], fill=col)
-        cd.text((pad + 18, y_txt), safe_s, fill=(226, 232, 240))
-        y_txt += 24
+        safe_s = _sanitize_card_text(line_s, uni_ok)
+        cd.rectangle([pad, y_txt + 3, pad + 10, y_txt + 13], fill=col)
+        cd.text((pad + 18, y_txt), safe_s, fill=(226, 232, 240), font=font_body)
+        y_txt += row_h
 
     canvas.save(out_p)
     return out_p
 
 
-def run_interactive_loop(engine: FlowRegDemoEngine, args):
-    """Interactive REPL on GPU server: test any image (with or without normal ref) in <0.5s/image."""
-    print("=" * 100, flush=True)
-    print("  FlowReg & Cascaded-FlowGRPO Interactive Server Demo (Model Resident in GPU VRAM)", flush=True)
-    print("  Loaded Models : " + "  |  ".join(s.label for s in engine.slots), flush=True)
-    print("  Input Format  : <query_image_path> [optional_normal_ref_path]", flush=True)
-    print("                  - 이미지 1개만 입력 -> 양품 없이 단일 이미지 검사 모드", flush=True)
-    print("                  - 이미지 2개 입력   -> [검사 이미지] [양품 참조 이미지] 비교 검사 모드", flush=True)
-    print("                  - 종료하려면 'q' 또는 'exit' 입력", flush=True)
-    print("=" * 100, flush=True)
+def _setup_terminal_readline():
+    """Enable Linux SSH `readline` arrow-key editing + `Tab` file-path completion (including `label=path`)."""
+    if _readline is None or not sys.stdin.isatty():
+        return
+    try:
+        def _path_completer(text, state):
+            prefix_lbl = ""
+            lookup = text
+            if "=" in text:
+                lhs, rhs = text.split("=", 1)
+                prefix_lbl = lhs + "="
+                lookup = rhs
+            expanded = os.path.expanduser(lookup)
+            matches = glob.glob(expanded + "*")
+            out = []
+            for m in sorted(matches):
+                disp = m + ("/" if os.path.isdir(m) else "")
+                if lookup.startswith("~"):
+                    home = os.path.expanduser("~")
+                    if disp.startswith(home):
+                        disp = "~" + disp[len(home):]
+                out.append(prefix_lbl + disp)
+            return out[state] if state < len(out) else None
 
-    step_idx = 0
-    while True:
-        try:
-            raw_line = input("\n[Demo] 이미지 경로 입력 (<query> [optional_ref]) > ").strip()
-        except EOFError:
-            break
-        if not raw_line:
-            continue
-        if raw_line.lower() in ("q", "quit", "exit"):
-            break
+        _readline.set_completer_delims(" \t\n;,|\"'")
+        _readline.set_completer(_path_completer)
+        doc = getattr(_readline, "__doc__", "") or ""
+        if "libedit" in doc:
+            _readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            _readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
 
-        try:
-            parts = shlex.split(raw_line)
-            q_path = resolve_image_path(parts[0], mmad_images_root=args.mmad_images)
-            r_path, r_labels = (
-                parse_reference_specs(parts[1:], mmad_images_root=args.mmad_images)
-                if len(parts) >= 2
-                else (None, None)
+
+class InteractiveSessionState:
+    """Sticky session configuration persisted across consecutive GPU inference runs."""
+
+    def __init__(
+        self,
+        mode="question",
+        include_baseline=False,
+        question=DEFAULT_OPEN_QUESTION,
+        options=None,
+        auto_save=True,
+        save_target=DEFAULT_AUTO_SAVE_DIR,
+    ):
+        self.mode = self.normalize_mode(mode)
+        self.include_baseline = bool(include_baseline)
+        self.question = str(question or DEFAULT_OPEN_QUESTION).strip()
+        self.options = dict(options) if options else dict(DEFAULT_MCQ_OPTIONS)
+        self.auto_save = bool(auto_save)
+        self.save_target = Path(save_target) if save_target is not None else Path(DEFAULT_AUTO_SAVE_DIR)
+        self.last_query_path = None
+        self.last_ref_path = None
+        self.last_ref_labels = None
+        self.last_ref_display = "NONE (단일 이미지 모드)"
+
+    @staticmethod
+    def normalize_mode(raw_mode: str) -> str:
+        s = str(raw_mode or "").strip().lower()
+        if s in ("1", "q", "question", "open", "custom_open"):
+            return "question"
+        if s in ("2", "o", "opt", "options", "question-options", "mcq", "custom_mcq"):
+            return "question-options"
+        if s in ("3", "a", "auto", "suite", "auto_suite"):
+            return "auto"
+        raise ValueError(f"Unknown mode '{raw_mode}'. Choose 1 (question), 2 (question-options), or 3 (auto).")
+
+    def effective_question_and_options(self):
+        if self.mode == "auto":
+            return None, None
+        if self.mode == "question":
+            return self.question, None
+        return self.question, dict(self.options)
+
+
+def _edit_mode_prompt(state: InteractiveSessionState, input_fn=input):
+    print(
+        "  [Mode 선택] 1: question (자유 질문)  |  2: question-options (질문 + 객관식 보기)  |  3: auto (자동 불량 종합 진단)",
+        flush=True,
+    )
+    ans = input_fn(f"  > 모드 입력 (1/2/3) [현재: {state.mode}, Enter=유지] : ").strip()
+    if ans:
+        prev_mode = state.mode
+        state.mode = InteractiveSessionState.normalize_mode(ans)
+        if state.mode == "question-options" and prev_mode != "question-options" and state.question == DEFAULT_OPEN_QUESTION:
+            state.question = DEFAULT_MCQ_QUESTION
+
+
+def _edit_baseline_prompt(state: InteractiveSessionState, input_fn=input):
+    cur = "ON" if state.include_baseline else "OFF"
+    ans = input_fn(
+        f"  > 순정 Qwen3-VL-8B Baseline 동시 비교 (include-baseline) (y/n) [현재: {cur}, Enter=유지] : "
+    ).strip().lower()
+    if ans in ("y", "yes", "1", "on", "true"):
+        state.include_baseline = True
+    elif ans in ("n", "no", "0", "off", "false"):
+        state.include_baseline = False
+    elif ans:
+        raise ValueError("y 또는 n 으로 입력해 주세요 (그냥 Enter 시 기존 설정 유지).")
+
+
+def _edit_question_prompt(state: InteractiveSessionState, input_fn=input):
+    print(f"  [현재 Question] {state.question}", flush=True)
+    ans = input_fn("  > 새 질문 입력 [Enter=현재 질문 그대로 유지] : ").strip()
+    if ans:
+        state.question = ans
+
+
+def _edit_options_prompt(state: InteractiveSessionState, input_fn=input):
+    print("  [현재 등록된 전체 후보 Options]", flush=True)
+    for k_opt, v_opt in state.options.items():
+        print(f"    [{k_opt}] {v_opt}", flush=True)
+    print("  (입력 예시: A:약 35% 채움, B:약 50% 채움, C:약 100% 가득 참  또는  35% | 50% | 100%)", flush=True)
+    ans = input_fn("  > 새 보기 목록 입력 [Enter=현재 보기 그대로 유지] : ").strip()
+    if ans:
+        state.options = parse_flexible_options_text(ans)
+
+
+def run_setup_wizard(state: InteractiveSessionState, input_fn=input):
+    """Initial / on-demand interactive configuration wizard (pressing Enter keeps every existing value)."""
+    print("-" * 104, flush=True)
+    print("  [초기/세션 설정 마법사] 각 항목을 설정하세요 (수정하지 않고 그냥 Enter를 누르면 현재 값 유지)", flush=True)
+    _edit_mode_prompt(state, input_fn=input_fn)
+    _edit_baseline_prompt(state, input_fn=input_fn)
+    if state.mode in ("question", "question-options"):
+        _edit_question_prompt(state, input_fn=input_fn)
+    if state.mode == "question-options":
+        _edit_options_prompt(state, input_fn=input_fn)
+    print("-" * 104, flush=True)
+
+
+def _print_sticky_status_bar(engine: FlowRegDemoEngine, state: InteractiveSessionState):
+    active_labels = "  |  ".join(s.label for s in engine.get_active_slots(include_baseline=state.include_baseline))
+    print("\n" + "+" + "-" * 102 + "+", flush=True)
+    print(
+        f"|  Mode: {state.mode:<17} | Include-Baseline: {'ON ' if state.include_baseline else 'OFF'} "
+        f"| Auto-Save: {'ON -> ' + str(state.save_target) + '/<timestamp>.png' if state.auto_save else 'OFF'}",
+        flush=True,
+    )
+    print(f"|  Active GPU Models : {active_labels}", flush=True)
+    if state.mode in ("question", "question-options"):
+        print(f"|  Sticky Question   : {state.question}", flush=True)
+    if state.mode == "question-options":
+        print(f"|  Candidate Options : {format_options_inline(state.options)}", flush=True)
+    if state.last_query_path is not None:
+        print(f"|  Previous Input    : {state.last_query_path}", flush=True)
+        print(f"|  Previous Ref(s)   : {state.last_ref_display}", flush=True)
+    print(
+        "|  언제든 설정 변경  : [m] 모드변경  [q] 질문수정  [o] 전체보기확인/수정  [b] Baseline 토글  [r] Ref만교체실행  [s] 전체설정  [exit] 종료",
+        flush=True,
+    )
+    print("+" + "-" * 102 + "+", flush=True)
+
+
+def _format_ref_display(ref_path, ref_labels) -> str:
+    if ref_path is None:
+        return "NONE (단일 이미지 모드)"
+    r_list = list(ref_path) if isinstance(ref_path, (list, tuple)) else [ref_path]
+    lbls = list(ref_labels or [])
+    out = []
+    for i, rp in enumerate(r_list):
+        lb = lbls[i] if (i < len(lbls) and lbls[i]) else ""
+        out.append(f"[{lb}] {rp}" if lb else str(rp))
+    return "  |  ".join(out)
+
+
+def _prompt_and_update_reference(state: InteractiveSessionState, args, query_path: Path, input_fn=input):
+    ref_hint = f"Enter=이전 유지 ({state.last_ref_display})" if state.last_query_path is not None else "Enter=참조 없음(단일 이미지)"
+    raw_ref = input_fn(
+        f"[2] Reference 이미지 경로 ('라벨=경로' 또는 여러장 콤마구분, 'none'=참조해제, {ref_hint}) > "
+    ).strip()
+    if not raw_ref:
+        if state.last_query_path is not None:
+            return state.last_ref_path, state.last_ref_labels
+        if args.auto_mmad_ref:
+            auto_r = lookup_auto_mmad_reference(
+                query_path, mmad_images_root=args.mmad_images, mmad_json_path=args.mmad_json
             )
-            if r_path is None and args.auto_mmad_ref:
-                r_path = lookup_auto_mmad_reference(
-                    q_path, mmad_images_root=args.mmad_images, mmad_json_path=args.mmad_json
+            return auto_r, None
+        return None, None
+
+    if raw_ref.lower() in ("none", "null", "-", "clear", "off", "0"):
+        return None, None
+
+    ref_tokens = _split_terminal_ref_tokens(raw_ref)
+    return parse_reference_specs(ref_tokens, mmad_images_root=args.mmad_images)
+
+
+def run_interactive_loop(engine: FlowRegDemoEngine, args, input_fn=input, run_wizard=None):
+    """GPU-resident interactive SSH terminal session with sticky settings, live metrics, and timestamped auto-save."""
+    if input_fn is input:
+        _setup_terminal_readline()
+
+    init_opts = parse_cli_options(args.options) if args.options else None
+    if getattr(args, "mode", None):
+        init_mode = args.mode
+    elif init_opts is not None:
+        init_mode = "question-options"
+    else:
+        init_mode = "question"
+
+    init_question = args.question or (
+        DEFAULT_MCQ_QUESTION if InteractiveSessionState.normalize_mode(init_mode) == "question-options" else DEFAULT_OPEN_QUESTION
+    )
+    save_target = args.save_vis if args.save_vis is not None else getattr(args, "save_dir", DEFAULT_AUTO_SAVE_DIR)
+    auto_save = not bool(getattr(args, "no_auto_save", False))
+
+    state = InteractiveSessionState(
+        mode=init_mode,
+        include_baseline=bool(args.include_baseline),
+        question=init_question,
+        options=init_opts,
+        auto_save=auto_save,
+        save_target=save_target,
+    )
+
+    print("=" * 104, flush=True)
+    print("  FlowReg & Cascaded-FlowGRPO Interactive GPU Terminal (Model Resident in VRAM — Zero Reload)", flush=True)
+    print(f"  Device        : {engine.device}  |  Tab 키 경로 자동완성 지원", flush=True)
+    print("  Loaded Pool   : " + "  |  ".join([engine.baseline_slot.label] + [s.label for s in engine.slots if s.key != "baseline"]), flush=True)
+    print("=" * 104, flush=True)
+
+    do_wizard = (not getattr(args, "no_wizard", False)) if run_wizard is None else bool(run_wizard)
+    if do_wizard:
+        try:
+            run_setup_wizard(state, input_fn=input_fn)
+        except EOFError:
+            return state
+        except KeyboardInterrupt:
+            print("\n  [초기 설정 건너뜀 — 기본 설정으로 시작합니다.]", flush=True)
+        except Exception as exc:
+            print(f"  [설정 입력 오류 — 기본값 유지] {exc}", flush=True)
+
+    while True:
+        _print_sticky_status_bar(engine, state)
+        q_hint = f" [Enter=이전 Input 유지: {Path(state.last_query_path).name}]" if state.last_query_path else ""
+        try:
+            raw_line = input_fn(
+                f"[1] Input 이미지 경로 (또는 설정 명령 m/q/o/b/r/s/exit){q_hint} > "
+            ).strip()
+        except EOFError:
+            print("\n  [세션 종료]", flush=True)
+            break
+        except KeyboardInterrupt:
+            print("\n  [입력 취소 — 모델은 GPU VRAM에 그대로 유지됩니다. 종료하려면 'exit' 입력]", flush=True)
+            continue
+
+        cmd_low = raw_line.lower()
+        if cmd_low in ("exit", "quit", "/exit", "/quit"):
+            print("  [세션 종료]", flush=True)
+            break
+
+        if cmd_low in ("h", "?", "help", "/help"):
+            print(
+                "  [명령어 안내]\n"
+                "    m : 모드 변경 (1: question / 2: question-options / 3: auto)\n"
+                "    q : 질문(Question) 수정 (Enter 시 기존 질문 유지)\n"
+                "    o : 전체 후보 보기(Options) 목록 확인 및 수정 (question-options 모드로 전환/유지)\n"
+                "    b : include-baseline (Qwen3-VL-8B 순정 비교) ON/OFF 즉시 토글 (재로딩 없음)\n"
+                "    r : 현재 Input 이미지는 그대로 두고 Reference 이미지만 바꿔서 즉시 재실행\n"
+                "    s : 전체 설정 마법사 다시 열기\n"
+                "    exit : 프로그램 종료",
+                flush=True,
+            )
+            continue
+
+        try:
+            if cmd_low in ("m", "/mode", "mode"):
+                _edit_mode_prompt(state, input_fn=input_fn)
+                if state.mode in ("question", "question-options"):
+                    _edit_question_prompt(state, input_fn=input_fn)
+                if state.mode == "question-options":
+                    _edit_options_prompt(state, input_fn=input_fn)
+                continue
+            if cmd_low in ("q", "/question", "question"):
+                _edit_question_prompt(state, input_fn=input_fn)
+                continue
+            if cmd_low in ("o", "/options", "options"):
+                if state.mode != "question-options" and state.question == DEFAULT_OPEN_QUESTION:
+                    state.question = DEFAULT_MCQ_QUESTION
+                state.mode = "question-options"
+                _edit_options_prompt(state, input_fn=input_fn)
+                continue
+            if cmd_low in ("b", "/baseline", "baseline"):
+                state.include_baseline = not state.include_baseline
+                print(
+                    f"  [Include-Baseline 토글 완료] -> {'ON (Baseline 동시 비교)' if state.include_baseline else 'OFF'} (GPU 재로딩 0초)",
+                    flush=True,
                 )
+                continue
+            if cmd_low in ("s", "/setup", "setup"):
+                run_setup_wizard(state, input_fn=input_fn)
+                continue
 
-            q_custom = input("[Demo] 질문 입력 (엔터 시 자동 종합 진단 / 자유 질문 / 객관식) > ").strip()
-            opts_custom = None
-            if q_custom:
-                opt_line = input("[Demo] 객관식 보기 (자유 서술이면 그냥 엔터 / 예: A:No. B:Yes.) > ").strip()
-                if opt_line:
-                    opts_custom = parse_cli_options(shlex.split(opt_line))
+            if cmd_low in ("r", "/ref", "ref"):
+                if state.last_query_path is None:
+                    print("  [안내] 먼저 [1] Input 이미지 경로를 1회 이상 입력해 주세요.", flush=True)
+                    continue
+                q_path = state.last_query_path
+                r_path, r_labels = _prompt_and_update_reference(state, args, q_path, input_fn=input_fn)
+            elif not raw_line:
+                if state.last_query_path is None:
+                    continue
+                q_path = state.last_query_path
+                r_path, r_labels = _prompt_and_update_reference(state, args, q_path, input_fn=input_fn)
             else:
-                q_custom = None
+                # Allow either `<query_path>` alone (then prompt for `[2] Reference`) OR `<query_path> <ref_spec...>` inline
+                inline_parts = []
+                try:
+                    inline_parts = shlex.split(raw_line)
+                except ValueError:
+                    inline_parts = [raw_line]
 
+                # First check if the whole line is a single existing file path (e.g. path containing spaces)
+                single_path = None
+                try:
+                    single_path = resolve_image_path(raw_line, mmad_images_root=args.mmad_images)
+                except FileNotFoundError:
+                    single_path = None
+
+                if single_path is not None or len(inline_parts) <= 1:
+                    q_path = single_path or resolve_image_path(inline_parts[0], mmad_images_root=args.mmad_images)
+                    r_path, r_labels = _prompt_and_update_reference(state, args, q_path, input_fn=input_fn)
+                else:
+                    q_path = resolve_image_path(inline_parts[0], mmad_images_root=args.mmad_images)
+                    if len(inline_parts) == 2 and inline_parts[1].lower() in ("none", "null", "-", "clear", "off", "0"):
+                        r_path, r_labels = None, None
+                    else:
+                        r_path, r_labels = parse_reference_specs(inline_parts[1:], mmad_images_root=args.mmad_images)
+
+            state.last_query_path = q_path
+            state.last_ref_path = r_path
+            state.last_ref_labels = r_labels
+            state.last_ref_display = _format_ref_display(r_path, r_labels)
+
+            eff_q, eff_opts = state.effective_question_and_options()
             rep = engine.inspect_image(
                 query_path=q_path,
                 ref_path=r_path,
-                question=q_custom,
-                options=opts_custom,
+                question=eff_q,
+                options=eff_opts,
                 lang=args.lang,
                 max_new_tokens=args.max_new_tokens,
                 adaptive_margin=args.adaptive_margin,
                 ref_labels=r_labels,
+                include_baseline=state.include_baseline,
             )
             print(format_demo_report(rep), flush=True)
 
-            if args.save_vis is not None:
-                step_idx += 1
-                vis_target = Path(args.save_vis)
-                if vis_target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                    vis_target = vis_target.with_name(f"{vis_target.stem}_{step_idx:02d}{vis_target.suffix}")
-                saved_p = render_demo_card_image(rep, vis_target)
-                print(f"  [Saved Visual Card] -> {saved_p}", flush=True)
+            if state.auto_save:
+                ts_vis_path = build_timestamped_vis_path(state.save_target, prefix="demo")
+                saved_p = render_demo_card_image(rep, ts_vis_path)
+                print(f"  [Auto-Saved Timestamped Visual Card] -> {saved_p}", flush=True)
+        except KeyboardInterrupt:
+            print("\n  [실행 취소 — GPU 모델 유지 중]", flush=True)
         except Exception as exc:
-            print(f"  [Input Error] {exc}", flush=True)
+            print(f"  [Error] {exc}", flush=True)
+
+    return state
 
 
 def build_arg_parser():
@@ -1187,12 +2105,16 @@ def build_arg_parser():
     p.add_argument("--auto-mmad-ref", action="store_true", default=False,
                    help="--ref 미지정 시 MMAD 소속 이미지면 mmad.json의 similar 정상 참조를 자동 매칭")
     p.add_argument("--interactive", action="store_true", default=False,
-                   help="모델을 VRAM에 상주시킨 채 여러 이미지를 연속으로 입력·테스트하는 대화형 모드")
+                   help="모델을 GPU VRAM에 상주시킨 채 input/ref 이미지와 모드를 실시간 변경·테스트하는 터미널 대화형 모드")
+    p.add_argument("--mode", choices=("question", "question-options", "options", "auto"), default=None,
+                   help="초기 검사 모드 선택 (question: 자유 질문, question-options: 객관식 후보 보기, auto: 자동 종합 불량 진단)")
+    p.add_argument("--no-wizard", action="store_true", default=False,
+                   help="--interactive 시작 시 초기 설정 마법사를 건너뛰고 즉시 이미지 입력 프롬프트로 진입")
 
     p.add_argument("--question", type=str, default=None,
-                   help="선택 사항: 직접 물어볼 질문 (미지정 시 불량 판정 + <think> 박스 + 위치 + 종합 소견 자동 실행)")
+                   help="선택 사항: 직접 물어볼 질문 (미지정 시 모드별 기본 질문 또는 자동 진단 실행)")
     p.add_argument("--options", nargs="+", default=None,
-                   help="선택 사항: 객관식 보기 (예: --options 'A:No.' 'B:Yes.' 또는 'A:Scratch' 'B:Crack' 'C:Dent')")
+                   help="선택 사항: 객관식 보기 (예: --options 'A:약 35%% 채움' 'B:약 50%% 채움' 'C:약 100%% 가득 참')")
     p.add_argument("--lang", choices=("en", "ko"), default="ko",
                    help="종합 자유 소견 출력 언어 (기본값 ko: 한국어 소견 출력; 객관식·<think>는 학습 규격 유지)")
 
@@ -1202,7 +2124,7 @@ def build_arg_parser():
     p.add_argument("--cascaded", type=str, default=str(DEFAULT_CASCADED_CKPT),
                    help="2단계 Cascaded-FlowGRPO 체크포인트 경로 (학습 중이면 최신 스테이지 자동 로드, 없으면 자동 생략)")
     p.add_argument("--include-baseline", action="store_true", default=False,
-                   help="순정 Qwen3-VL-8B Baseline 결과도 함께 나란히 비교 출력 (추가 VRAM 0 MB)")
+                   help="순정 Qwen3-VL-8B Baseline 결과도 함께 나란히 비교 출력 (추가 VRAM 0 MB, 세션 중 'b'로 토글 가능)")
     p.add_argument("--strict-ckpts", action="store_true", default=False,
                    help="지정한 두 체크포인트가 모두 정확히 존재하지 않으면 즉시 에러 종료")
 
@@ -1212,7 +2134,12 @@ def build_arg_parser():
     p.add_argument("--attn-impl", type=str, default="sdpa")
     p.add_argument("--mmad-images", type=Path, default=DEFAULT_MMAD_IMAGES)
     p.add_argument("--mmad-json", type=Path, default=DEFAULT_MMAD_JSON)
-    p.add_argument("--save-vis", type=Path, default=None, help="시각화 비교 카드(.png) 저장 파일 또는 폴더 경로")
+    p.add_argument("--save-dir", type=Path, default=DEFAULT_AUTO_SAVE_DIR,
+                   help="자동 시간명 이미지 저장 기본 폴더 (기본값: runs/demo_out -> demo_YYYYMMDD_HHMMSS_mmm.png)")
+    p.add_argument("--no-auto-save", action="store_true", default=False,
+                   help="자동 시간명 결과 이미지(.png) 저장을 비활성화")
+    p.add_argument("--save-vis", type=Path, default=None,
+                   help="시각화 비교 카드(.png) 저장 폴더 또는 접두 파일 경로 (자동으로 시간명 타임스탬프 부여)")
     p.add_argument("--save-json", type=Path, default=None, help="구조화된 추론 결과(.json) 저장 경로")
     return p
 
@@ -1246,21 +2173,39 @@ def main(argv=None):
             q_path, mmad_images_root=args.mmad_images, mmad_json_path=args.mmad_json
         )
 
+    eff_q = args.question
+    eff_opts = cli_options
+    if args.mode is not None:
+        norm_m = InteractiveSessionState.normalize_mode(args.mode)
+        if norm_m == "auto":
+            eff_q, eff_opts = None, None
+        elif norm_m == "question":
+            eff_q = eff_q or DEFAULT_OPEN_QUESTION
+            eff_opts = None
+        elif norm_m == "question-options":
+            eff_q = eff_q or DEFAULT_MCQ_QUESTION
+            eff_opts = eff_opts or dict(DEFAULT_MCQ_OPTIONS)
+
     report = engine.inspect_image(
         query_path=q_path,
         ref_path=r_path,
-        question=args.question,
-        options=cli_options,
+        question=eff_q,
+        options=eff_opts,
         lang=args.lang,
         max_new_tokens=args.max_new_tokens,
         adaptive_margin=args.adaptive_margin,
         ref_labels=r_labels,
+        include_baseline=args.include_baseline,
     )
     print(format_demo_report(report), flush=True)
 
-    if args.save_vis is not None:
-        vis_p = render_demo_card_image(report, args.save_vis)
-        print(f"  [Saved Visual Card] -> {vis_p}", flush=True)
+    if args.save_vis is not None or not args.no_auto_save:
+        vis_target = build_timestamped_vis_path(
+            args.save_vis if args.save_vis is not None else args.save_dir,
+            prefix="demo",
+        )
+        vis_p = render_demo_card_image(report, vis_target)
+        print(f"  [Auto-Saved Timestamped Visual Card] -> {vis_p}", flush=True)
     if args.save_json is not None:
         out_j = Path(args.save_json)
         out_j.parent.mkdir(parents=True, exist_ok=True)

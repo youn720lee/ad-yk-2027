@@ -303,6 +303,148 @@ class FlowRegInferDemoTests(unittest.TestCase):
             vis_m = fid.render_demo_card_image(rep_multi, root / "card_multi_ref.png")
             self.assertTrue(vis_m.is_file())
 
+    def test_telemetry_all_options_display_and_interactive_sticky_terminal(self):
+        import io
+        from contextlib import redirect_stdout
+
+        # 1. Terminal-friendly option & unquoted Korean reference parsers
+        self.assertEqual(
+            fid.parse_flexible_options_text("A:약 35% 채움, B:약 50% 채움, C:약 100% 가득 참"),
+            {"A": "약 35% 채움", "B": "약 50% 채움", "C": "약 100% 가득 참"},
+        )
+        self.assertEqual(
+            fid.parse_flexible_options_text("약 35% 채움 | 약 50% 채움 | 약 100% 가득 참"),
+            {"A": "약 35% 채움", "B": "약 50% 채움", "C": "약 100% 가득 참"},
+        )
+        self.assertEqual(
+            fid.parse_flexible_options_text("A: 35% level B: 50% level C: 100% full"),
+            {"A": "35% level", "B": "50% level", "C": "100% full"},
+        )
+        self.assertEqual(
+            fid._split_terminal_ref_tokens("100% 가득 참=/tmp/img_100.jpg"),
+            ["100% 가득 참=/tmp/img_100.jpg"],
+        )
+        self.assertEqual(
+            fid._split_terminal_ref_tokens("35% 채움=/tmp/35.jpg, 100% 가득 참=/tmp/100.jpg"),
+            ["35% 채움=/tmp/35.jpg", "100% 가득 참=/tmp/100.jpg"],
+        )
+
+        # 2. Build engine WITHOUT baseline initially, then verify dynamic zero-reload include_baseline toggling
+        torch.manual_seed(2027)
+        base = _AdapterAwareMockBackbone(vocab_size=64, hidden_size=24, num_layers=5).eval()
+        proc = _MockDemoProcessor()
+        mod_flow = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        ).eval()
+        mod_casc = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=2,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            max_transport_ratio=1.15, placeholder_token_id=9,
+        ).eval()
+        slots = [
+            fid.ModelSlot("flowreg", "FlowReg (Stage 1, 81.97%)", mod_flow, "flowreg"),
+            fid.ModelSlot("cascaded", "Cascaded-FlowGRPO (Stage 2)", mod_casc, "cascaded"),
+        ]
+        engine = fid.FlowRegDemoEngine(base_model=base, processor=proc, slots=slots, device=torch.device("cpu"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_35 = root / "liquid_35.png"
+            img_50 = root / "liquid_50.png"
+            img_100 = root / "liquid_100.png"
+            Image.new("RGB", (320, 240), (35, 35, 35)).save(img_35)
+            Image.new("RGB", (320, 240), (110, 110, 110)).save(img_50)
+            Image.new("RGB", (320, 240), (220, 220, 220)).save(img_100)
+
+            # Verify telemetry & all-options display (selected + unselected)
+            opts_3 = {"A": "약 35% 채움", "B": "약 50% 채움", "C": "약 100% 가득 참"}
+            rep_on = engine.inspect_image(
+                img_50,
+                ref_path=[img_100],
+                ref_labels=["100% 가득 참"],
+                question="현재 액체의 충전율은 얼마입니까?",
+                options=opts_3,
+                include_baseline=True,
+            )
+            self.assertEqual(list(rep_on["models"].keys()), ["baseline", "flowreg", "cascaded"])
+            t_base = rep_on["models"]["baseline"]["telemetry"]
+            t_flow = rep_on["models"]["flowreg"]["telemetry"]
+            self.assertEqual(t_base["params_added"], 0)
+            self.assertGreater(t_flow["params_added"], 0)
+            self.assertEqual(t_base["flow_gflops"], 0.0)
+            self.assertGreater(t_flow["flow_gflops"], 0.0)
+            self.assertGreater(t_flow["gflops"], t_base["gflops"])
+            self.assertGreater(t_flow["fps"], 0.0)
+            self.assertGreater(t_flow["latency_ms"], 0.0)
+
+            txt_on = fid.format_demo_report(rep_on)
+            self.assertIn("[Metrics] VRAM:", txt_on)
+            self.assertIn("GFLOPs", txt_on)
+            self.assertIn("Params:", txt_on)
+            self.assertIn("FPS", txt_on)
+            self.assertIn("Candidate Pool", txt_on)
+            self.assertIn("All Candidate Options", txt_on)
+            self.assertIn("[A] 약 35% 채움", txt_on)
+            self.assertIn("[B] 약 50% 채움", txt_on)
+            self.assertIn("[C] 약 100% 가득 참", txt_on)
+            self.assertIn("SELECTED", txt_on)
+
+            # 3. End-to-end scripted SSH terminal interactive session
+            save_dir = root / "auto_vis"
+            args = fid.build_arg_parser().parse_args([
+                "--interactive",
+                "--save-dir", str(save_dir),
+            ])
+            scripted_inputs = iter([
+                # Initial wizard: mode=1 (question), include-baseline=y, custom question
+                "1",
+                "y",
+                "참조 대비 액체 충전율을 추정해 주세요.",
+                # Turn 1: query=img_50, unquoted Korean labeled ref=img_100
+                str(img_50),
+                f"100% 가득 참={img_100}",
+                # Turn 2: Enter keeps sticky img_50, swap ref to 35%
+                "",
+                f"35% 채움={img_35}",
+                # Toggle baseline OFF ('b'), then switch mode ('m') -> 2 (question-options), Enter keeps question, set 3 options
+                "b",
+                "m",
+                "2",
+                "",
+                "A:약 35% 채움, B:약 50% 채움, C:약 100% 가득 참",
+                # Turn 3: Enter keeps sticky img_50 AND Enter keeps sticky 35% ref!
+                "",
+                "",
+                # Inspect options ('o') and press Enter to keep unchanged, then exit
+                "o",
+                "",
+                "exit",
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                final_state = fid.run_interactive_loop(
+                    engine, args, input_fn=lambda _prompt="": next(scripted_inputs)
+                )
+            term_out = buf.getvalue()
+            self.assertEqual(final_state.mode, "question-options")
+            self.assertFalse(final_state.include_baseline)
+            self.assertEqual(final_state.question, "참조 대비 액체 충전율을 추정해 주세요.")
+            self.assertEqual(final_state.options, opts_3)
+            self.assertIn("약 35% 채움", term_out)
+            self.assertIn("약 50% 채움", term_out)
+            self.assertIn("약 100% 가득 참", term_out)
+            self.assertIn("SELECTED", term_out)
+            self.assertIn("[Metrics] VRAM:", term_out)
+
+            saved_pngs = sorted(save_dir.glob("demo_*.png"))
+            self.assertEqual(len(saved_pngs), 3)
+            for p_img in saved_pngs:
+                self.assertGreater(p_img.stat().st_size, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()
