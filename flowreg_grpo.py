@@ -309,9 +309,19 @@ def compute_think_token_weights(
     return weights
 
 
+def effective_task_box_weight(task, lambda_box=0.0):
+    """Gate spatial box reward by task role: active on spatial/taxonomy tasks, 0 on pure attribute/functional tasks (`DD`, `DA`)."""
+    if str(task or "") in ("Defect Description", "Defect Analysis"):
+        return 0.0
+    return float(lambda_box)
+
+
 def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=0.0):
     """Bayes-Symmetric Null-Hypothesis & Spatial-Consistency Penalty (Direct & `<think>` parity).
 
+    - On `OA / OC`: returns `0.0`.
+    - On `DD / DA` (non-spatial appearance/functional tasks): penalizes wrong answers (`-0.75 * pen_w`) without
+      forcing pixel-box formatting penalties when the answer is right.
     - On Normal images (`defective == False`): penalizes Type-I false alarms (`is_correct == False`)
       and hallucinated localized `Box: [x1, y1, x2, y2]` coordinates (`-pen_w` if both, `-0.75 * pen_w` if one).
     - On Defective images (`defective == True`): symmetrically penalizes Type-II missed defects
@@ -323,6 +333,8 @@ def compute_null_spatial_penalty(raw_text, record, task, is_correct, fp_penalty=
         return 0.0
     if task in ("Object Analysis", "Object Classification"):
         return 0.0
+    if task in ("Defect Description", "Defect Analysis"):
+        return 0.0 if bool(is_correct) else (-0.75 * pen_w)
     kind, _ = parse_think_box(raw_text)
     if not record.get("defective"):
         if (not bool(is_correct)) and kind == "box":
@@ -832,6 +844,7 @@ def rollout_think_groups_batched(
             m_g = compute_option_gold_margin(
                 dir_logits_all[flat_idx], meta["valid_ids"], meta["gold_id"], prior_offsets=meta["prior_offsets"]
             )
+            eff_lbox = effective_task_box_weight(mcq["task"], lambda_box)
             rew = compute_counterfactual_reward(
                 is_ok,
                 m_g,
@@ -840,7 +853,7 @@ def rollout_think_groups_batched(
                 tau_margin=tau_margin,
                 format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
                 box_score=b_sc,
-                lambda_box=lambda_box,
+                lambda_box=eff_lbox,
                 null_penalty=null_pen,
                 quiet_bonus=q_bon,
             )
@@ -1427,6 +1440,7 @@ def rollout_think_group(
             float(delta_norms_1d[g].item()), tnorm, is_def_rec, lambda_quiet=lambda_quiet
         )
         m_g = compute_option_gold_margin(dir_logits_g[g], valid_ids, gold_id, prior_offsets=prior_offsets)
+        eff_lbox = effective_task_box_weight(mcq["task"], lambda_box)
         rew = compute_counterfactual_reward(
             is_ok,
             m_g,
@@ -1435,7 +1449,7 @@ def rollout_think_group(
             tau_margin=tau_margin,
             format_bonus=(float(format_bonus_weight) if fmt_ok else 0.0),
             box_score=b_sc,
-            lambda_box=lambda_box,
+            lambda_box=eff_lbox,
             null_penalty=null_pen,
             quiet_bonus=q_bon,
         )
@@ -1973,8 +1987,8 @@ def options():
                    help="Perceptual scale ordering for Cascade RL ('fine_to_coarse' provides controlled order-reversal ablation)")
     p.add_argument("--cascade-replay", type=float, default=0.25,
                    help="Fraction of prompts per step in every Cascade stage anchored uniformly on non-target tasks (full 7-task manifold support)")
-    p.add_argument("--cascade-chain-alpha", type=float, default=0.50,
-                   help="Dual-Anchor Geodesic Barycenter weight alpha in Pi_ref^(k+1) <- (1-alpha)*Pi_SFT + alpha*Pi_theta^(k) (bounds multi-stage drift by delta/(1-alpha))")
+    p.add_argument("--cascade-chain-alpha", type=float, default=0.0,
+                   help="Dual-Anchor Geodesic Barycenter weight alpha in Pi_ref^(k+1) <- (1-alpha)*Pi_SFT + alpha*Pi_theta^(k) (0.0 keeps strict Stage-1 origin KL anchor)")
     p.add_argument("--cascade-only-stage", type=int, choices=(0, 1, 2, 3), default=0,
                    help="0 = full 3-stage cascade; 1/2/3 = train single scale stage for controlled Euclidean Task-Soup merging ablation")
     p.add_argument("--merge-ckpts", type=Path, nargs="+", default=None,
@@ -2080,7 +2094,7 @@ def options():
         _set_preset("sde_eta", "--sde-eta", 0.16 if is_cascade else 0.11)
         _set_preset("fp_penalty", "--fp-penalty", 0.35)
         _set_preset("lambda_quiet", "--lambda-quiet", 0.20)
-        _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.40)
+        _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.75)
         _set_preset("null_verify_prob", "--null-verify-prob", 0.0)
         _set_preset("alpha_cf", "--alpha-cf", 0.30)
         _set_preset("format_bonus", "--format-bonus", 0.10)
@@ -2089,7 +2103,7 @@ def options():
         _set_preset("lora_lr", "--lora-lr", 6.0e-7)
         _set_preset("beta_flow", "--beta-flow", 0.40)
         _set_preset("beta_tok", "--beta-tok", 0.45)
-        _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.50)
+        _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.0)
         _set_preset("prior_tau", "--prior-tau", 0.0)
 
     if args.cascade_rl:
@@ -2335,8 +2349,13 @@ CASCADE_SCALE_SPECS = (
     },
     {
         "name": "C3_morphology",
-        "label": "C3:Morphology(2xDC+DD+DA)",
-        "target_weights": {"Defect Classification": 2, "Defect Description": 1, "Defect Analysis": 1},
+        "label": "C3:Morphology(2xDC+DD+DA+AD)",
+        "target_weights": {
+            "Defect Classification": 2,
+            "Defect Description": 1,
+            "Defect Analysis": 1,
+            "Anomaly Detection": 1,
+        },
         "step_share": 80.0 / 180.0,
         "eta_mult": 0.4375,
     },

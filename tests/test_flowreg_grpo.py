@@ -969,15 +969,35 @@ class FlowRegGRPOTests(unittest.TestCase):
 
         pool_c3 = fg.build_weighted_task_pool(rows_7, sched_180[2]["target_weights"], seed=17)
         self.assertGreater(len(pool_c3), 0)
-        c3_tasks = [rows_7[r]["mcqs"][m]["task"] for r, m in pool_c3[:24]]
-        self.assertEqual(c3_tasks.count("Defect Classification"), 12)  # Exact 50% (2 / 4) share!
+        c3_tasks = [rows_7[r]["mcqs"][m]["task"] for r, m in pool_c3[:30]]
+        self.assertEqual(c3_tasks.count("Defect Classification"), 12)  # Exact 40% (2 / 5) share!
         self.assertEqual(c3_tasks.count("Defect Description"), 6)
         self.assertEqual(c3_tasks.count("Defect Analysis"), 6)
-        # Verify the two DC draws inside each 4-slot ring come from DISTINCT records (no duplicate-cursor bug!)
-        for ring_st in range(0, 24, 4):
-            dc_recs = [r for r, m in pool_c3[ring_st : ring_st + 4] if rows_7[r]["mcqs"][m]["task"] == "Defect Classification"]
+        self.assertEqual(c3_tasks.count("Anomaly Detection"), 6)       # Continuous Normal/Defective equilibrium in C3!
+        c3_ad_defs = [rows_7[r]["defective"] for r, m in pool_c3[:30] if rows_7[r]["mcqs"][m]["task"] == "Anomaly Detection"]
+        self.assertEqual(c3_ad_defs.count(False), 3)  # Exact 1:1 Normal:Defective balance preserved inside C3!
+        self.assertEqual(c3_ad_defs.count(True), 3)
+        # Verify the two DC draws inside each 5-slot ring come from DISTINCT records (no duplicate-cursor bug!)
+        for ring_st in range(0, 30, 5):
+            dc_recs = [r for r, m in pool_c3[ring_st : ring_st + 5] if rows_7[r]["mcqs"][m]["task"] == "Defect Classification"]
             self.assertEqual(len(dc_recs), 2)
             self.assertNotEqual(dc_recs[0], dc_recs[1])
+
+        # Verify role-aligned spatial box gating: active on AD/DL/DC/OA/OC, zeroed on pure attribute/functional DD/DA
+        self.assertAlmostEqual(fg.effective_task_box_weight("Anomaly Detection", 0.45), 0.45, places=6)
+        self.assertAlmostEqual(fg.effective_task_box_weight("Defect Localization", 0.45), 0.45, places=6)
+        self.assertAlmostEqual(fg.effective_task_box_weight("Defect Classification", 0.45), 0.45, places=6)
+        self.assertAlmostEqual(fg.effective_task_box_weight("Defect Description", 0.45), 0.0, places=6)
+        self.assertAlmostEqual(fg.effective_task_box_weight("Defect Analysis", 0.45), 0.0, places=6)
+        self.assertEqual(
+            fg.compute_null_spatial_penalty("<think>Box: none. Rough surface.</think>\nAnswer: A", {"defective": True}, "Defect Description", True, fp_penalty=0.35),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            fg.compute_null_spatial_penalty("<think>Box: none. Rough surface.</think>\nAnswer: B", {"defective": True}, "Defect Description", False, fp_penalty=0.35),
+            -0.75 * 0.35,
+            places=6,
+        )
 
         # Sparse 1-task dataset fallback never crashes or returns empty
         sparse_rows = [{"id": "s0", "defective": False, "mcqs": [{"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"}]}]
@@ -1207,13 +1227,13 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertEqual(p_casc.think_prompts_per_step, 4)
             self.assertEqual(p_casc.group_size_think, 4)
             self.assertAlmostEqual(p_casc.think_ans_weight, 0.55)
-            self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.50)
+            self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.0)
             self.assertAlmostEqual(p_casc.flow_lr, 1.2e-5)
             self.assertAlmostEqual(p_casc.lora_lr, 6.0e-7)
             self.assertAlmostEqual(p_casc.beta_flow, 0.40)
             self.assertAlmostEqual(p_casc.beta_tok, 0.45)
             self.assertAlmostEqual(p_casc.alpha_cf, 0.30)
-            self.assertAlmostEqual(p_casc.intra_cat_ref_prob, 0.40)
+            self.assertAlmostEqual(p_casc.intra_cat_ref_prob, 0.75)
             self.assertAlmostEqual(p_casc.latent_logical_prob, 0.0)
             self.assertAlmostEqual(p_casc.null_verify_prob, 0.0)
             self.assertAlmostEqual(p_casc.fp_penalty, 0.35)
