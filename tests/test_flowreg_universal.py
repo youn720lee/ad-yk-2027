@@ -28,12 +28,15 @@ from flowreg_model import (
     compute_effective_rank,
 )
 from flowreg_train import (
+    _teacher_cache_key,
     backward_micro_batch,
     build_corpus_option_stats,
     build_epoch_records,
+    build_stage1_normal_ref_index,
     build_thinking_rationale,
     compute_mcq_prior_offsets,
     compute_universal_focal_ce,
+    maybe_swap_stage1_normal_ref,
     normalize_option_concept,
     options,
     plan_seam_free_latent_episode,
@@ -1147,7 +1150,11 @@ class FlowRegUniversalTests(unittest.TestCase):
         try:
             sys.argv = ["flowreg_train.py", "flow", "--grounded-flow"]
             parsed_gf = options()
-            sys.argv = ["flowreg_train.py", "flow", "--grounded-flow", "--saliency-topk", "32", "--think-prob", "0.25"]
+            sys.argv = [
+                "flowreg_train.py", "flow", "--grounded-flow",
+                "--saliency-topk", "32", "--think-prob", "0.25",
+                "--no-query-readout", "--intra-cat-ref-prob", "0.0",
+            ]
             parsed_ovr = options()
         finally:
             sys.argv = old_argv
@@ -1155,16 +1162,21 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed_gf.bidirectional_l0)
         self.assertTrue(parsed_gf.mass_l0)
         self.assertTrue(parsed_gf.grounded_think)
-        self.assertEqual(parsed_gf.saliency_topk, 64)
-        self.assertEqual(parsed_gf.teacher_mode, "register_aligned")
+        self.assertEqual(parsed_gf.saliency_topk, 0)
+        self.assertEqual(parsed_gf.teacher_mode, "visual_semantic")
+        self.assertTrue(parsed_gf.query_readout)
+        self.assertAlmostEqual(parsed_gf.intra_cat_ref_prob, 0.75)
         self.assertTrue(parsed_gf.multi_scale_teacher)
         self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.20)
         self.assertAlmostEqual(parsed_gf.think_prob, 0.50)
         self.assertEqual(parsed_gf.val_think_images, 72)
         self.assertEqual(parsed_gf.max_pixels, 1003520)
         self.assertIn("-BiSNRMassL0-Pos2D-GThink-", str(parsed_gf.out))
+        self.assertIn("-QRead-", str(parsed_gf.out))
         self.assertEqual(parsed_ovr.saliency_topk, 32)
         self.assertAlmostEqual(parsed_ovr.think_prob, 0.25)
+        self.assertFalse(parsed_ovr.query_readout)
+        self.assertAlmostEqual(parsed_ovr.intra_cat_ref_prob, 0.0)
 
         # 5. Verify build_epoch_records preserves 100% of intact Normals, 0% hypernym contradiction, and 2x2 LA prior neutrality
         with tempfile.TemporaryDirectory() as tmp2:
@@ -1233,6 +1245,33 @@ class FlowRegUniversalTests(unittest.TestCase):
             pd_win_rate = ep_stats["gold"]["physical defect"] / float(max(1, ep_stats["appear"]["physical defect"]))
             self.assertAlmostEqual(la_win_rate, 0.25, delta=0.05)
             self.assertAlmostEqual(pd_win_rate, 0.25, delta=0.10)
+
+            # 6. Verify Stage-1 cross-view / intra-category normal reference jitter & teacher cache key isolation
+            n_v1 = Path(tmp2) / "pcb_v1.png"
+            n_v2 = Path(tmp2) / "pcb_v2.png"
+            n_v3 = Path(tmp2) / "pcb_v3.png"
+            d_v1 = Path(tmp2) / "pcb_def.png"
+            other_n = Path(tmp2) / "bottle_v1.png"
+            for p_img in (n_v1, n_v2, n_v3, d_v1, other_n):
+                Image.new("RGB", (32, 32), (80, 90, 100)).save(p_img)
+            multi_view_rows = [
+                {"id": "mv_n1", "source": "Real-IAD", "category": "pcb", "view": "C1", "image": str(n_v1), "ref": str(n_v2), "defective": False, "mcqs": base_rows[0]["mcqs"]},
+                {"id": "mv_n2", "source": "Real-IAD", "category": "pcb", "view": "C2", "image": str(n_v2), "ref": str(n_v1), "defective": False, "mcqs": base_rows[0]["mcqs"]},
+                {"id": "mv_n3", "source": "Real-IAD", "category": "pcb", "view": "C3", "image": str(n_v3), "ref": str(n_v1), "defective": False, "mcqs": base_rows[0]["mcqs"]},
+                {"id": "mv_d1", "source": "Real-IAD", "category": "pcb", "view": "C1", "image": str(d_v1), "ref": str(n_v1), "defective": True, "defect_type": "scratch", "mcqs": base_rows[80]["mcqs"]},
+                {"id": "mv_b1", "source": "Real-IAD", "category": "bottle", "view": "C1", "image": str(other_n), "ref": str(other_n), "defective": False, "mcqs": base_rows[0]["mcqs"]},
+            ]
+            s1_idx = build_stage1_normal_ref_index(multi_view_rows)
+            self.assertEqual(len(s1_idx[("real-iad", "pcb")]), 3)
+            self.assertEqual(_teacher_cache_key(multi_view_rows[3]), "mv_d1")
+            swapped = maybe_swap_stage1_normal_ref(multi_view_rows[3], s1_idx, random.Random(11), prob=1.0)
+            self.assertIn(swapped["ref"], {str(n_v2), str(n_v3)})
+            self.assertNotEqual(_teacher_cache_key(swapped), "mv_d1")
+            self.assertEqual(multi_view_rows[3]["ref"], str(n_v1))  # 0 in-place mutation!
+            ep_jit = build_epoch_records(multi_view_rows, latent_logical_prob=0.0, seed=17, epoch=1, intra_cat_ref_prob=1.0)
+            d1_ep = next(r for r in ep_jit if r["id"] == "mv_d1")
+            self.assertIn(d1_ep["ref"], {str(n_v2), str(n_v3)})
+            self.assertNotEqual(d1_ep["ref"], str(other_n))
 
 
 if __name__ == "__main__":

@@ -552,27 +552,98 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
     return ep
 
 
-def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0):
+def _teacher_cache_key(record):
+    """Build teacher RAM-cache key isolating jittered reference swaps while keeping original IDs intact."""
+    base_k = str(record.get("id") or record.get("image") or "")
+    jit_ref = record.get("_jittered_ref")
+    if jit_ref:
+        return f"{base_k}::ref={jit_ref}"
+    return base_k
+
+
+def build_stage1_normal_ref_index(train_rows):
+    """Index intact real normal image paths in `train_rows` by `(source, category)` across all views (0 external data)."""
+    by_cat = defaultdict(list)
+    seen_per_cat = defaultdict(set)
+    for rec in train_rows:
+        if not isinstance(rec, dict) or bool(rec.get("defective")):
+            continue
+        if (
+            bool(rec.get("synthetic"))
+            or bool(rec.get("is_latent_logical"))
+            or str(rec.get("anomaly_regime") or "").lower() == "logical"
+        ):
+            continue
+        im_p = str(rec.get("image") or "").strip()
+        if not im_p:
+            continue
+        key = (
+            str(rec.get("source") or "").strip().lower(),
+            str(rec.get("category") or "").strip().lower(),
+        )
+        if im_p not in seen_per_cat[key]:
+            seen_per_cat[key].add(im_p)
+            by_cat[key].append(im_p)
+    return dict(by_cat)
+
+
+def maybe_swap_stage1_normal_ref(record, norm_by_cat, rng, prob=0.0):
+    """Re-pair `record['ref']` with another intact normal image from the SAME `(source, category)` across views/instances."""
+    p_jit = float(prob or 0.0)
+    if p_jit <= 0.0 or not norm_by_cat or not isinstance(record, dict):
+        return record
+    if record.get("ref") is None or record.get("_latent_op") is not None or bool(record.get("is_latent_logical")):
+        return record
+    key = (
+        str(record.get("source") or "").strip().lower(),
+        str(record.get("category") or "").strip().lower(),
+    )
+    cands = norm_by_cat.get(key)
+    if not cands or len(cands) < 2:
+        return record
+    q_im = str(record.get("image") or "").strip()
+    cur_ref = str(record.get("ref") or "").strip()
+    alt_pool = [p for p in cands if p != q_im and p != cur_ref]
+    if not alt_pool:
+        alt_pool = [p for p in cands if p != q_im]
+    if not alt_pool or rng.random() >= p_jit:
+        return record
+    chosen_ref = rng.choice(alt_pool)
+    out = dict(record)
+    out["ref"] = chosen_ref
+    if chosen_ref != cur_ref:
+        out["_jittered_ref"] = str(chosen_ref)
+    return out
+
+
+def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0, intra_cat_ref_prob=0.0):
     """Build deterministic per-epoch record stream preserving 100% of intact Normal records.
 
     Instead of overwriting Normal (`"No."`) records when ``latent_logical_prob > 0`` (which previously
     deleted 22% of null-hypothesis supervision and induced an unaccounted +0.37-nat `"Yes."` prior bias),
     this appends seam-free latent compositional anomalies as **paired counterfactual twins** alongside
-    their intact normal originals, then deterministically shuffles the epoch stream.
+    their intact normal originals, optionally re-pairs real normal/physical references across views/instances
+    inside `(source, category)` (`intra_cat_ref_prob`, 0 external data), and deterministically shuffles.
     """
     prob = float(latent_logical_prob or 0.0)
+    ref_prob = float(intra_cat_ref_prob or 0.0)
+    norm_by_cat = build_stage1_normal_ref_index(train_rows) if ref_prob > 0.0 else None
     ep_rng = random.Random(int(seed) + int(epoch))
     order = list(range(len(train_rows)))
     ep_rng.shuffle(order)
-    if prob <= 0.0:
+    if prob <= 0.0 and ref_prob <= 0.0:
         return [train_rows[idx] for idx in order]
 
     records = []
     n_umbrella_logical = 0
     for idx in order:
         raw_rec = train_rows[idx]
-        records.append(raw_rec)
-        if (not raw_rec.get("defective")) and raw_rec.get("ref") is not None:
+        rec_use = raw_rec
+        if ref_prob > 0.0 and norm_by_cat:
+            ref_rng = random.Random(int(seed) * 13007 + int(epoch) * 1009 + int(idx))
+            rec_use = maybe_swap_stage1_normal_ref(raw_rec, norm_by_cat, ref_rng, prob=ref_prob)
+        records.append(rec_use)
+        if prob > 0.0 and (not raw_rec.get("defective")) and raw_rec.get("ref") is not None:
             twin_rng = random.Random(int(seed) * 10007 + int(epoch) * 997 + int(idx))
             if twin_rng.random() < prob:
                 tw = plan_seam_free_latent_episode(raw_rec, twin_rng, episode_tag=f"e{epoch}_r{idx}")
@@ -1105,6 +1176,8 @@ def options():
     parser.add_argument("--no-grounded-think", dest="grounded_think", action="store_false")
     parser.add_argument("--latent-logical-prob", type=float, default=0.0,
                         help="Fraction of paired normal training episodes converted to seam-free post-ViT latent count/missing anomalies")
+    parser.add_argument("--intra-cat-ref-prob", type=float, default=0.0,
+                        help="Per-epoch probability of re-pairing query with another intact normal reference from the SAME (source, category) across views/instances (0 external data)")
     parser.add_argument("--spatial-l0", dest="spatial_l0", action="store_true", default=False,
                         help="Optional 2D coordinate L0 term (default False to preserve 3D viewpoint rotation invariance)")
     parser.add_argument("--no-spatial-l0", dest="spatial_l0", action="store_false")
@@ -1293,7 +1366,7 @@ def options():
         args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
     elif args.grounded_flow:
-        # Unified 3-Pillar FlowReg (2D BiSNR+MassL0 + Full-Rank Multi-Scale Flow + Pre-Verdict Grounded <think>)
+        # Unified 3-Pillar FlowReg (Random-Ref-Invariant 2D BiSNR+MassL0 + Full-Rank Multi-Scale Flow + Post-ODE Option Readout + Pre-Verdict Grounded <think>)
         explicit_cli = {tok.split("=")[0] for tok in sys.argv[1:] if tok.startswith("--")}
         args.use_l0_comparison = True
         args.robust_snr_l0 = True
@@ -1301,9 +1374,13 @@ def options():
         args.mass_l0 = True
         args.pos2d = True
         if "--saliency-topk" not in explicit_cli:
-            args.saliency_topk = 64
+            args.saliency_topk = 0
         if "--teacher-mode" not in explicit_cli:
-            args.teacher_mode = "register_aligned"
+            args.teacher_mode = "visual_semantic"
+        if "--no-query-readout" not in explicit_cli and "--query-readout" not in explicit_cli:
+            args.query_readout = True
+        if "--intra-cat-ref-prob" not in explicit_cli:
+            args.intra_cat_ref_prob = 0.75
         if "--no-multi-scale-teacher" not in explicit_cli:
             args.multi_scale_teacher = True
         if "--no-grounded-think" not in explicit_cli:
@@ -1800,7 +1877,7 @@ def backward_micro_batch(
     n_teacher_imgs = 0
     for p_rec in prepared_records:
         record = p_rec["record"]
-        rec_id = str(record.get("id") or record["image"])
+        rec_id = _teacher_cache_key(record)
         rec_qas = p_rec["qa_items"]
         need_teacher = p_rec["need_teacher"]
         is_null_eq = bool(need_teacher and null_eq_flow and (not bool(record.get("defective"))))
@@ -2424,6 +2501,9 @@ def run(args):
                 target_modules=target_names,
             )
             base_model = get_peft_model(base_model, lora_cfg)
+        for p in base_model.parameters():
+            if p.requires_grad and p.is_floating_point() and p.dtype != torch.float32:
+                p.data = p.data.float()
 
     device = next(base_model.parameters()).device
     hidden_size = get_text_hidden_size(base_model)
@@ -2492,7 +2572,13 @@ def run(args):
     optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
 
     epoch_schedules = [
-        build_epoch_records(train_rows, args.latent_logical_prob, args.seed, ep)
+        build_epoch_records(
+            train_rows,
+            args.latent_logical_prob,
+            args.seed,
+            ep,
+            intra_cat_ref_prob=getattr(args, "intra_cat_ref_prob", 0.0),
+        )
         for ep in range(args.epochs)
     ]
     total_steps = (
@@ -2554,11 +2640,11 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (topk={args.saliency_topk}) | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (topk={args.saliency_topk}, q_read={args.query_readout}) | "
         f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
         f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
-        f"lat_logical={args.latent_logical_prob:.2f} | think={args.think_prob:.2f} (grounded={args.grounded_think}) | "
-        f"ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
+        f"ref_jit={getattr(args, 'intra_cat_ref_prob', 0.0):.2f} | lat_logical={args.latent_logical_prob:.2f} | "
+        f"think={args.think_prob:.2f} (grounded={args.grounded_think}) | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
         flush=True,
     )
     print(
@@ -2646,7 +2732,7 @@ def run(args):
                 base_think_sc = tval0
                 best_think_val = tval0["Macro Avg"]
                 print(format_val_block(0, total_steps, tval0, None, best_think_val, True, time.monotonic() - t_vt0, label="THINKING VAL"), flush=True)
-            best_val = best_think_val
+            best_val = 0.5 * (float(best_direct_val) + float(best_think_val))
         else:
             best_val = best_direct_val
         for dname in ("best", "best_direct", *(["best_think"] if think_val_subset else [])):
@@ -2691,7 +2777,7 @@ def run(args):
             epoch_jobs = []
             for cur_idx in range(cursor_begin, len(epoch_records)):
                 rec = epoch_records[cur_idx]
-                rec_id = str(rec.get("id") or rec["image"])
+                rec_id = _teacher_cache_key(rec)
                 think_flags = [
                     (args.think_prob > 0.0) and (probe_rng.random() < args.think_prob)
                     for _ in rec["mcqs"]

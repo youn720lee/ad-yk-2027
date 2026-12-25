@@ -1218,8 +1218,8 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertTrue(p_casc.pathwise_flow)
             self.assertIsNone(p_casc.extra_unseen_jsonl)
             self.assertEqual(p_casc.max_unseen_images, 0)
-            self.assertEqual(p_casc.steps, 180)
-            self.assertEqual(p_casc.eval_every, 45)
+            self.assertEqual(p_casc.steps, 270)
+            self.assertEqual(p_casc.eval_every, 90)
             self.assertEqual(p_casc.val_max_images, 400)
             self.assertEqual(p_casc.val_think_images, 160)
             self.assertEqual(p_casc.direct_prompts_per_step, 4)
@@ -1227,15 +1227,15 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertEqual(p_casc.think_prompts_per_step, 4)
             self.assertEqual(p_casc.group_size_think, 4)
             self.assertAlmostEqual(p_casc.think_ans_weight, 0.55)
-            self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.0)
-            self.assertAlmostEqual(p_casc.flow_lr, 1.2e-5)
-            self.assertAlmostEqual(p_casc.lora_lr, 6.0e-7)
-            self.assertAlmostEqual(p_casc.beta_flow, 0.40)
-            self.assertAlmostEqual(p_casc.beta_tok, 0.45)
+            self.assertAlmostEqual(p_casc.cascade_chain_alpha, 0.85)
+            self.assertAlmostEqual(p_casc.flow_lr, 2.5e-5)
+            self.assertAlmostEqual(p_casc.lora_lr, 3.0e-6)
+            self.assertAlmostEqual(p_casc.beta_flow, 0.06)
+            self.assertAlmostEqual(p_casc.beta_tok, 0.08)
             self.assertAlmostEqual(p_casc.alpha_cf, 0.30)
             self.assertAlmostEqual(p_casc.intra_cat_ref_prob, 0.75)
-            self.assertAlmostEqual(p_casc.latent_logical_prob, 0.0)
-            self.assertAlmostEqual(p_casc.null_verify_prob, 0.0)
+            self.assertAlmostEqual(p_casc.latent_logical_prob, 0.15)
+            self.assertAlmostEqual(p_casc.null_verify_prob, 0.15)
             self.assertAlmostEqual(p_casc.fp_penalty, 0.35)
             self.assertAlmostEqual(p_casc.lambda_quiet, 0.20)
             self.assertAlmostEqual(p_casc.lambda_box, 0.45)
@@ -1244,7 +1244,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             # Exp B (Controlled Ablation: 5,180-image Sequential Cascade GRPO + Direct-only, 8 prompts/step)
             self.assertTrue(p_exp_b.cascade_rl)
             self.assertEqual(p_exp_b.max_unseen_images, 0)
-            self.assertEqual(p_exp_b.steps, 180)
+            self.assertEqual(p_exp_b.steps, 270)
             self.assertEqual(p_exp_b.direct_prompts_per_step, 8)
             self.assertEqual(p_exp_b.think_prompts_per_step, 0)
             self.assertEqual(p_exp_b.val_think_images, 0)
@@ -1261,6 +1261,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertEqual(p_exp_d.direct_prompts_per_step, p_casc.direct_prompts_per_step)
             self.assertEqual(p_exp_d.think_prompts_per_step, p_casc.think_prompts_per_step)
             self.assertAlmostEqual(p_exp_d.sde_eta, 0.11)
+            self.assertAlmostEqual(p_exp_d.cascade_chain_alpha, 0.0)
             self.assertAlmostEqual(p_exp_d.flow_lr, p_casc.flow_lr)
             self.assertAlmostEqual(p_exp_d.lora_lr, p_casc.lora_lr)
             self.assertAlmostEqual(p_exp_d.beta_flow, p_casc.beta_flow)
@@ -1269,6 +1270,8 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertAlmostEqual(p_exp_d.fp_penalty, p_casc.fp_penalty)
             self.assertAlmostEqual(p_exp_d.lambda_quiet, p_casc.lambda_quiet)
             self.assertAlmostEqual(p_exp_d.intra_cat_ref_prob, p_casc.intra_cat_ref_prob)
+            self.assertAlmostEqual(p_exp_d.latent_logical_prob, p_casc.latent_logical_prob)
+            self.assertAlmostEqual(p_exp_d.null_verify_prob, p_casc.null_verify_prob)
             self.assertTrue(str(p_exp_d.out).endswith("-MixedThinkFlowGRPO"))
 
             self.assertTrue(str(p_rev.out).endswith("-RevCascadeFlowGRPO"))
@@ -1843,6 +1846,59 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertGreater(upd_th_rest["flow_kl"], 0.0)
         self.assertGreater(upd_th_rest["tok_kl"], 0.0)
         self.assertLess(kl_after, kl_before)
+
+        # 4. Verify Scale-Invariant Pathwise Flow-KL across C1 (0.16) vs C3 (0.07) + LatentQueryReadout KL Anchor!
+        mod_qr = FlowRegModule(
+            hidden_size=24, num_registers=4, layer_idx=2, mode="flow",
+            flow_dim=16, num_blocks=2, num_heads=4, ode_steps=1,
+            use_l0_comparison=True, bidirectional_l0=True, robust_snr_l0=True, mass_l0=True, pos2d=True,
+            query_readout=True, max_transport_ratio=1.15, placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod_qr.register_embeds.normal_(0.0, 0.25)
+            mod_qr.velocity_net.out_proj.weight.normal_(0.0, 0.05)
+        mod_qr.register_embeds.requires_grad_(False)
+        ref_qr = copy.deepcopy(mod_qr).eval()
+        for p in ref_qr.parameters():
+            p.requires_grad_(False)
+        # Introduce identical velocity + query_readout parameter drift relative to ref_qr
+        with torch.no_grad():
+            mod_qr.velocity_net.out_proj.weight.add_(0.08)
+            mod_qr.query_readout.out_proj.weight.normal_(0.0, 0.06)
+        w_qr = FlowRegWrapper(base, mod_qr).eval()
+        qr_params = [p for p in mod_qr.parameters() if p.requires_grad]
+
+        ro_c1 = fg.rollout_direct_groups_batched(
+            w_qr,
+            [{"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True, "dir_inputs": inp_d, "prior_offsets": None}],
+            letter_ids, group_size=4, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.16, branch_steps=(0,),
+        )
+        ro_c3 = fg.rollout_direct_groups_batched(
+            w_qr,
+            [{"mcq": oa_mcq, "record": {"defective": False}, "is_anchor": True, "dir_inputs": inp_d, "prior_offsets": None}],
+            letter_ids, group_size=4, pad_token_id=0, device=torch.device("cpu"), sde_eta=0.07, branch_steps=(0,),
+        )
+        ro_c1[0]["is_flat"] = True
+        ro_c3[0]["is_flat"] = True
+        snap_qr = copy.deepcopy(mod_qr.state_dict())
+        upd_c1 = fg.update_bilevel_policy(
+            wrapper=w_qr, flowreg_ref=ref_qr, ref_lora_tensors={}, rollouts=ro_c1,
+            optimizer=torch.optim.SGD(qr_params, lr=0.0), trainable_params=qr_params,
+            pad_token_id=0,
+            args=SimpleNamespace(ppo_epochs=1, clip_eps=0.20, beta_flow=0.06, beta_tok=0.08, token_micro_batch=8, pathwise_flow=True),
+            device=torch.device("cpu"),
+        )
+        mod_qr.load_state_dict(snap_qr)
+        upd_c3 = fg.update_bilevel_policy(
+            wrapper=w_qr, flowreg_ref=ref_qr, ref_lora_tensors={}, rollouts=ro_c3,
+            optimizer=torch.optim.SGD(qr_params, lr=0.0), trainable_params=qr_params,
+            pad_token_id=0,
+            args=SimpleNamespace(ppo_epochs=1, clip_eps=0.20, beta_flow=0.06, beta_tok=0.08, token_micro_batch=8, pathwise_flow=True),
+            device=torch.device("cpu"),
+        )
+        # Exact scale invariance: C3 (eta=0.07) incurs the SAME Flow+QueryReadout KL as C1 (eta=0.16) to float32 1-ULP, zero 5.22x spike!
+        self.assertGreater(upd_c1["flow_kl"], 1e-4)
+        self.assertAlmostEqual(upd_c1["flow_kl"], upd_c3["flow_kl"], delta=1e-4)
 
 
 if __name__ == "__main__":
