@@ -969,19 +969,22 @@ class FlowRegGRPOTests(unittest.TestCase):
 
         pool_c3 = fg.build_weighted_task_pool(rows_7, sched_180[2]["target_weights"], seed=17)
         self.assertGreater(len(pool_c3), 0)
-        c3_tasks = [rows_7[r]["mcqs"][m]["task"] for r, m in pool_c3[:30]]
-        self.assertEqual(c3_tasks.count("Defect Classification"), 12)  # Exact 40% (2 / 5) share!
-        self.assertEqual(c3_tasks.count("Defect Description"), 6)
+        c3_tasks = [rows_7[r]["mcqs"][m]["task"] for r, m in pool_c3[:36]]
+        self.assertEqual(c3_tasks.count("Defect Classification"), 12)  # Exact 1/3 (2 / 6) share!
+        self.assertEqual(c3_tasks.count("Defect Description"), 12)     # Exact 1/3 (2 / 6) share (no DD starvation)!
         self.assertEqual(c3_tasks.count("Defect Analysis"), 6)
         self.assertEqual(c3_tasks.count("Anomaly Detection"), 6)       # Continuous Normal/Defective equilibrium in C3!
-        c3_ad_defs = [rows_7[r]["defective"] for r, m in pool_c3[:30] if rows_7[r]["mcqs"][m]["task"] == "Anomaly Detection"]
+        c3_ad_defs = [rows_7[r]["defective"] for r, m in pool_c3[:36] if rows_7[r]["mcqs"][m]["task"] == "Anomaly Detection"]
         self.assertEqual(c3_ad_defs.count(False), 3)  # Exact 1:1 Normal:Defective balance preserved inside C3!
         self.assertEqual(c3_ad_defs.count(True), 3)
-        # Verify the two DC draws inside each 5-slot ring come from DISTINCT records (no duplicate-cursor bug!)
-        for ring_st in range(0, 30, 5):
-            dc_recs = [r for r, m in pool_c3[ring_st : ring_st + 5] if rows_7[r]["mcqs"][m]["task"] == "Defect Classification"]
+        # Verify the two DC and two DD draws inside each 6-slot ring come from DISTINCT records (no duplicate-cursor bug!)
+        for ring_st in range(0, 36, 6):
+            dc_recs = [r for r, m in pool_c3[ring_st : ring_st + 6] if rows_7[r]["mcqs"][m]["task"] == "Defect Classification"]
+            dd_recs = [r for r, m in pool_c3[ring_st : ring_st + 6] if rows_7[r]["mcqs"][m]["task"] == "Defect Description"]
             self.assertEqual(len(dc_recs), 2)
             self.assertNotEqual(dc_recs[0], dc_recs[1])
+            self.assertEqual(len(dd_recs), 2)
+            self.assertNotEqual(dd_recs[0], dd_recs[1])
 
         # Verify role-aligned spatial box gating: active on AD/DL/DC/OA/OC, zeroed on pure attribute/functional DD/DA
         self.assertAlmostEqual(fg.effective_task_box_weight("Anomaly Detection", 0.45), 0.45, places=6)
@@ -1067,8 +1070,14 @@ class FlowRegGRPOTests(unittest.TestCase):
             fp_penalty=0.35, lambda_quiet=0.20, quiet_norm_tol=0.14,
         )
         self.assertFalse(sc_noisy["is_flat_flow"])
-        # Quieter trajectory (0.16) receives strictly higher advantage than noisier trajectory (0.30)!
+        # Quieter trajectory (0.16) receives strictly higher zero-order flow advantage than noisier trajectory (0.30)!
         self.assertGreater(float(sc_noisy["advantages_flow"][0].item()), float(sc_noisy["advantages_flow"][3].item()))
+        # CRITICAL Bayes-Symmetry Check: Pathwise `act_advantages` and token `advantages` MUST still saturate to exact 0.0
+        # on solved Normal prompts (`p >= 0.92`) even when `noisy_dnorms > quiet_norm_tol`, matching solved Defective prompts!
+        self.assertTrue(sc_noisy["is_flat_pathwise"])
+        self.assertEqual(float(sc_noisy["act_advantages"].abs().max().item()), 0.0)
+        self.assertTrue(sc_noisy["is_flat_tok"])
+        self.assertEqual(float(sc_noisy["advantages"].abs().max().item()), 0.0)
 
         # 6. Bilevel Chained Reference Policy (Pi_ref^(k+1) <- Pi_theta^(k)) + Decoupled Clipping across all 3 scales
         torch.manual_seed(2026)
@@ -1237,7 +1246,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             self.assertAlmostEqual(p_casc.latent_logical_prob, 0.12)
             self.assertAlmostEqual(p_casc.null_verify_prob, 0.0)
             self.assertAlmostEqual(p_casc.fp_penalty, 0.25)
-            self.assertAlmostEqual(p_casc.lambda_quiet, 0.05)
+            self.assertAlmostEqual(p_casc.lambda_quiet, 0.0)
             self.assertAlmostEqual(p_casc.lambda_box, 0.45)
             self.assertTrue(str(p_casc.out).endswith("-CascadeFlowGRPO"))
 

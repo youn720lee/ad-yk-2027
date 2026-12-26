@@ -981,23 +981,27 @@ def _score_direct_trajectory_group(
         p_golds.append(p_gold)
         cf_gains.append(m_g - float(m_null))
 
-    # Hard-Boundary Saturation Gate: skip already-memorized training items (`p_gold >= 0.92` across all G);
-    # only keep solved Normal items active if register displacement still exceeds `quiet_norm_tol` (avoids 4:1 global v_theta damping!).
+    # Hard-Boundary Probability Saturation Gate:
+    # CRITICAL Bayes-Symmetry Invariant: `act_adv_t` (Pathwise all-option classification gradient) and `adv_tok`
+    # MUST gate identically on `is_prob_saturated` for BOTH Normal (`False`) and Defective (`True`) prompts!
+    # Letting `has_quiet_drive` un-gate `act_adv_t` on solved Normal prompts (`p("No.") >= 0.92`) while skipping
+    # solved Defective prompts (`p("Yes.") >= 0.92`) induced a 3.3:1 `"No."` threshold drift (+10p Norm / -12p Def).
+    is_prob_saturated = (
+        all(greedy_flags)
+        and min(p_golds) >= 0.92
+        and (max(p_golds) - min(p_golds)) < 0.04
+    )
     has_quiet_drive = (
         (is_defective is False)
         and (float(lambda_quiet) > 0.0)
         and (delta_norms is not None)
         and (ref_tn > float(quiet_norm_tol))
     )
-    is_saturated = (
-        (not has_quiet_drive)
-        and all(greedy_flags)
-        and min(p_golds) >= 0.92
-        and (max(p_golds) - min(p_golds)) < 0.04
-    )
+    is_flow_saturated = (not has_quiet_drive) and is_prob_saturated
+
     cand_probs_t = torch.stack(cand_probs_rows, dim=0)
     act_adv_t = torch.stack(act_adv_rows, dim=0)
-    if is_saturated or float(act_adv_t.abs().max().item()) <= 1e-6:
+    if is_prob_saturated or float(act_adv_t.abs().max().item()) <= 1e-6:
         act_adv_t = torch.zeros_like(act_adv_t)
         flat_pathwise = True
     else:
@@ -1005,7 +1009,7 @@ def _score_direct_trajectory_group(
 
     rf_t = torch.tensor(rewards_flow, dtype=torch.float32)
     rf_std = float(rf_t.std(unbiased=False).item()) if g_sz > 1 else 0.0
-    if is_saturated or rf_std <= 1e-6:
+    if is_flow_saturated or rf_std <= 1e-6:
         adv_flow = torch.zeros(g_sz, dtype=torch.float32)
         flat_flow = True
     elif all(greedy_flags) and min(p_golds) >= 0.80:
@@ -1014,7 +1018,7 @@ def _score_direct_trajectory_group(
     else:
         adv_flow = (rf_t - rf_t.mean()) / (rf_std + 1e-6)
         flat_flow = False
-    if is_saturated:
+    if is_prob_saturated:
         adv_tok = torch.zeros(g_sz, dtype=torch.float32)
         flat_tok = True
     else:
@@ -2149,7 +2153,7 @@ def options():
         # Step-weighted mean of C1(50*0.16) + C2(50*0.11) + C3(80*0.07) = 0.1061 ~ 0.11 for exact SDE energy parity in Exp D!
         _set_preset("sde_eta", "--sde-eta", 0.16 if is_cascade else 0.11)
         _set_preset("fp_penalty", "--fp-penalty", 0.25)
-        _set_preset("lambda_quiet", "--lambda-quiet", 0.05)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.0)
         _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.75)
         _set_preset("null_verify_prob", "--null-verify-prob", 0.0)
         _set_preset("alpha_cf", "--alpha-cf", 0.30)
@@ -2392,7 +2396,7 @@ CASCADE_SCALE_SPECS = (
     {
         "name": "C1_equilibrium",
         "label": "C1:Equilibrium(OA+OC+AD)",
-        "target_weights": {"Object Classification": 1, "Object Analysis": 1, "Anomaly Detection": 2},
+        "target_weights": {"Object Classification": 1, "Object Analysis": 1, "Anomaly Detection": 1},
         "step_share": 50.0 / 180.0,
         "eta_mult": 1.00,
     },
@@ -2405,10 +2409,10 @@ CASCADE_SCALE_SPECS = (
     },
     {
         "name": "C3_morphology",
-        "label": "C3:Morphology(2xDC+DD+DA+AD)",
+        "label": "C3:Morphology(2xDC+2xDD+DA+AD)",
         "target_weights": {
             "Defect Classification": 2,
-            "Defect Description": 1,
+            "Defect Description": 2,
             "Defect Analysis": 1,
             "Anomaly Detection": 1,
         },
