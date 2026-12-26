@@ -124,13 +124,21 @@ def _is_short_label_mcq(opts):
 
 
 def build_corpus_option_stats(train_rows):
-    """Count phrase-level and short-label token-level appearances/wins across train_rows."""
+    """Count phrase-level and short-label token-level appearances/wins across real empirical MCQs.
+
+    For synthetic post-ViT latent twins (`is_latent_logical` / `_latent_op`), counts ONLY their binary
+    `Anomaly Detection` (`Yes.`/`No.`) MCQ so epoch `AD` prior stays 100% 50:50 calibrated while excluding
+    synthetic `DC / DL / DD` distractor templates from distorting real taxonomy LOO priors.
+    """
     appear_counts = Counter()
     gold_counts = Counter()
     tok_appear_counts = Counter()
     tok_gold_counts = Counter()
     for rec in train_rows:
+        is_syn_twin = bool(rec.get("is_latent_logical")) or (rec.get("_latent_op") is not None)
         for mcq in rec.get("mcqs", ()):
+            if is_syn_twin and mcq.get("task") != "Anomaly Detection":
+                continue
             opts = mcq.get("options") or {}
             ans = str(mcq.get("answer") or "").strip().upper()
             is_short = _is_short_label_mcq(opts)
@@ -456,7 +464,7 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
     """Create a zero-pixel-seam post-ViT latent compositional anomaly episode from a real paired normal record."""
     fg_boxes, bg_box = _estimate_fg_bg_norm_boxes(record["image"])
     op_kind = rng.choice(("omission", "duplication", "misplacement"))
-    use_umbrella_logical = (rng.random() < 0.25)
+    use_umbrella_logical = (rng.random() < (1.0 / 3.0))
     if op_kind == "omission":
         dst_box = list(rng.choice(fg_boxes))
         src_box = list(bg_box)
@@ -553,12 +561,8 @@ def plan_seam_free_latent_episode(record, rng, episode_tag="ep"):
 
 
 def _teacher_cache_key(record):
-    """Build teacher RAM-cache key isolating jittered reference swaps while keeping original IDs intact."""
-    base_k = str(record.get("id") or record.get("image") or "")
-    jit_ref = record.get("_jittered_ref")
-    if jit_ref:
-        return f"{base_k}::ref={jit_ref}"
-    return base_k
+    """Build stationary canonical teacher RAM-cache key (`build_teacher_inputs` always reads `_canonical_ref`)."""
+    return str(record.get("id") or record.get("image") or "")
 
 
 def build_stage1_normal_ref_index(train_rows):
@@ -610,6 +614,8 @@ def maybe_swap_stage1_normal_ref(record, norm_by_cat, rng, prob=0.0):
         return record
     chosen_ref = rng.choice(alt_pool)
     out = dict(record)
+    if "_canonical_ref" not in out:
+        out["_canonical_ref"] = record.get("ref")
     out["ref"] = chosen_ref
     if chosen_ref != cur_ref:
         out["_jittered_ref"] = str(chosen_ref)
@@ -619,11 +625,11 @@ def maybe_swap_stage1_normal_ref(record, norm_by_cat, rng, prob=0.0):
 def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0, intra_cat_ref_prob=0.0):
     """Build deterministic per-epoch record stream preserving 100% of intact Normal records.
 
-    Instead of overwriting Normal (`"No."`) records when ``latent_logical_prob > 0`` (which previously
-    deleted 22% of null-hypothesis supervision and induced an unaccounted +0.37-nat `"Yes."` prior bias),
-    this appends seam-free latent compositional anomalies as **paired counterfactual twins** alongside
-    their intact normal originals, optionally re-pairs real normal/physical references across views/instances
-    inside `(source, category)` (`intra_cat_ref_prob`, 0 external data), and deterministically shuffles.
+    Appends seam-free latent compositional anomalies as **paired counterfactual twins** alongside
+    their intact normal originals, re-pairs Student normal/physical references across views/instances
+    inside `(source, category)` (`intra_cat_ref_prob`, 0 external data) while preserving `_canonical_ref`
+    for stationary Teacher Flow Matching targets $x_1^*$, and never injects synthetic `'Logical anomaly'`
+    negatives onto real photographs (preventing real-vs-synthetic domain shortcuts).
     """
     prob = float(latent_logical_prob or 0.0)
     ref_prob = float(intra_cat_ref_prob or 0.0)
@@ -635,7 +641,6 @@ def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0, i
         return [train_rows[idx] for idx in order]
 
     records = []
-    n_umbrella_logical = 0
     for idx in order:
         raw_rec = train_rows[idx]
         rec_use = raw_rec
@@ -648,49 +653,6 @@ def build_epoch_records(train_rows, latent_logical_prob=0.0, seed=17, epoch=0, i
             if twin_rng.random() < prob:
                 tw = plan_seam_free_latent_episode(raw_rec, twin_rng, episode_tag=f"e{epoch}_r{idx}")
                 records.append(tw)
-                for m_tw in tw.get("mcqs", ()):
-                    if m_tw.get("task") == "Defect Classification":
-                        g_tw = m_tw["options"].get(str(m_tw["answer"]).strip().upper(), "")
-                        if normalize_option_concept(g_tw) == "logical anomaly":
-                            n_umbrella_logical += 1
-
-    # Symmetric 2x2 Physical-vs-Logical Contrast Pairing (without mutating `train_rows` or adding extra images):
-    #   - M surface-physical records receive a paired `'Physical defect'` vs `'Logical anomaly'` umbrella DC MCQ.
-    #   - 2M surface-physical records receive `'Logical anomaly'` as a genuinely-false DC distractor.
-    # Guarantees ~25% (1:3, 0.000-nat) corpus win rate for BOTH `'Logical anomaly'` and `'Physical defect'`
-    # with 0.00% semantic hypernym contradiction!
-    if n_umbrella_logical > 0:
-        phys_cands = [
-            r_i for r_i, rec_i in enumerate(records)
-            if _is_surface_physical_record(rec_i)
-            and any(m.get("task") == "Defect Classification" for m in rec_i.get("mcqs", ()))
-        ]
-        ep_rng.shuffle(phys_cands)
-        n_umb_phys = min(n_umbrella_logical, len(phys_cands))
-        for r_i in phys_cands[:n_umb_phys]:
-            rec_orig = records[r_i]
-            rec_clone = dict(rec_orig)
-            rec_clone["mcqs"] = list(rec_orig["mcqs"]) + [_build_umbrella_physical_dc_mcq(ep_rng)]
-            records[r_i] = rec_clone
-
-        injected_neg = 0
-        want_neg = 2 * n_umbrella_logical
-        for r_i in phys_cands[n_umb_phys:]:
-            if injected_neg >= want_neg:
-                break
-            rec_orig = records[r_i]
-            dc_idxs = [k for k, m in enumerate(rec_orig["mcqs"]) if m.get("task") == "Defect Classification"]
-            if not dc_idxs:
-                continue
-            dc_k = dc_idxs[0]
-            mod_mcq = _inject_logical_negative_into_dc_mcq(rec_orig["mcqs"][dc_k], ep_rng)
-            if mod_mcq is not None:
-                rec_clone = dict(rec_orig)
-                mcqs_clone = list(rec_orig["mcqs"])
-                mcqs_clone[dc_k] = mod_mcq
-                rec_clone["mcqs"] = mcqs_clone
-                records[r_i] = rec_clone
-                injected_neg += 1
 
     ep_rng.shuffle(records)
     return records
@@ -1366,7 +1328,8 @@ def options():
         args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
     elif args.grounded_flow:
-        # Unified 3-Pillar FlowReg (Random-Ref-Invariant 2D BiSNR+MassL0 + Full-Rank Multi-Scale Flow + Post-ODE Option Readout + Pre-Verdict Grounded <think>)
+        # Confound-Free Unified 3-Pillar FlowReg:
+        # Random-Ref-Invariant 2D BiSNR + Ungated Global MassL0 + Stationary Register-Aligned Teacher + Paired Twins + Pre-Verdict <think>
         explicit_cli = {tok.split("=")[0] for tok in sys.argv[1:] if tok.startswith("--")}
         args.use_l0_comparison = True
         args.robust_snr_l0 = True
@@ -1376,9 +1339,9 @@ def options():
         if "--saliency-topk" not in explicit_cli:
             args.saliency_topk = 0
         if "--teacher-mode" not in explicit_cli:
-            args.teacher_mode = "visual_semantic"
+            args.teacher_mode = "register_aligned"
         if "--no-query-readout" not in explicit_cli and "--query-readout" not in explicit_cli:
-            args.query_readout = True
+            args.query_readout = False
         if "--intra-cat-ref-prob" not in explicit_cli:
             args.intra_cat_ref_prob = 0.75
         if "--no-multi-scale-teacher" not in explicit_cli:
@@ -1388,7 +1351,7 @@ def options():
         if "--latent-logical-prob" not in explicit_cli:
             args.latent_logical_prob = 0.20
         if "--think-prob" not in explicit_cli:
-            args.think_prob = 0.50
+            args.think_prob = 0.35
         if "--val-think-images" not in explicit_cli:
             args.val_think_images = 72
         if "--lambda-kl" not in explicit_cli:
@@ -2083,6 +2046,11 @@ def backward_micro_batch(
                     if task == "Anomaly Detection" and not is_def:
                         w_task = w_task * float(ad_norm_weight)
 
+                use_prior_b = (
+                    (la_tau > 0.0)
+                    and (option_stats is not None)
+                    and ((not it.get("is_latent_logical", False)) or (task == "Anomaly Detection"))
+                )
                 if it["is_think"]:
                     tgt_gpu = it["target_1d"].to(device, non_blocking=True)
                     t_keep = int(tgt_gpu.shape[0]) + 1
@@ -2092,7 +2060,7 @@ def backward_micro_batch(
                     )
                     prior_off_b = (
                         compute_mcq_prior_offsets(mcq, option_stats, space_letter_ids, alpha=la_alpha, tau=la_tau)
-                        if (la_tau > 0.0 and option_stats is not None)
+                        if use_prior_b
                         else None
                     )
                     if focal_gamma > 0.0 or prior_off_b is not None:
@@ -2111,7 +2079,7 @@ def backward_micro_batch(
                     logits_last = out.logits[b, -1, :].float()
                     prior_off_b = (
                         compute_mcq_prior_offsets(mcq, option_stats, letter_ids, alpha=la_alpha, tau=la_tau)
-                        if (la_tau > 0.0 and option_stats is not None)
+                        if use_prior_b
                         else None
                     )
                     qa_loss_b, student_log_probs = compute_universal_focal_ce(

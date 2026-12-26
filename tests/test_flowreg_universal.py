@@ -695,6 +695,14 @@ class FlowRegUniversalTests(unittest.TestCase):
         # Triplicated component 2 vs missing component 5 receive distinct non-zero mass-excess/deficit vectors
         self.assertGreater(float((out_mass[0, 2] - out_mass[0, 5]).norm().item()), 1e-3)
 
+        # Large-area (>40% patch fraction) logical fill/compartment anomaly check:
+        # Global mass conservation must NOT collapse under MAD 50% breakdown when 5/12 (41.7%) patches vanish!
+        h_vis_large = h_vis.clone().detach()
+        for miss_idx in (1, 3, 5, 7, 9):
+            h_vis_large[0, n_ref + miss_idx] = h_vis_large[0, 0]
+        out_mass_large = block(h_vis_large, vis_roles=roles, vis_mask=mask)
+        self.assertGreater(float((out_mass_large[0, 0] - out_mass_large[0, 5]).norm().item()), 1e-3)
+
         # Enable reverse appearance head too and verify full gradient flow
         with torch.no_grad():
             block.out_proj.weight.normal_(0.0, 0.1)
@@ -1153,7 +1161,8 @@ class FlowRegUniversalTests(unittest.TestCase):
             sys.argv = [
                 "flowreg_train.py", "flow", "--grounded-flow",
                 "--saliency-topk", "32", "--think-prob", "0.25",
-                "--no-query-readout", "--intra-cat-ref-prob", "0.0",
+                "--query-readout", "--teacher-mode", "visual_semantic",
+                "--intra-cat-ref-prob", "0.0",
             ]
             parsed_ovr = options()
         finally:
@@ -1163,22 +1172,24 @@ class FlowRegUniversalTests(unittest.TestCase):
         self.assertTrue(parsed_gf.mass_l0)
         self.assertTrue(parsed_gf.grounded_think)
         self.assertEqual(parsed_gf.saliency_topk, 0)
-        self.assertEqual(parsed_gf.teacher_mode, "visual_semantic")
-        self.assertTrue(parsed_gf.query_readout)
+        self.assertEqual(parsed_gf.teacher_mode, "register_aligned")
+        self.assertFalse(parsed_gf.query_readout)
         self.assertAlmostEqual(parsed_gf.intra_cat_ref_prob, 0.75)
         self.assertTrue(parsed_gf.multi_scale_teacher)
         self.assertAlmostEqual(parsed_gf.latent_logical_prob, 0.20)
-        self.assertAlmostEqual(parsed_gf.think_prob, 0.50)
+        self.assertAlmostEqual(parsed_gf.think_prob, 0.35)
         self.assertEqual(parsed_gf.val_think_images, 72)
         self.assertEqual(parsed_gf.max_pixels, 1003520)
         self.assertIn("-BiSNRMassL0-Pos2D-GThink-", str(parsed_gf.out))
-        self.assertIn("-QRead-", str(parsed_gf.out))
+        self.assertNotIn("-QRead-", str(parsed_gf.out))
         self.assertEqual(parsed_ovr.saliency_topk, 32)
         self.assertAlmostEqual(parsed_ovr.think_prob, 0.25)
-        self.assertFalse(parsed_ovr.query_readout)
+        self.assertTrue(parsed_ovr.query_readout)
+        self.assertEqual(parsed_ovr.teacher_mode, "visual_semantic")
         self.assertAlmostEqual(parsed_ovr.intra_cat_ref_prob, 0.0)
 
-        # 5. Verify build_epoch_records preserves 100% of intact Normals, 0% hypernym contradiction, and 2x2 LA prior neutrality
+        # 5. Verify build_epoch_records preserves 100% of intact Normals, 0% hypernym contradiction,
+        #    0% real-photo synthetic DC injection, and exact AD prior calibration without synthetic distractor LOO pollution
         with tempfile.TemporaryDirectory() as tmp2:
             im2 = Path(tmp2) / "norm.png"
             Image.new("RGB", (48, 48), (60, 70, 80)).save(im2)
@@ -1212,8 +1223,14 @@ class FlowRegUniversalTests(unittest.TestCase):
             ep_recs = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
             ep_recs_repeat = build_epoch_records(base_rows, latent_logical_prob=0.50, seed=17, epoch=0)
             self.assertEqual([r["id"] for r in ep_recs], [r["id"] for r in ep_recs_repeat])
-            # Confirm 0% in-place mutation of `base_rows`
+            # Confirm 0% in-place mutation of `base_rows` AND 0% synthetic DC injection onto real physical photos!
             self.assertEqual([dict(r["mcqs"][1]["options"]) for r in base_rows[80:]], orig_dc_opts_snapshot)
+            for rec_ep in ep_recs:
+                if rec_ep["defective"] and not rec_ep.get("is_latent_logical"):
+                    self.assertEqual(len(rec_ep["mcqs"]), 2)
+                    dc_vals = {normalize_option_concept(v) for v in rec_ep["mcqs"][1]["options"].values()}
+                    self.assertNotIn("logical anomaly", dc_vals)
+                    self.assertNotIn("physical defect", dc_vals)
             # All 80 intact Normal records remain untouched (`defective == False`)!
             n_intact_norm = sum(not r["defective"] for r in ep_recs)
             n_twins = sum(bool(r.get("is_latent_logical")) for r in ep_recs)
@@ -1231,29 +1248,27 @@ class FlowRegUniversalTests(unittest.TestCase):
                     normalize_option_concept(v) for k_opt, v in dc_m["options"].items() if str(k_opt).strip().upper() != ans_k
                 ]
                 self.assertNotIn("logical anomaly", wrong_concepts)
+            # Verify synthetic twin DC/DL/DD distractors NEVER pollute LOO `_option_stats`, while twin AD IS counted!
             twin_stats = build_corpus_option_stats(many_twins)
-            self.assertEqual(twin_stats["gold"]["logical anomaly"], twin_stats["appear"]["logical anomaly"])
-            self.assertEqual(twin_stats["gold"]["physical defect"], 0)
-            self.assertGreaterEqual(twin_stats["appear"]["physical defect"], 120)
+            self.assertEqual(twin_stats["appear"]["logical anomaly"], 0)
+            self.assertEqual(twin_stats["appear"]["physical defect"], 0)
+            self.assertEqual(twin_stats["gold"]["yes"], 200)
 
-            # Across the full epoch (Normals + Physicals + Twins), BOTH 'logical anomaly' and 'physical defect'
-            # achieve balanced ~25% (1:3) win rate via genuine physical-vs-logical visual contrast!
             ep_stats = build_corpus_option_stats(ep_recs)
             self.assertEqual(ep_stats["gold"]["no"], 80)
             self.assertEqual(ep_stats["gold"]["yes"], 100 + n_twins)
-            la_win_rate = ep_stats["gold"]["logical anomaly"] / float(max(1, ep_stats["appear"]["logical anomaly"]))
-            pd_win_rate = ep_stats["gold"]["physical defect"] / float(max(1, ep_stats["appear"]["physical defect"]))
-            self.assertAlmostEqual(la_win_rate, 0.25, delta=0.05)
-            self.assertAlmostEqual(pd_win_rate, 0.25, delta=0.10)
+            self.assertEqual(ep_stats["appear"]["logical anomaly"], 0)
+            self.assertEqual(ep_stats["appear"]["physical defect"], 0)
+            self.assertEqual(ep_stats["appear"]["crack"], 100)  # Strictly from the 100 real physical records!
 
-            # 6. Verify Stage-1 cross-view / intra-category normal reference jitter & teacher cache key isolation
+            # 6. Verify Stage-1 Student cross-view reference re-pairing + Stationary Canonical Teacher (`_canonical_ref`)
             n_v1 = Path(tmp2) / "pcb_v1.png"
             n_v2 = Path(tmp2) / "pcb_v2.png"
             n_v3 = Path(tmp2) / "pcb_v3.png"
             d_v1 = Path(tmp2) / "pcb_def.png"
             other_n = Path(tmp2) / "bottle_v1.png"
-            for p_img in (n_v1, n_v2, n_v3, d_v1, other_n):
-                Image.new("RGB", (32, 32), (80, 90, 100)).save(p_img)
+            for idx_c, p_img in enumerate((n_v1, n_v2, n_v3, d_v1, other_n)):
+                Image.new("RGB", (32, 32), (40 + 20 * idx_c, 90, 100)).save(p_img)
             multi_view_rows = [
                 {"id": "mv_n1", "source": "Real-IAD", "category": "pcb", "view": "C1", "image": str(n_v1), "ref": str(n_v2), "defective": False, "mcqs": base_rows[0]["mcqs"]},
                 {"id": "mv_n2", "source": "Real-IAD", "category": "pcb", "view": "C2", "image": str(n_v2), "ref": str(n_v1), "defective": False, "mcqs": base_rows[0]["mcqs"]},
@@ -1266,11 +1281,32 @@ class FlowRegUniversalTests(unittest.TestCase):
             self.assertEqual(_teacher_cache_key(multi_view_rows[3]), "mv_d1")
             swapped = maybe_swap_stage1_normal_ref(multi_view_rows[3], s1_idx, random.Random(11), prob=1.0)
             self.assertIn(swapped["ref"], {str(n_v2), str(n_v3)})
-            self.assertNotEqual(_teacher_cache_key(swapped), "mv_d1")
+            self.assertEqual(swapped["_canonical_ref"], str(n_v1))
+            self.assertEqual(_teacher_cache_key(swapped), "mv_d1")  # 100% Epoch 2-3 teacher RAM cache reuse!
+            # Verify `build_teacher_inputs` reads `_canonical_ref` (`n_v1`, R=40) even when Student `ref` is swapped!
+            captured_imgs = []
+            class _CanonTeacherProc:
+                class _Tok:
+                    def convert_tokens_to_ids(self, tok):
+                        return {"<|vision_start|>": 11, "<|vision_end|>": 12, "<|image_pad|>": 10}.get(tok, 4)
+                    def encode(self, txt, add_special_tokens=False):
+                        return [14, 15, 16]
+                tokenizer = _Tok()
+                def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False):
+                    return "prompt"
+                def __call__(self, text, images, return_tensors="pt"):
+                    captured_imgs.clear()
+                    captured_imgs.extend(images)
+                    t_ids = torch.tensor([[1, 11, 10, 12, 11, 10, 12, 25]], dtype=torch.long)
+                    return {"input_ids": t_ids, "attention_mask": torch.ones_like(t_ids)}
+
+            build_teacher_inputs(_CanonTeacherProc(), swapped, num_registers=6, pad_token_id=0, teacher_mode="register_aligned", device="cpu")
+            self.assertEqual(captured_imgs[0].getpixel((0, 0))[0], 40)
             self.assertEqual(multi_view_rows[3]["ref"], str(n_v1))  # 0 in-place mutation!
             ep_jit = build_epoch_records(multi_view_rows, latent_logical_prob=0.0, seed=17, epoch=1, intra_cat_ref_prob=1.0)
             d1_ep = next(r for r in ep_jit if r["id"] == "mv_d1")
             self.assertIn(d1_ep["ref"], {str(n_v2), str(n_v3)})
+            self.assertEqual(d1_ep["_canonical_ref"], str(n_v1))
             self.assertNotEqual(d1_ep["ref"], str(other_n))
 
 

@@ -542,25 +542,18 @@ class CrossImageComparisonBlock(nn.Module):
                     if self.robust_snr:
                         if nr >= 4:
                             z_mass_r = _mad_outlier_zscore(mass_r.detach().abs().mean(dim=-1))
-                            mass_r_feat = mass_r * torch.sigmoid(z_mass_r - 1.25).unsqueeze(-1)
-                            # Unit-Z saliency parity: 1:1 dimensionless scale between BiSNR appearance & MassL0 count anomalies
+                            # Unit-Z saliency parity for diagnostic L0 peak tracking; keep mass_r ungated because
+                            # global mass/fill/compartment conservation (>30% patch area) exceeds MAD outlier breakdown!
                             sal[b, r_idx] = torch.maximum(sal[b, r_idx], F.softplus(z_mass_r))
-                        else:
-                            mass_r_feat = mass_r
                         if nq >= 4:
                             z_mass_q = _mad_outlier_zscore(mass_q.detach().abs().mean(dim=-1))
-                            mass_q_feat = mass_q * torch.sigmoid(z_mass_q - 1.0).unsqueeze(-1)
                             sal[b, q_idx] = torch.maximum(sal[b, q_idx], F.softplus(z_mass_q))
-                        else:
-                            mass_q_feat = mass_q
                     else:
-                        mass_r_feat = mass_r
-                        mass_q_feat = mass_q
                         sal[b, r_idx] = sal[b, r_idx] + 0.5 * mass_r.detach().abs().mean(dim=-1)
                         sal[b, q_idx] = sal[b, q_idx] + 0.5 * mass_q.detach().abs().mean(dim=-1)
 
-                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r_feat, mass_r_feat.abs()], dim=-1))
-                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q_feat, mass_q_feat.abs()], dim=-1))
+                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r, mass_r.abs()], dim=-1))
+                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q, mass_q.abs()], dim=-1))
                 continue
 
             g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
@@ -2157,6 +2150,7 @@ def build_teacher_inputs(
 
     if teacher_mode not in ("register_aligned", "visual_semantic", "visual_only"):
         raise ValueError(f"Unsupported teacher_mode: {teacher_mode}")
+    canon_ref = record.get("_canonical_ref") if ("_canonical_ref" in record) else record.get("ref")
 
     if teacher_mode == "register_aligned":
         # Position-Aligned Register Teacher: places privileged zoomed view & spatial/regime cue BEFORE the
@@ -2183,8 +2177,8 @@ def build_teacher_inputs(
         else:
             content.append({"type": "text", "text": f"Grounded inspection cue: Box: none. {cue_txt}"})
 
-        if record.get("ref") is not None:
-            with Image.open(record["ref"]) as ref_im:
+        if canon_ref is not None:
+            with Image.open(canon_ref) as ref_im:
                 images.append(ref_im.convert("RGB"))
             content.append({"type": "text", "text": "Inspect the product using this normal reference image."})
             content.append({"type": "image"})
@@ -2231,8 +2225,8 @@ def build_teacher_inputs(
 
     images = []
     content = []
-    if record.get("ref") is not None:
-        with Image.open(record["ref"]) as ref_im:
+    if canon_ref is not None:
+        with Image.open(canon_ref) as ref_im:
             images.append(ref_im.convert("RGB"))
         content.append({"type": "text", "text": "Normal reference product image:"})
         content.append({"type": "image"})

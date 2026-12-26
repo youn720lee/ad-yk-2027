@@ -2130,10 +2130,10 @@ def options():
         if "--no-pathwise-flow" not in explicit_cli:
             args.pathwise_flow = True
         _set_preset("max_unseen_images", "--max-unseen-images", 0)
-        _set_preset("steps", "--steps", 270)
-        _set_preset("eval_every", "--eval-every", 90)
-        _set_preset("val_max_images", "--val-max-images", 400)
-        _set_preset("val_think_images", "--val-think-images", 0 if args.direct_only else 160)
+        _set_preset("steps", "--steps", 180)
+        _set_preset("eval_every", "--eval-every", 60)
+        _set_preset("val_max_images", "--val-max-images", 300)
+        _set_preset("val_think_images", "--val-think-images", 0 if args.direct_only else 120)
         if args.direct_only:
             _set_preset("direct_prompts_per_step", "--direct-prompts-per-step", 8)
             _set_preset("think_prompts_per_step", "--think-prompts-per-step", 0)
@@ -2146,20 +2146,20 @@ def options():
         _set_preset("group_size_think", "--group-size-think", 4)
         _set_preset("max_new_tokens", "--max-new-tokens", 80)
         _set_preset("think_ans_weight", "--think-ans-weight", 0.55)
-        # Step-weighted mean of C1(75*0.16) + C2(75*0.11) + C3(120*0.07) = 0.1061 ~ 0.11 for exact SDE energy parity in Exp D!
+        # Step-weighted mean of C1(50*0.16) + C2(50*0.11) + C3(80*0.07) = 0.1061 ~ 0.11 for exact SDE energy parity in Exp D!
         _set_preset("sde_eta", "--sde-eta", 0.16 if is_cascade else 0.11)
-        _set_preset("fp_penalty", "--fp-penalty", 0.35)
-        _set_preset("lambda_quiet", "--lambda-quiet", 0.20)
+        _set_preset("fp_penalty", "--fp-penalty", 0.25)
+        _set_preset("lambda_quiet", "--lambda-quiet", 0.05)
         _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.75)
-        _set_preset("null_verify_prob", "--null-verify-prob", 0.15)
+        _set_preset("null_verify_prob", "--null-verify-prob", 0.0)
         _set_preset("alpha_cf", "--alpha-cf", 0.30)
         _set_preset("format_bonus", "--format-bonus", 0.10)
-        _set_preset("latent_logical_prob", "--latent-logical-prob", 0.15)
-        _set_preset("flow_lr", "--flow-lr", 2.5e-5)
-        _set_preset("lora_lr", "--lora-lr", 3.0e-6)
-        _set_preset("beta_flow", "--beta-flow", 0.06)
-        _set_preset("beta_tok", "--beta-tok", 0.08)
-        _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.85 if is_cascade else 0.0)
+        _set_preset("latent_logical_prob", "--latent-logical-prob", 0.12)
+        _set_preset("flow_lr", "--flow-lr", 1.8e-5)
+        _set_preset("lora_lr", "--lora-lr", 1.2e-6)
+        _set_preset("beta_flow", "--beta-flow", 0.25)
+        _set_preset("beta_tok", "--beta-tok", 0.30)
+        _set_preset("cascade_chain_alpha", "--cascade-chain-alpha", 0.20 if is_cascade else 0.0)
         _set_preset("prior_tau", "--prior-tau", 0.0)
 
     if args.cascade_rl:
@@ -2670,21 +2670,6 @@ def materialize_rl_prompt_episode(
             match_idxs = [k for k, m in enumerate(rec_ep["mcqs"]) if m["task"] == task]
             m_ep = match_idxs[0] if match_idxs else ep_rng.randrange(len(rec_ep["mcqs"]))
             return (rec_ep, m_ep, bool(is_think_slot))
-        if task == "Defect Classification" and _is_surface_physical_record(rec_work):
-            # Symmetric 1:3 prior neutrality for BOTH 'Logical anomaly' and 'Physical defect' on real physical images
-            q_umb = min(0.25, (0.25 * p_lat) / max(1e-6, 1.0 - p_lat))
-            q_neg = min(0.50, 2.0 * q_umb)
-            u_phys = ep_rng.random()
-            if u_phys < q_umb:
-                rec_umb = dict(rec_work)
-                rec_umb["mcqs"] = [_build_umbrella_physical_dc_mcq(ep_rng)]
-                return (rec_umb, 0, bool(is_think_slot))
-            if u_phys < (q_umb + q_neg):
-                mod_mcq = _inject_logical_negative_into_dc_mcq(mcq_cur, ep_rng)
-                if mod_mcq is not None:
-                    rec_neg = dict(rec_work)
-                    rec_neg["mcqs"] = [mod_mcq]
-                    return (rec_neg, 0, bool(is_think_slot))
 
     return (rec_work, int(m_idx), bool(is_think_slot))
 
