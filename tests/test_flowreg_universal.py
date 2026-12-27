@@ -1,5 +1,6 @@
 """CPU unit tests for Robust-SNR L0, Radial Trust-Ball Register Flow, and Dual Trust-Region Objective."""
 import copy
+import json
 from pathlib import Path
 import random
 import sys
@@ -1308,6 +1309,267 @@ class FlowRegUniversalTests(unittest.TestCase):
             self.assertIn(d1_ep["ref"], {str(n_v2), str(n_v3)})
             self.assertEqual(d1_ep["_canonical_ref"], str(n_v1))
             self.assertNotEqual(d1_ep["ref"], str(other_n))
+
+    def test_platonic_four_pillars_deepstack_self_context_spatial_mass_zoom_and_alignment(self):
+        import json
+        from flowreg_model import (
+            PlatonicAlignmentBank,
+            compute_spatial_aperture_loss,
+            resolve_region_9_index,
+            slice_spatial_prediction,
+            subspace_slices,
+        )
+
+        torch.manual_seed(202705)
+        self.assertEqual(subspace_slices(24), ((0, 8), (8, 16), (16, 24)))
+        self.assertEqual(subspace_slices(6), ((0, 2), (2, 4), (4, 6)))
+        self.assertEqual(resolve_region_9_index(location="top left"), 0)
+        self.assertEqual(resolve_region_9_index(location="middle center"), 4)
+        self.assertEqual(resolve_region_9_index(bbox_norm=[780, 810, 960, 950]), 8)
+
+        # 1. Self-Context L0 (`self_context=True`): activates on single-image VISION (nr == 0) AND cancels cross-SKU offset!
+        dim = 32
+        n_q = 16
+        uniform_brand = F.normalize(torch.randn(1, dim), dim=-1) * 2.5
+        qry_single = uniform_brand.repeat(n_q, 1) + 0.03 * torch.randn(n_q, dim)
+        qry_single[5] = -uniform_brand[0] * 1.5  # Local surface anomaly at patch 5
+        h_single = qry_single.unsqueeze(0)
+        roles_single = torch.full((1, n_q), 2, dtype=torch.long)
+        mask_single = torch.ones((1, n_q), dtype=torch.bool)
+
+        blk_sc = CrossImageComparisonBlock(
+            hidden_size=dim, out_dim=24, cmp_dim=32, num_heads=4,
+            bidirectional=True, robust_snr=True, mass_conservation=True,
+            self_context=True, spatial_mass=True,
+        )
+        out_sc0, sal_sc0 = blk_sc.forward_with_saliency(
+            h_single, vis_roles=roles_single, vis_mask=mask_single, span_grids=[{"ref": None, "qry": (4, 4)}]
+        )
+        self.assertEqual(float(out_sc0.abs().max().item()), 0.0)  # Exact Step-0 identity preserved!
+        spike_5 = float(sal_sc0[0, 5].item())
+        med_other = float(sal_sc0[0, torch.arange(n_q) != 5].median().item())
+        self.assertGreater(spike_5 / max(1e-6, med_other), 3.0)
+
+        # 2. Spatial-Mass L0 (`spatial_mass=True`): detects pure zero-count-change 2D part swap (`diff_q == 0, mass_q == 0`)!
+        ref_parts = F.normalize(torch.randn(16, dim), dim=-1) * 3.0
+        swap_perm = torch.arange(16, dtype=torch.long)
+        swap_perm[1], swap_perm[14] = 14, 1  # Swap top-left part (1) with bottom-right part (14)!
+        qry_swapped = ref_parts[swap_perm]
+        h_swap = torch.cat([ref_parts, qry_swapped], dim=0).unsqueeze(0)  # [1, 32, D]
+        roles_swap = torch.tensor([[1] * 16 + [2] * 16], dtype=torch.long)
+        mask_swap = torch.ones((1, 32), dtype=torch.bool)
+        grids_swap = [{"ref": (4, 4), "qry": (4, 4)}]
+
+        with torch.no_grad():
+            blk_sc.mass_proj_q[2].weight.normal_(0.0, 0.20)
+            blk_sc.mass_proj_r[2].weight.normal_(0.0, 0.20)
+        out_sw, sal_sw = blk_sc.forward_with_saliency(
+            h_swap, vis_roles=roles_swap, vis_mask=mask_swap, span_grids=grids_swap
+        )
+        q_out_sw = out_sw[0, 16:]
+        # Swapped patches (1, 14) receive strong displacement signal compared to unswapped patch 6!
+        self.assertGreater(float(q_out_sw[1].norm().item()), 3.0 * float(q_out_sw[6].norm().item()) + 1e-3)
+        self.assertGreater(float(q_out_sw[14].norm().item()), 3.0 * float(q_out_sw[6].norm().item()) + 1e-3)
+        self.assertGreater(float(sal_sw[0, 16 + 1].item()), 2.0 * float(sal_sw[0, 16 + 6].item()))
+
+        # 3. DeepStack `_deepstack_process` Hook Capture + Ghost-Leak Elimination + Mid-ODE Spatial-Zoom Padding Parity
+        class _DeepStackMockQwen3VL(_MaskAwareMockQwen3VL):
+            def __init__(self, vocab_size=64, hidden_size=32, num_layers=6):
+                super().__init__(vocab_size=vocab_size, hidden_size=hidden_size, num_layers=num_layers)
+
+                def _deepstack_process(hidden_states, visual_pos_masks, visual_embeds):
+                    visual_pos_masks = visual_pos_masks.to(hidden_states.device)
+                    visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+                    hidden_states = hidden_states.clone()
+                    hidden_states[visual_pos_masks, :] = hidden_states[visual_pos_masks, :] + visual_embeds
+                    return hidden_states
+
+                self.model.language_model._deepstack_process = _deepstack_process
+                self.ds_injected_snapshots = []
+
+            def forward(self, input_ids, attention_mask=None, **kwargs):
+                self.ds_injected_snapshots.clear()
+                hidden = self.embed_tokens(input_ids).clone()
+                vis_mask = (input_ids == self.config.image_token_id)
+                n_vis_tot = int(vis_mask.sum().item())
+                # Deterministic per-sample visual-token DeepStack features for layers 0, 1, 2 (matching per-image ViT encoding)
+                ds_levels = []
+                for lvl in range(3):
+                    row_chunks = []
+                    for b_row in range(int(input_ids.shape[0])):
+                        n_vb = int(vis_mask[b_row].sum().item())
+                        if n_vb > 0:
+                            ar = torch.arange(n_vb * hidden.shape[-1], device=hidden.device, dtype=torch.float32)
+                            row_chunks.append(torch.sin(ar * (0.17 * (lvl + 1)) + float(lvl)).view(n_vb, hidden.shape[-1]) * 0.35)
+                    t_lvl = (
+                        torch.cat(row_chunks, dim=0)
+                        if row_chunks
+                        else torch.zeros((0, hidden.shape[-1]), device=hidden.device, dtype=torch.float32)
+                    )
+                    ds_levels.append(t_lvl)
+                for l_idx, layer in enumerate(self.decoder_layers):
+                    hidden = layer(hidden, attention_mask=attention_mask)
+                    if l_idx < 3 and n_vis_tot > 0:
+                        before_ds = hidden.detach().clone()
+                        hidden = self.model.language_model._deepstack_process(hidden, vis_mask, ds_levels[l_idx])
+                        self.ds_injected_snapshots.append((hidden.detach() - before_ds)[vis_mask].clone())
+                return SimpleNamespace(logits=self.lm_head(hidden))
+
+        base_ds = _DeepStackMockQwen3VL(vocab_size=64, hidden_size=32, num_layers=6).eval()
+        for p in base_ds.parameters():
+            p.requires_grad_(False)
+
+        mod_plat = FlowRegModule(
+            hidden_size=32,
+            num_registers=6,
+            layer_idx=4,
+            mode="flow",
+            flow_dim=32,
+            num_blocks=4,
+            num_heads=4,
+            ode_steps=2,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            pos2d=True,
+            deepstack_l0=True,
+            self_context_l0=True,
+            spatial_mass_l0=True,
+            platonic_subspaces=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=5,
+        )
+        w_plat = FlowRegWrapper(base_ds, mod_plat)
+
+        seq_a = torch.tensor([[1, 11] + [10] * 9 + [12, 3, 11] + [10] * 9 + [12, 20, 21]])
+        seq_b = torch.tensor([[1, 11] + [10] * 9 + [12, 22, 23, 24, 25]])
+        grid_a = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        grid_b = torch.tensor([[1, 6, 6]], dtype=torch.long)
+        inp_a = {"input_ids": seq_a, "attention_mask": torch.ones_like(seq_a), "image_grid_thw": grid_a}
+        inp_b = {"input_ids": seq_b, "attention_mask": torch.ones_like(seq_b), "image_grid_thw": grid_b}
+
+        # Step-0 exact identity (`delta_tensor == 0`) AND non-None DeepStack `[1, 3, 18, 32]` + `spatial_pred`!
+        out_a0, ctx_a0, _ = w_plat.forward_with_registers(inp_a, use_cache=False, logits_to_keep=1)
+        self.assertEqual(float(ctx_a0["delta_tensor"].abs().max().item()), 0.0)
+        self.assertEqual(tuple(ctx_a0["h_vis_deepstack"].shape), (1, 3, 18, 32))
+        self.assertIsNotNone(ctx_a0["spatial_pred"])
+        self.assertEqual(tuple(ctx_a0["spatial_pred"]["box_xyxy"].shape), (1, 4))
+        self.assertEqual(tuple(ctx_a0["spatial_pred"]["grid_logits"].shape), (1, 9))
+        # Verify `_deepstack_process` monkey-patch was cleanly restored after forward!
+        self.assertNotEqual(base_ds.model.language_model._deepstack_process.__name__, "_wrapped_deepstack")
+
+        # Verify Ghost-Leak Elimination: when `_latent_op` omits top-left Query patch, ALL 3 DeepStack levels are perturbed too!
+        _ = w_plat.forward_with_registers(inp_a, use_cache=False, logits_to_keep=1)
+        unpert_snaps = [s.clone() for s in base_ds.ds_injected_snapshots]
+        op_omit = {"op": "omission", "dst_box": [0, 0, 340, 340], "src_box": [660, 660, 1000, 1000]}
+        _ = w_plat.forward_with_registers(dict(inp_a, _latent_op=op_omit), use_cache=False, logits_to_keep=1)
+        pert_snaps = [s.clone() for s in base_ds.ds_injected_snapshots]
+        self.assertEqual(len(pert_snaps), 3)
+        for lvl in range(3):
+            # Reference tokens (0..8) stay identical; omitted Query token (9) is replaced by clean background token (17)!
+            self.assertTrue(torch.equal(unpert_snaps[lvl][:9], pert_snaps[lvl][:9]))
+            self.assertFalse(torch.allclose(unpert_snaps[lvl][9], pert_snaps[lvl][9]))
+            self.assertTrue(torch.allclose(pert_snaps[lvl][9], unpert_snaps[lvl][17], atol=1e-6))
+
+        # Verify Step-0 SpatialApertureHead loss has non-zero gradients EVEN when `velocity_net.out_proj == 0`!
+        sp_loss_def = compute_spatial_aperture_loss(
+            slice_spatial_prediction(ctx_a0["spatial_pred"], 0),
+            {"defective": True, "bbox_norm": [100, 150, 420, 480], "location": "top left"},
+        )
+        sp_loss_def.backward()
+        self.assertGreater(float(mod_plat.velocity_net.spatial_head.box_head.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(mod_plat.velocity_net.ds_fine_proj[1].weight.grad.abs().sum().item()), 0.0)
+        mod_plat.zero_grad(set_to_none=True)
+
+        # Break Step-0 out_proj zero-init and verify B=1 vs left-padded B=2 exact parity + live zoom gradients
+        with torch.no_grad():
+            for p in mod_plat.parameters():
+                if p.ndim >= 2:
+                    p.add_(0.04 * torch.randn_like(p))
+        mod_plat.eval()
+        batch_ab = collate_left_padded([{"inputs": inp_a}, {"inputs": inp_b}], pad_token_id=0)
+        with torch.inference_mode():
+            out_ab, ctx_ab, _ = w_plat.forward_with_registers(batch_ab, use_cache=False, logits_to_keep=1)
+            out_s_a, _, _ = w_plat.forward_with_registers(inp_a, use_cache=False, logits_to_keep=1)
+            out_s_b, _, _ = w_plat.forward_with_registers(inp_b, use_cache=False, logits_to_keep=1)
+        self.assertLess(float((out_ab.logits[0, -1] - out_s_a.logits[0, -1]).abs().max().item()), 1e-4)
+        self.assertLess(float((out_ab.logits[1, -1] - out_s_b.logits[0, -1]).abs().max().item()), 1e-4)
+
+        # Verify VQA loss alone sends end-to-end autograd through `B_zoom` into `spatial_head.box_head` & `log_zoom_gain`!
+        mod_plat.train()
+        mod_plat.zero_grad(set_to_none=True)
+        out_live, _, _ = w_plat.forward_with_registers(inp_a, use_cache=False, logits_to_keep=1)
+        out_live.logits[0, -1, 21].backward()
+        self.assertGreater(float(mod_plat.velocity_net.spatial_head.box_head.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(mod_plat.velocity_net.spatial_head.log_zoom_gain.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(mod_plat.velocity_net.ds_scale_logits.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(mod_plat.velocity_net.l0_compare.self_q_proj.weight.grad.abs().sum().item()), 0.0)
+
+        # Save/load round-trip + legacy checkpoint compatibility without the 4 new flags
+        with tempfile.TemporaryDirectory() as tmp_d:
+            tp = Path(tmp_d)
+            mod_plat.save_pretrained(tp / "plat_ckpt")
+            reloaded = FlowRegModule.from_pretrained(tp / "plat_ckpt")
+            for flag_k in ("deepstack_l0", "self_context_l0", "spatial_mass_l0", "platonic_subspaces"):
+                self.assertTrue(reloaded.config[flag_k])
+            raw_c = json.loads((tp / "plat_ckpt" / "flowreg_config.json").read_text(encoding="utf-8"))
+            leg_d = tp / "legacy_v3"
+            mod_leg = FlowRegModule(hidden_size=32, num_registers=6, layer_idx=4, mode="flow", flow_dim=32, num_blocks=2, num_heads=4)
+            mod_leg.save_pretrained(leg_d)
+            leg_c = json.loads((leg_d / "flowreg_config.json").read_text(encoding="utf-8"))
+            for flag_k in ("deepstack_l0", "self_context_l0", "spatial_mass_l0", "platonic_subspaces"):
+                leg_c.pop(flag_k, None)
+            (leg_d / "flowreg_config.json").write_text(json.dumps(leg_c), encoding="utf-8")
+            loaded_leg = FlowRegModule.from_pretrained(leg_d)
+            for flag_k in ("deepstack_l0", "self_context_l0", "spatial_mass_l0", "platonic_subspaces"):
+                self.assertFalse(loaded_leg.config[flag_k])
+            self.assertIsNotNone(raw_c)
+
+        # 4. PlatonicAlignmentBank: Step-0 smooth gradient (no 1e6 blowup!) + rank expansion from collapsed erank ~ 1.0 to > 6.0!
+        p_bank = PlatonicAlignmentBank(max_size=64)
+        z_zero = torch.zeros((1, 12, 32), dtype=torch.float32, requires_grad=True)
+        full_rank_star = torch.linalg.qr(torch.randn(32, 12))[0].t().unsqueeze(0) * 0.5
+        l_p0 = p_bank.loss_and_update(z_zero, full_rank_star)
+        self.assertTrue(torch.isfinite(l_p0))
+        l_p0.backward()
+        self.assertTrue(torch.isfinite(z_zero.grad).all())
+        self.assertGreater(float(z_zero.grad.norm().item()), 1e-2)
+        self.assertLess(float(z_zero.grad.norm().item()), 50.0)  # Smooth O(1) scale, zero 1e6 explosion!
+
+        # Optimize a rank-1 collapsed tensor [1, 12, 32] toward full_rank_star using PlatonicAlignmentBank
+        for k_seed in range(6):
+            _ = p_bank.loss_and_update(torch.randn(1, 12, 32) * 0.2, torch.randn(1, 12, 32) * 0.4)
+        collapsed = (torch.randn(1, 1, 32).repeat(1, 12, 1) + 0.01 * torch.randn(1, 12, 32)).detach().requires_grad_(True)
+        er_before = compute_effective_rank(collapsed)
+        self.assertLess(er_before, 1.5)
+        opt_p = torch.optim.Adam([collapsed], lr=0.09)
+        for _ in range(70):
+            opt_p.zero_grad()
+            lp_step = p_bank.loss_and_update(collapsed, full_rank_star, update_bank=False)
+            lp_step.backward()
+            opt_p.step()
+        er_after = compute_effective_rank(collapsed)
+        self.assertGreater(er_after, 7.5)
+
+        # 5. CLI `--grounded-flow` & `--platonic-flow` presets + explicit `--no-*` override safety
+        old_argv = sys.argv
+        try:
+            sys.argv = ["flowreg_train.py", "flow", "--platonic-flow"]
+            p_pf = options()
+            sys.argv = ["flowreg_train.py", "flow", "--grounded-flow", "--no-deepstack-l0", "--lambda-platonic", "0.0"]
+            p_no_ds = options()
+        finally:
+            sys.argv = old_argv
+        self.assertTrue(p_pf.deepstack_l0)
+        self.assertTrue(p_pf.self_context_l0)
+        self.assertTrue(p_pf.spatial_mass_l0)
+        self.assertTrue(p_pf.platonic_subspaces)
+        self.assertAlmostEqual(p_pf.lambda_platonic, 0.30)
+        self.assertAlmostEqual(p_pf.lambda_spatial, 0.35)
+        self.assertIn("-PlatZoom-", str(p_pf.out))
+        self.assertFalse(p_no_ds.deepstack_l0)
+        self.assertAlmostEqual(p_no_ds.lambda_platonic, 0.0)
 
 
 if __name__ == "__main__":

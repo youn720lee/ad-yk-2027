@@ -1914,6 +1914,229 @@ class FlowRegGRPOTests(unittest.TestCase):
         self.assertGreater(upd_c1["flow_kl"], 1e-4)
         self.assertAlmostEqual(upd_c1["flow_kl"], upd_c3["flow_kl"], delta=1e-4)
 
+    def test_platonic_subspace_targeted_sde_deepstack_threading_and_bayes_symmetric_aperture_grpo(self):
+        from pathlib import Path
+        import sys
+        import tempfile
+
+        # 1. Verify Bayes-symmetric answer-gated `compute_aperture_grounding_bonus`
+        rec_def = {"defective": True, "bbox_norm": [200, 200, 600, 600], "location": "center"}
+        rec_norm = {"defective": False, "bbox_norm": None}
+        sp_good_def = {
+            "focus_gate": torch.tensor(0.90),
+            "box_xyxy": torch.tensor([0.20, 0.20, 0.60, 0.60]),
+            "grid_logits": torch.zeros(9),
+        }
+        sp_far_def = {
+            "focus_gate": torch.tensor(0.90),
+            "box_xyxy": torch.tensor([0.75, 0.75, 0.95, 0.95]),
+            "grid_logits": torch.zeros(9),
+        }
+        sp_calm_norm = {
+            "focus_gate": torch.tensor(0.08),
+            "box_xyxy": torch.tensor([0.20, 0.20, 0.80, 0.80]),
+            "grid_logits": torch.zeros(9),
+        }
+        sp_noisy_norm = {
+            "focus_gate": torch.tensor(0.92),
+            "box_xyxy": torch.tensor([0.20, 0.20, 0.80, 0.80]),
+            "grid_logits": torch.zeros(9),
+        }
+        # Wrong answers get exact 0.0 on BOTH Defective and Normal (zero reward farming!)
+        self.assertEqual(fg.compute_aperture_grounding_bonus(sp_good_def, rec_def, "Defect Classification", False, 0.25), 0.0)
+        self.assertEqual(fg.compute_aperture_grounding_bonus(sp_calm_norm, rec_norm, "Anomaly Detection", False, 0.25), 0.0)
+        # Non-spatial tasks (`OA / OC / DD / DA`) get exact 0.0
+        self.assertEqual(fg.compute_aperture_grounding_bonus(sp_good_def, rec_def, "Object Analysis", True, 0.25), 0.0)
+        self.assertEqual(fg.compute_aperture_grounding_bonus(sp_good_def, rec_def, "Defect Description", True, 0.25), 0.0)
+        # Right answer + aligned aperture strictly beats misplaced aperture on Defective & noisy aperture on Normal
+        b_def_hi = fg.compute_aperture_grounding_bonus(sp_good_def, rec_def, "Defect Classification", True, 0.25)
+        b_def_lo = fg.compute_aperture_grounding_bonus(sp_far_def, rec_def, "Defect Classification", True, 0.25)
+        b_nrm_hi = fg.compute_aperture_grounding_bonus(sp_calm_norm, rec_norm, "Anomaly Detection", True, 0.25)
+        b_nrm_lo = fg.compute_aperture_grounding_bonus(sp_noisy_norm, rec_norm, "Anomaly Detection", True, 0.25)
+        self.assertGreater(b_def_hi, 0.22)
+        self.assertLess(b_def_lo, 0.05)
+        self.assertAlmostEqual(b_nrm_hi, 0.25 * 0.92, places=5)
+        self.assertAlmostEqual(b_nrm_lo, 0.25 * 0.08, places=5)
+
+        # 2. Verify CASCADE_SCALE_SPECS subspace_eta_mult & CLI `--lambda-aperture 0.25` parity across Exp C & Exp D
+        sched = fg.build_cascade_schedule(180, base_eta=0.16, replay_ratio=0.25, order="coarse_to_fine")
+        self.assertEqual(sched[0]["subspace_eta_mult"], (1.00, 0.70, 0.50))
+        self.assertEqual(sched[1]["subspace_eta_mult"], (0.50, 1.00, 0.60))
+        self.assertEqual(sched[2]["subspace_eta_mult"], (0.50, 0.55, 1.00))
+        with tempfile.TemporaryDirectory() as tmp_c:
+            ck = Path(tmp_c) / "init"
+            ck.mkdir()
+            (ck / "flowreg_weights.pt").write_bytes(b"pt")
+            old_argv = sys.argv
+            try:
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(ck), "--cascade-rl"]
+                p_c = fg.options()
+                sys.argv = ["flowreg_grpo.py", "--init-ckpt", str(ck), "--mixed-rl"]
+                p_d = fg.options()
+            finally:
+                sys.argv = old_argv
+        self.assertAlmostEqual(p_c.lambda_aperture, 0.25)
+        self.assertAlmostEqual(p_d.lambda_aperture, 0.25)
+
+        # 3. End-to-end DeepStack + 4-Pillar Platonic Spatial-Zoom Stage-2 Rollout, Bit-Exact Replay & Pathwise Update
+        class _DeepStackSamplingQwen3VL(_MockSamplingQwen3VL):
+            def __init__(self, vocab_size=48, hidden_size=24, num_layers=5):
+                super().__init__(vocab_size=vocab_size, hidden_size=hidden_size, num_layers=num_layers)
+
+                def _deepstack_process(hidden_states, visual_pos_masks, visual_embeds):
+                    visual_pos_masks = visual_pos_masks.to(hidden_states.device)
+                    visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+                    hidden_states = hidden_states.clone()
+                    hidden_states[visual_pos_masks, :] = hidden_states[visual_pos_masks, :] + visual_embeds
+                    return hidden_states
+
+                self.model.language_model._deepstack_process = _deepstack_process
+
+            def forward(self, input_ids, attention_mask=None, **kwargs):
+                hidden = self.embed_tokens(input_ids).clone()
+                vis_mask = (input_ids == self.config.image_token_id)
+                n_vis = int(vis_mask.sum().item())
+                ds_lvls = []
+                for lvl in range(3):
+                    ar = torch.arange(max(1, n_vis * hidden.shape[-1]), device=hidden.device, dtype=torch.float32)
+                    ds_lvls.append(torch.cos(ar * (0.13 * (lvl + 1))).view(n_vis, hidden.shape[-1]) * 0.25)
+                for l_idx, layer in enumerate(self.decoder_layers):
+                    hidden = layer(hidden, attention_mask=attention_mask)
+                    if l_idx < 3 and n_vis > 0:
+                        hidden = self.model.language_model._deepstack_process(hidden, vis_mask, ds_lvls[l_idx])
+                return SimpleNamespace(logits=self.lm_head(hidden))
+
+        torch.manual_seed(202709)
+        base_p = _DeepStackSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5).eval()
+        for p in base_p.parameters():
+            p.requires_grad_(False)
+        for p in base_p.decoder_layers[4].parameters():
+            p.requires_grad_(True)
+
+        mod_p = FlowRegModule(
+            hidden_size=24,
+            num_registers=6,
+            layer_idx=3,
+            mode="flow",
+            flow_dim=24,
+            num_blocks=4,
+            num_heads=4,
+            ode_steps=2,
+            use_l0_comparison=True,
+            bidirectional_l0=True,
+            robust_snr_l0=True,
+            mass_l0=True,
+            pos2d=True,
+            deepstack_l0=True,
+            self_context_l0=True,
+            spatial_mass_l0=True,
+            platonic_subspaces=True,
+            max_transport_ratio=1.15,
+            placeholder_token_id=9,
+        )
+        with torch.no_grad():
+            mod_p.register_embeds.normal_(0.0, 0.2)
+            for p in mod_p.velocity_net.parameters():
+                if p.ndim >= 2:
+                    p.add_(0.04 * torch.randn_like(p))
+        mod_p.register_embeds.requires_grad_(False)
+
+        ref_p = copy.deepcopy(mod_p).eval()
+        for p in ref_p.parameters():
+            p.requires_grad_(False)
+        ref_lora_p = {n: p.detach().clone() for n, p in base_p.named_parameters() if p.requires_grad}
+        w_p = FlowRegWrapper(base_p, mod_p).eval()
+
+        s_d1 = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 30, 31]])
+        s_d2 = torch.tensor([[1, 11] + [10] * 9 + [12, 5, 11] + [10] * 9 + [12, 32, 33, 34]])
+        grid_p = torch.tensor([[1, 6, 6], [1, 6, 6]], dtype=torch.long)
+        inp_d1 = {"input_ids": s_d1, "attention_mask": torch.ones_like(s_d1), "image_grid_thw": grid_p}
+        inp_d2 = {"input_ids": s_d2, "attention_mask": torch.ones_like(s_d2), "image_grid_thw": grid_p}
+        letter_ids = {"A": 20, "B": 21, "C": 22, "D": 23}
+
+        prepped_2 = [
+            {
+                "mcq": {"task": "Defect Classification", "options": {"A": "Crack", "B": "Dent", "C": "Scratch", "D": "Pit"}, "answer": "C"},
+                "record": rec_def,
+                "dir_inputs": inp_d1,
+                "prior_offsets": None,
+            },
+            {
+                "mcq": {"task": "Anomaly Detection", "options": {"A": "No.", "B": "Yes."}, "answer": "A"},
+                "record": rec_norm,
+                "dir_inputs": inp_d2,
+                "prior_offsets": None,
+            },
+        ]
+        ros_p = fg.rollout_direct_groups_batched(
+            w_p,
+            prepped_2,
+            letter_ids,
+            group_size=4,
+            pad_token_id=0,
+            device=torch.device("cpu"),
+            sde_eta=0.14,
+            branch_steps=(0, 1),
+            subspace_eta_mult=(0.50, 0.55, 1.00),
+            lambda_aperture=0.25,
+        )
+        self.assertEqual(len(ros_p), 2)
+        # Verify DeepStack `[1, 3, 18, 24]` & `[G, K, 1]` anisotropic subspace sigma were captured!
+        self.assertEqual(tuple(ros_p[0]["l4_context"]["h_vis_deepstack"].shape), (1, 3, 18, 24))
+        sig_c3 = ros_p[0]["sde_traj"][0]["sigma"]
+        self.assertEqual(tuple(sig_c3.shape), (4, 6, 1))
+        # R_mo (idx 4, 5) has exact 2.0x larger SDE sigma than R_eq (idx 0, 1)!
+        self.assertAlmostEqual(float((sig_c3[0, 4, 0] / sig_c3[0, 0, 0]).item()), 2.0, places=5)
+
+        # Verify `evaluate_sde_logprob` reproduces `old_flow_logp` to 1e-5 with anisotropic sigma + DeepStack
+        l4_0 = ros_p[0]["l4_context"]
+        new_lp_0, kl_0 = mod_p.velocity_net.evaluate_sde_logprob(
+            ros_p[0]["sde_traj"],
+            h_vis=l4_0["h_vis"],
+            vis_roles=l4_0["vis_roles"],
+            vis_mask=l4_0["vis_mask"],
+            q_summary=l4_0["q_summary"],
+            h_vis_l0=l4_0["h_vis_l0"],
+            span_grids=l4_0["span_grids"],
+            q_tokens=l4_0["q_tokens"],
+            q_mask=l4_0["q_mask"],
+            steps=2,
+            solver="euler",
+            ref_velocity_net=ref_p.velocity_net,
+            h_vis_deepstack=l4_0["h_vis_deepstack"],
+        )
+        self.assertTrue(torch.allclose(new_lp_0.detach(), ros_p[0]["old_flow_logp"], atol=1e-5))
+        self.assertLess(float(kl_0.abs().max().item()), 1e-7)
+
+        # Verify bit-exact pathwise replay + end-to-end bilevel update into SpatialApertureHead & DeepStack!
+        r1_rep = fg._recompute_live_group_registers(w_p, ros_p[0], [0, 1, 2, 3], torch.device("cpu"))
+        self.assertTrue(torch.allclose(r1_rep.detach(), ros_p[0]["r1_group"], atol=1e-6))
+
+        sp_box_before = mod_p.velocity_net.spatial_head.box_head.weight.detach().clone()
+        ds_logits_before = mod_p.velocity_net.ds_scale_logits.detach().clone()
+        self_q_before = mod_p.velocity_net.l0_compare.self_q_proj.weight.detach().clone()
+        trainable_p = [p for p in list(mod_p.parameters()) + list(base_p.parameters()) if p.requires_grad]
+        opt_p = torch.optim.AdamW(trainable_p, lr=2e-3)
+        upd_p = fg.update_bilevel_policy(
+            wrapper=w_p,
+            flowreg_ref=ref_p,
+            ref_lora_tensors=ref_lora_p,
+            rollouts=ros_p,
+            optimizer=opt_p,
+            trainable_params=trainable_p,
+            pad_token_id=0,
+            args=SimpleNamespace(
+                ppo_epochs=2, clip_eps=0.20, beta_flow=0.25, beta_tok=0.30,
+                token_micro_batch=8, pathwise_flow=True, lambda_aperture=0.25,
+            ),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(upd_p["updated"], 1)
+        self.assertGreater(upd_p["grad_norm"], 0.0)
+        self.assertFalse(torch.equal(mod_p.velocity_net.spatial_head.box_head.weight, sp_box_before))
+        self.assertFalse(torch.equal(mod_p.velocity_net.ds_scale_logits, ds_logits_before))
+        self.assertFalse(torch.equal(mod_p.velocity_net.l0_compare.self_q_proj.weight, self_q_before))
+
 
 if __name__ == "__main__":
     unittest.main()

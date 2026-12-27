@@ -36,6 +36,40 @@ MODES = ("oracle", "static", "mse", "flow")
 SOURCES = ("bridge", "noise")
 SOLVERS = ("euler", "heun")
 SLOT_KEYS = ("status", "spatial", "geometry", "photometry")
+REGIONS_9 = (
+    "top left", "top center", "top right",
+    "middle left", "center", "middle right",
+    "bottom left", "bottom center", "bottom right",
+)
+
+
+def subspace_slices(num_registers):
+    """Partition K >= 3 registers into 3 Platonic subspaces: (R_eq, R_sp, R_mo)."""
+    k_len = int(num_registers)
+    if k_len < 3:
+        return ((0, k_len),)
+    k1 = max(1, k_len // 3)
+    k2 = min(k_len - 1, max(k1 + 1, 2 * (k_len // 3)))
+    return ((0, k1), (k1, k2), (k2, k_len))
+
+
+def resolve_region_9_index(location=None, bbox_norm=None):
+    """Map canonical 3x3 region text or [0, 1000] bbox center to an index in {0..8} (or None)."""
+    loc_s = str(location or "").strip().lower().replace("-", " ").replace("_", " ")
+    loc_s = " ".join(loc_s.split())
+    if loc_s:
+        if loc_s in ("middle", "middle center", "centre", "central"):
+            return 4
+        for idx, name in enumerate(REGIONS_9):
+            if name == loc_s or name in loc_s:
+                return idx
+    if isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) == 4:
+        x1, y1, x2, y2 = [float(v) for v in bbox_norm]
+        scale = 1000.0 if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5 else 1.0
+        cx = min(0.9999, max(0.0, 0.5 * (x1 + x2) / scale))
+        cy = min(0.9999, max(0.0, 0.5 * (y1 + y2) / scale))
+        return 3 * int(3.0 * cy) + int(3.0 * cx)
+    return None
 
 
 class _StopAfterLayer(Exception):
@@ -136,8 +170,12 @@ class AdaLNFlowBlock(nn.Module):
                 attn_mask = key_mask[:, None, None, :]
             elif key_mask.ndim == 3:
                 attn_mask = key_mask[:, None, :, :]
+            elif key_mask.ndim == 4:
+                attn_mask = key_mask
             else:
                 raise ValueError(f"Unsupported key_mask ndim={key_mask.ndim}")
+            if torch.is_floating_point(attn_mask) and attn_mask.dtype != q.dtype:
+                attn_mask = attn_mask.to(dtype=q.dtype)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
 
@@ -244,6 +282,32 @@ def build_2d_fourier_features(coords_2d, num_bands=8):
     return torch.cat([c, torch.sin(ang_u), torch.cos(ang_u), torch.sin(ang_v), torch.cos(ang_v)], dim=-1)
 
 
+def build_query_patch_coords_01(bsz, max_v, vis_roles=None, vis_mask=None, span_grids=None, device=None):
+    """Build [B, max_V, 2] Query patch coordinates in [0, 1]^2 + [B, max_V] boolean Query mask."""
+    coords = torch.zeros((int(bsz), int(max_v), 2), device=device, dtype=torch.float32)
+    q_valid = torch.zeros((int(bsz), int(max_v)), device=device, dtype=torch.bool)
+    if max_v <= 0:
+        return coords, q_valid
+    valid = (
+        vis_mask.bool()
+        if (vis_mask is not None and vis_mask.shape == (int(bsz), int(max_v)))
+        else torch.ones((int(bsz), int(max_v)), device=device, dtype=torch.bool)
+    )
+    for b in range(int(bsz)):
+        g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
+        q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
+        if vis_roles is not None:
+            q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
+        else:
+            q_idx = valid[b].nonzero(as_tuple=False).squeeze(-1)
+        nq = int(q_idx.numel())
+        if nq > 0:
+            pq_01 = 0.5 * (_normalized_2d_coords(nq, grid_hw=q_hw, device=device) + 1.0)
+            coords[b, q_idx] = pq_01.clamp(0.0, 1.0)
+            q_valid[b, q_idx] = True
+    return coords, q_valid
+
+
 def apply_latent_patch_perturbation(h0, visual_roles, span_grids=None, latent_ops=None):
     """Seam-free post-ViT 2D patch-grid compositional perturbation (omission / duplication / misplacement).
 
@@ -348,6 +412,57 @@ def _mad_outlier_zscore(vals_1d):
     return (vals_1d - med) / (1.4826 * mad + 1e-5)
 
 
+def _affine_debiased_2d_displacement(p_src, matched_p_dst):
+    """Robust IRLS affine- & softmax-shrinkage-invariant 2D structural displacement `[H, N, 2]`.
+
+    Cancels finite-temperature softmax shrinkage toward the image centroid as well as global 2D
+    translation, scale, rotation, and aspect shift between Random 1-Shot Reference and Query,
+    using Cauchy-IRLS inlier reweighting so localized swapped/shifted parts do not tilt the fit.
+    """
+    n_pts = int(p_src.shape[0])
+    n_heads = int(matched_p_dst.shape[0])
+    p_b = p_src.unsqueeze(0).expand(n_heads, n_pts, 2)  # [H, N, 2]
+
+    def _solve_weighted(weights_hn):
+        w_sum = weights_hn.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        w_norm = weights_hn / w_sum  # [H, N]
+        mu_p = (w_norm.unsqueeze(-1) * p_b).sum(dim=1, keepdim=True)  # [H, 1, 2]
+        mu_m = (w_norm.unsqueeze(-1) * matched_p_dst).sum(dim=1, keepdim=True)  # [H, 1, 2]
+        p_c = p_b - mu_p
+        m_c = matched_p_dst - mu_m
+        w_scaled = w_norm * float(max(1, n_pts))
+        u = p_c[..., 0]
+        v = p_c[..., 1]
+        wu = w_scaled * u
+        wv = w_scaled * v
+        g00 = (wu * u).sum(dim=1) + 1e-3
+        g01 = (wu * v).sum(dim=1)
+        g11 = (wv * v).sum(dim=1) + 1e-3
+        det = (g00 * g11 - g01 * g01).clamp_min(1e-6)
+        inv00 = (g11 / det).unsqueeze(-1)
+        inv01 = (-g01 / det).unsqueeze(-1)
+        inv11 = (g00 / det).unsqueeze(-1)
+        rhs0 = (wu.unsqueeze(-1) * m_c).sum(dim=1)
+        rhs1 = (wv.unsqueeze(-1) * m_c).sum(dim=1)
+        a0 = inv00 * rhs0 + inv01 * rhs1
+        a1 = inv01 * rhs0 + inv11 * rhs1
+        pred_m = u.unsqueeze(-1) * a0.unsqueeze(1) + v.unsqueeze(-1) * a1.unsqueeze(1)
+        return m_c - pred_m
+
+    w_init = torch.ones((n_heads, n_pts), device=p_src.device, dtype=torch.float32)
+    res = _solve_weighted(w_init)
+    if n_pts < 6:
+        return res
+    for _ in range(2):
+        mag = res.detach().norm(dim=-1)  # [H, N]
+        med = mag.median(dim=-1, keepdim=True).values
+        mad = (mag - med).abs().median(dim=-1, keepdim=True).values
+        z_out = (mag - med).clamp_min(0.0) / (1.4826 * mad + 1e-4)
+        w_inlier = 1.0 / (1.0 + z_out.pow(2))
+        res = _solve_weighted(w_inlier)
+    return res
+
+
 class CrossImageComparisonBlock(nn.Module):
     """Trainable L0 post-ViT Cross-Image Comparison Attention (O(N) Flash/SDPA memory).
 
@@ -373,6 +488,8 @@ class CrossImageComparisonBlock(nn.Module):
         spatial_geom=False,
         robust_snr=False,
         mass_conservation=False,
+        self_context=False,
+        spatial_mass=False,
     ):
         super().__init__()
         if cmp_dim % num_heads != 0:
@@ -384,6 +501,8 @@ class CrossImageComparisonBlock(nn.Module):
         self.spatial_geom = bool(spatial_geom)
         self.robust_snr = bool(robust_snr)
         self.mass_conservation = bool(mass_conservation)
+        self.self_context = bool(self_context)
+        self.spatial_mass = bool(spatial_mass)
         if self.spatial_geom and self.head_dim < 4:
             raise ValueError(f"spatial_geom requires head_dim >= 4, got {self.head_dim}")
 
@@ -422,6 +541,21 @@ class CrossImageComparisonBlock(nn.Module):
         # Exact zero initialization so Step 0 remains an exact identity matching Baseline
         nn.init.zeros_(self.out_proj.weight)
 
+        if self.self_context:
+            self.self_q_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+            self.self_k_proj = nn.Linear(hidden_size, self.cmp_dim, bias=False)
+            with torch.no_grad():
+                nn.init.orthogonal_(self.self_q_proj.weight, gain=2.0)
+                self.self_k_proj.weight.copy_(self.self_q_proj.weight)
+            self.self_fuse = nn.Sequential(
+                nn.Linear(2 * self.app_dim, self.cmp_dim),
+                nn.SiLU(),
+            )
+        else:
+            self.self_q_proj = None
+            self.self_k_proj = None
+            self.self_fuse = None
+
         if self.bidirectional:
             self.fuse_ref = nn.Sequential(
                 nn.Linear(fuse_in_dim, self.cmp_dim),
@@ -435,21 +569,62 @@ class CrossImageComparisonBlock(nn.Module):
 
         if self.mass_conservation:
             mass_hid = max(32, self.cmp_dim // 4)
+            mass_in_dim = (6 * self.num_heads) if self.spatial_mass else (2 * self.num_heads)
+            use_mass_bias = not self.spatial_mass
+            self.spatial_logit_scale = (
+                nn.Parameter(torch.tensor(math.log(20.0), dtype=torch.float32))
+                if self.spatial_mass
+                else None
+            )
             self.mass_proj_r = nn.Sequential(
-                nn.Linear(2 * self.num_heads, mass_hid),
+                nn.Linear(mass_in_dim, mass_hid, bias=use_mass_bias),
                 nn.SiLU(),
                 nn.Linear(mass_hid, out_dim, bias=False),
             )
             nn.init.zeros_(self.mass_proj_r[2].weight)
             self.mass_proj_q = nn.Sequential(
-                nn.Linear(2 * self.num_heads, mass_hid),
+                nn.Linear(mass_in_dim, mass_hid, bias=use_mass_bias),
                 nn.SiLU(),
                 nn.Linear(mass_hid, out_dim, bias=False),
             )
             nn.init.zeros_(self.mass_proj_q[2].weight)
         else:
+            self.spatial_logit_scale = None
             self.mass_proj_r = None
             self.mass_proj_q = None
+
+    def _compute_self_context_query(self, hq, vq_2d, q_hw, device):
+        """Radius-excluded intra-query local self-contextual innovation (immune to cross-SKU brand clashes)."""
+        nq = int(hq.shape[0])
+        if (not self.self_context) or self.self_fuse is None or nq < 4:
+            return None, None
+        pq = _normalized_2d_coords(nq, grid_hw=q_hw, device=device)  # [N_q, 2]
+        d2 = (pq[:, None, :] - pq[None, :, :]).pow(2).sum(dim=-1)
+        r2_excl = (8.5 / float(max(nq, 12))) if nq >= 16 else 1e-6
+        valid_nb = d2 > r2_excl
+        if not bool(valid_nb.any(dim=-1).all().item()):
+            valid_nb = ~torch.eye(nq, device=device, dtype=torch.bool)
+        qs = self.self_q_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        ks = self.self_k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        vs = vq_2d.view(1, nq, self.num_heads, self.app_head_dim).transpose(1, 2)
+        hollow_bias = torch.where(
+            valid_nb[None, None, :, :],
+            qs.new_zeros((1, 1, nq, nq)),
+            qs.new_full((1, 1, nq, nq), float("-inf")),
+        )
+        matched_self = F.scaled_dot_product_attention(qs, ks, vs, attn_mask=hollow_bias)
+        matched_self = matched_self.transpose(1, 2).contiguous().view(nq, self.app_dim)
+        raw_self = vq_2d - matched_self
+        diff_self = raw_self - raw_self.mean(dim=0, keepdim=True)
+        if self.robust_snr:
+            mags_s = diff_self.detach().norm(dim=-1)
+            z_s = _mad_outlier_zscore(mags_s)
+            diff_self = diff_self * torch.sigmoid(z_s - 1.0).unsqueeze(-1)
+            sal_self = F.softplus(z_s)
+        else:
+            sal_self = diff_self.detach().norm(dim=-1)
+        feat_self = self.self_fuse(torch.cat([diff_self, diff_self.abs()], dim=-1))
+        return feat_self, sal_self
 
     def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None):
         bsz, max_v, _ = h_vis_l0.shape
@@ -465,9 +640,22 @@ class CrossImageComparisonBlock(nn.Module):
         for b in range(bsz):
             q_idx = ((vis_roles[b] == 2) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
             r_idx = ((vis_roles[b] == 1) & valid[b]).nonzero(as_tuple=False).squeeze(-1)
-            # Only activate paired comparison when BOTH reference and query spans exist!
-            if q_idx.numel() == 0 or r_idx.numel() == 0:
+            if q_idx.numel() == 0:
                 continue
+            g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
+            q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
+            r_hw = g_info.get("ref") if isinstance(g_info, dict) else None
+
+            if r_idx.numel() == 0:
+                if self.self_context and not self.spatial_geom:
+                    hq_only = h0[b, q_idx]
+                    vq_only = self.v_proj(hq_only)
+                    feat_s, sal_s = self._compute_self_context_query(hq_only, vq_only, q_hw, device)
+                    if feat_s is not None:
+                        out[b, q_idx] = self.out_proj(feat_s)
+                        sal[b, q_idx] = sal_s
+                continue
+
             hq = h0[b, q_idx]  # [N_q, D]
             hr = h0[b, r_idx]  # [N_r, D]
             nq, nr = hq.shape[0], hr.shape[0]
@@ -498,6 +686,11 @@ class CrossImageComparisonBlock(nn.Module):
                     diff_q = raw_diff_q
                     sal[b, q_idx] = diff_q.detach().norm(dim=-1)
                 feat_q = self.fuse(torch.cat([diff_q, diff_q.abs()], dim=-1))
+                if self.self_context:
+                    feat_s, sal_s = self._compute_self_context_query(hq, vq_2d, q_hw, device)
+                    if feat_s is not None:
+                        feat_q = feat_q + feat_s
+                        sal[b, q_idx] = 0.5 * (sal[b, q_idx] + sal_s)
                 out[b, q_idx] = self.out_proj(feat_q)
 
                 if self.bidirectional and self.fuse_ref is not None and self.out_proj_ref is not None:
@@ -527,17 +720,43 @@ class CrossImageComparisonBlock(nn.Module):
                     out[b, r_idx] = self.out_proj_ref(feat_r)
 
                 if self.mass_conservation and self.mass_proj_r is not None and self.mass_proj_q is not None:
-                    scale = 1.0 / math.sqrt(float(self.head_dim))
-                    logits_qr = torch.matmul(qq[0], kr[0].transpose(-2, -1)) * scale  # [H, N_q, N_r]
+                    qr_m = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
+                    kq_m = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
+                    if self.spatial_mass and self.spatial_logit_scale is not None:
+                        ot_temp = self.spatial_logit_scale.float().exp().clamp(2.0, 50.0)
+                        qq_ot = F.normalize(qq[0], dim=-1, eps=1e-6)
+                        kr_ot = F.normalize(kr[0], dim=-1, eps=1e-6)
+                        logits_qr = torch.matmul(qq_ot, kr_ot.transpose(-2, -1)) * ot_temp  # [H, N_q, N_r]
+                        qr_ot = F.normalize(qr_m[0], dim=-1, eps=1e-6)
+                        kq_ot = F.normalize(kq_m[0], dim=-1, eps=1e-6)
+                        logits_rq = torch.matmul(qr_ot, kq_ot.transpose(-2, -1)) * ot_temp  # [H, N_r, N_q]
+                    else:
+                        scale = 1.0 / math.sqrt(float(self.head_dim))
+                        logits_qr = torch.matmul(qq[0], kr[0].transpose(-2, -1)) * scale  # [H, N_q, N_r]
+                        logits_rq = torch.matmul(qr_m[0], kq_m[0].transpose(-2, -1)) * scale  # [H, N_r, N_q]
                     attn_qr = torch.softmax(logits_qr, dim=-1)
                     # Per-head Reference patch mass excess (+1 = duplicated in Query) / deficit (-1 = missing in Query)
                     mass_r = torch.tanh((float(nr) / float(max(1, nq))) * attn_qr.sum(dim=1).transpose(0, 1) - 1.0)
-
-                    qr_m = self.q_proj(hr).view(1, nr, self.num_heads, self.head_dim).transpose(1, 2)
-                    kq_m = self.k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-                    logits_rq = torch.matmul(qr_m[0], kq_m[0].transpose(-2, -1)) * scale  # [H, N_r, N_q]
                     attn_rq = torch.softmax(logits_rq, dim=-1)
                     mass_q = torch.tanh((float(nq) / float(max(1, nr))) * attn_rq.sum(dim=1).transpose(0, 1) - 1.0)
+
+                    if self.spatial_mass:
+                        pq_m = _normalized_2d_coords(nq, grid_hw=q_hw, device=device)
+                        pr_m = _normalized_2d_coords(nr, grid_hw=r_hw, device=device)
+                        matched_pr_m = torch.matmul(attn_qr, pr_m.unsqueeze(0).expand(self.num_heads, -1, -1))
+                        raw_disp_q_m = _affine_debiased_2d_displacement(pq_m, matched_pr_m)
+                        disp_q_m = torch.tanh(3.0 * raw_disp_q_m.permute(1, 0, 2).reshape(nq, 2 * self.num_heads))
+
+                        matched_pq_m = torch.matmul(attn_rq, pq_m.unsqueeze(0).expand(self.num_heads, -1, -1))
+                        raw_disp_r_m = _affine_debiased_2d_displacement(pr_m, matched_pq_m)
+                        disp_r_m = torch.tanh(3.0 * raw_disp_r_m.permute(1, 0, 2).reshape(nr, 2 * self.num_heads))
+                        mass_in_r = torch.cat([mass_r, mass_r.abs(), disp_r_m, disp_r_m.abs()], dim=-1)
+                        mass_in_q = torch.cat([mass_q, mass_q.abs(), disp_q_m, disp_q_m.abs()], dim=-1)
+                    else:
+                        disp_q_m = None
+                        disp_r_m = None
+                        mass_in_r = torch.cat([mass_r, mass_r.abs()], dim=-1)
+                        mass_in_q = torch.cat([mass_q, mass_q.abs()], dim=-1)
 
                     if self.robust_snr:
                         if nr >= 4:
@@ -545,20 +764,23 @@ class CrossImageComparisonBlock(nn.Module):
                             # Unit-Z saliency parity for diagnostic L0 peak tracking; keep mass_r ungated because
                             # global mass/fill/compartment conservation (>30% patch area) exceeds MAD outlier breakdown!
                             sal[b, r_idx] = torch.maximum(sal[b, r_idx], F.softplus(z_mass_r))
+                            if disp_r_m is not None:
+                                z_disp_r = _mad_outlier_zscore(disp_r_m.detach().norm(dim=-1))
+                                sal[b, r_idx] = torch.maximum(sal[b, r_idx], F.softplus(z_disp_r))
                         if nq >= 4:
                             z_mass_q = _mad_outlier_zscore(mass_q.detach().abs().mean(dim=-1))
                             sal[b, q_idx] = torch.maximum(sal[b, q_idx], F.softplus(z_mass_q))
+                            if disp_q_m is not None:
+                                z_disp_q = _mad_outlier_zscore(disp_q_m.detach().norm(dim=-1))
+                                sal[b, q_idx] = torch.maximum(sal[b, q_idx], F.softplus(z_disp_q))
                     else:
                         sal[b, r_idx] = sal[b, r_idx] + 0.5 * mass_r.detach().abs().mean(dim=-1)
                         sal[b, q_idx] = sal[b, q_idx] + 0.5 * mass_q.detach().abs().mean(dim=-1)
 
-                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(torch.cat([mass_r, mass_r.abs()], dim=-1))
-                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(torch.cat([mass_q, mass_q.abs()], dim=-1))
+                    out[b, r_idx] = out[b, r_idx] + self.mass_proj_r(mass_in_r)
+                    out[b, q_idx] = out[b, q_idx] + self.mass_proj_q(mass_in_q)
                 continue
 
-            g_info = span_grids[b] if (span_grids is not None and b < len(span_grids)) else None
-            q_hw = g_info.get("qry") if isinstance(g_info, dict) else None
-            r_hw = g_info.get("ref") if isinstance(g_info, dict) else None
             pq = _normalized_2d_coords(nq, grid_hw=q_hw, device=device)  # [N_q, 2]
             pr = _normalized_2d_coords(nr, grid_hw=r_hw, device=device)  # [N_r, 2]
 
@@ -708,8 +930,108 @@ def build_dual_focus_visual_mask(vis_mask, vis_saliency, num_registers, topk):
     return dual
 
 
+class SpatialApertureHead(nn.Module):
+    """Differentiable mid-ODE spatial aperture predictor on the R_sp coordinate subspace.
+
+    Predicts:
+      - `anom_logit` `[B]`: anomaly focus gate `g_focus = sigmoid(anom_logit)` (`~0` on normal/object, `~1` on defect).
+      - `box_cxcywh` `[B, 4]` & `box_xyxy` `[B, 4]` in `[0, 1]^4`: localized anomaly aperture coordinates.
+      - `grid_logits` `[B, 9]`: canonical 3x3 spatial region logits (`top left` .. `bottom right`).
+    Modulates Blocks `(mid+1)..end` via smooth C^infty hyperbolic zoom bias `B_zoom` on Query tokens
+    while leaving `R_eq` and Reference tokens at `0.0` (100% uniform global context preserved).
+    """
+
+    def __init__(self, flow_dim):
+        super().__init__()
+        hid = max(64, int(flow_dim) // 2)
+        self.norm = RMSNorm(flow_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(flow_dim, hid),
+            nn.SiLU(),
+        )
+        self.anom_head = nn.Linear(hid, 1)
+        self.box_head = nn.Linear(hid, 4)
+        self.grid_head = nn.Linear(hid, len(REGIONS_9))
+        # Initialize focus gate calm (~0.27) and initial aperture broad-centered (cx=0.5, cy=0.5, w=h~0.62)
+        nn.init.normal_(self.anom_head.weight, mean=0.0, std=0.02)
+        nn.init.constant_(self.anom_head.bias, -1.0)
+        nn.init.normal_(self.box_head.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.box_head.bias.copy_(torch.tensor([0.0, 0.0, 0.40, 0.40], dtype=torch.float32))
+        nn.init.normal_(self.grid_head.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.grid_head.bias)
+        # Learnable zoom gain (`softplus(1.95) ~ 2.08`)
+        self.log_zoom_gain = nn.Parameter(torch.tensor(1.95, dtype=torch.float32))
+
+    def forward(self, h_sp):
+        pooled = self.norm(h_sp.float()).mean(dim=1)  # [B, flow_dim]
+        feat = self.mlp(pooled)
+        anom_logit = self.anom_head(feat).squeeze(-1)  # [B]
+        raw_box = self.box_head(feat)  # [B, 4]
+        cx = torch.sigmoid(raw_box[:, 0])
+        cy = torch.sigmoid(raw_box[:, 1])
+        bw = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 2])
+        bh = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 3])
+        x1 = (cx - 0.5 * bw).clamp(0.0, 1.0)
+        y1 = (cy - 0.5 * bh).clamp(0.0, 1.0)
+        x2 = (cx + 0.5 * bw).clamp(0.0, 1.0)
+        y2 = (cy + 0.5 * bh).clamp(0.0, 1.0)
+        box_cxcywh = torch.stack([cx, cy, bw, bh], dim=-1)
+        box_xyxy = torch.stack([x1, y1, x2, y2], dim=-1)
+        grid_logits = self.grid_head(feat)  # [B, 9]
+        return {
+            "anom_logit": anom_logit,
+            "focus_gate": torch.sigmoid(anom_logit),
+            "box_cxcywh": box_cxcywh,
+            "box_xyxy": box_xyxy,
+            "grid_logits": grid_logits,
+        }
+
+    def build_zoom_attn_mask(self, spatial_pred, k_len, base_vis_mask, qry_coords_01, qry_valid_mask):
+        """Construct NaN-safe float additive SDPA mask `[B, K, V]` for mid-to-late ODE blocks."""
+        if qry_coords_01 is None or qry_valid_mask is None or k_len < 3:
+            return base_vis_mask
+        bsz, max_v, _ = qry_coords_01.shape
+        if max_v == 0:
+            return base_vis_mask
+
+        cxcywh = spatial_pred["box_cxcywh"]  # [B, 4]
+        focus_g = spatial_pred["focus_gate"]  # [B]
+        cx = cxcywh[:, 0:1]
+        cy = cxcywh[:, 1:2]
+        rx = 0.5 * cxcywh[:, 2:3] + 0.05
+        ry = 0.5 * cxcywh[:, 3:4] + 0.05
+
+        du = (qry_coords_01[:, :, 0] - cx) / rx
+        dv = (qry_coords_01[:, :, 1] - cy) / ry
+        d_box = du.pow(2) + dv.pow(2)  # [B, V]
+        # Smooth C^infty potential in (-3.0, +1.0]: non-zero gradient everywhere on [0, 1]^2!
+        phi = 1.0 - 4.0 * torch.tanh(0.25 * d_box)
+        gain = F.softplus(self.log_zoom_gain)
+        q_bias = (gain * focus_g.unsqueeze(-1)) * phi  # [B, V]
+        q_bias = torch.where(qry_valid_mask, q_bias, torch.zeros_like(q_bias))
+
+        (_, _), (s_sp, e_sp), (s_mo, e_mo) = subspace_slices(k_len)
+        bias_3d = torch.zeros((bsz, k_len, max_v), device=q_bias.device, dtype=torch.float32)
+        bias_3d[:, s_sp:e_sp, :] = 0.40 * q_bias.unsqueeze(1)
+        bias_3d[:, s_mo:e_mo, :] = 1.00 * q_bias.unsqueeze(1)
+
+        if base_vis_mask is None:
+            return bias_3d
+        if torch.is_floating_point(base_vis_mask):
+            return base_vis_mask + bias_3d
+        mask_bool = (
+            base_vis_mask[:, None, :].expand(bsz, k_len, max_v)
+            if base_vis_mask.ndim == 2
+            else base_vis_mask.bool()
+        )
+        has_any = mask_bool.any(dim=-1, keepdim=True)
+        safe_bool = torch.where(has_any, mask_bool, torch.ones_like(mask_bool))
+        return torch.where(safe_bool, bias_3d, torch.full_like(bias_3d, float("-inf")))
+
+
 class RegisterVelocityNet(nn.Module):
-    """Conditional (symmetric L0 / prompt-conditioned / multi-scale) velocity field in float32."""
+    """Conditional (symmetric L0 / DeepStack multi-scale / Platonic Spatial-Zoom) velocity field in float32."""
 
     def __init__(
         self,
@@ -729,6 +1051,10 @@ class RegisterVelocityNet(nn.Module):
         pos2d=False,
         prompt_cross_attn=False,
         saliency_topk=0,
+        deepstack_l0=False,
+        self_context_l0=False,
+        spatial_mass_l0=False,
+        platonic_subspaces=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -748,6 +1074,10 @@ class RegisterVelocityNet(nn.Module):
         self.pos2d = bool(pos2d)
         self.pos2d_bands = 8
         self.saliency_topk = max(0, int(saliency_topk))
+        self.deepstack_l0 = bool(deepstack_l0)
+        self.self_context_l0 = bool(self_context_l0)
+        self.spatial_mass_l0 = bool(spatial_mass_l0)
+        self.platonic_subspaces = bool(platonic_subspaces) and (self.num_registers >= 3)
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
                 f"num_registers ({self.num_registers}) must be divisible by num_slots ({self.num_slots})"
@@ -755,6 +1085,18 @@ class RegisterVelocityNet(nn.Module):
 
         self.x_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
         self.vis_in = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
+        if self.deepstack_l0:
+            self.ds_l0_norm = RMSNorm(hidden_size)
+            self.ds_norms = nn.ModuleList([RMSNorm(hidden_size) for _ in range(3)])
+            self.ds_scale_logits = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+            self.ds_fine_proj = nn.Sequential(RMSNorm(hidden_size), nn.Linear(hidden_size, flow_dim, bias=False))
+            nn.init.normal_(self.ds_fine_proj[1].weight, mean=0.0, std=0.02)
+        else:
+            self.ds_l0_norm = None
+            self.ds_norms = None
+            self.ds_scale_logits = None
+            self.ds_fine_proj = None
+
         if self.use_l0_comparison:
             cmp_dim = min(512, max(64, flow_dim // 2))
             cmp_heads = num_heads if (cmp_dim % num_heads == 0) else 4
@@ -767,10 +1109,26 @@ class RegisterVelocityNet(nn.Module):
                 spatial_geom=self.spatial_l0,
                 robust_snr=self.robust_snr_l0,
                 mass_conservation=self.mass_l0,
+                self_context=self.self_context_l0,
+                spatial_mass=self.spatial_mass_l0,
             )
         else:
             self.l0_compare = None
         self.reg_pos = nn.Parameter(torch.randn(1, num_registers, flow_dim) * 0.02)
+        if self.platonic_subspaces:
+            self.subspace_emb = nn.Embedding(3, flow_dim)
+            nn.init.normal_(self.subspace_emb.weight, mean=0.0, std=0.02)
+            sub_ids = torch.zeros(num_registers, dtype=torch.long)
+            (_, _), (s_sp, e_sp), (s_mo, e_mo) = subspace_slices(num_registers)
+            sub_ids[s_sp:e_sp] = 1
+            sub_ids[s_mo:e_mo] = 2
+            self.register_buffer("subspace_ids", sub_ids, persistent=False)
+            self.spatial_head = SpatialApertureHead(flow_dim)
+        else:
+            self.subspace_emb = None
+            self.register_buffer("subspace_ids", torch.zeros(num_registers, dtype=torch.long), persistent=False)
+            self.spatial_head = None
+
         if self.num_slots > 1:
             self.slot_emb = nn.Embedding(self.num_slots, flow_dim)
             nn.init.normal_(self.slot_emb.weight, mean=0.0, std=0.02)
@@ -828,10 +1186,29 @@ class RegisterVelocityNet(nn.Module):
         nn.init.zeros_(self.out_ada[1].bias)
         nn.init.zeros_(self.out_proj.weight)
 
-    def encode_visual_with_saliency(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None, span_grids=None):
+    def encode_visual_with_saliency(
+        self,
+        h_vis,
+        vis_roles=None,
+        h_vis_l0=None,
+        vis_mask=None,
+        span_grids=None,
+        h_vis_deepstack=None,
+    ):
         if h_vis is None or h_vis.shape[1] == 0:
             return None, None
         v = self.vis_in(h_vis.float())
+        has_ds = (
+            self.deepstack_l0
+            and torch.is_tensor(h_vis_deepstack)
+            and h_vis_deepstack.ndim == 4
+            and h_vis_deepstack.shape[1] > 0
+            and h_vis_deepstack.shape[2] == v.shape[1]
+        )
+        if has_ds and self.ds_fine_proj is not None and self.ds_norms is not None:
+            n_fine = min(2, len(self.ds_norms), int(h_vis_deepstack.shape[1]))
+            ds_fine = sum(self.ds_norms[i](h_vis_deepstack[:, i].float()) for i in range(n_fine)) / float(n_fine)
+            v = v + self.ds_fine_proj(ds_fine)
         if vis_roles is not None:
             v = v + self.vis_role_emb(vis_roles.clamp(0, 2))
         if self.pos2d and self.vis_pos_proj is not None:
@@ -876,15 +1253,36 @@ class RegisterVelocityNet(nn.Module):
             v = v + torch.stack(pos_rows, dim=0)
         sal = None
         if self.use_l0_comparison and self.l0_compare is not None and h_vis_l0 is not None:
+            if has_ds and self.ds_l0_norm is not None and self.ds_norms is not None:
+                n_ds = min(len(self.ds_norms), int(h_vis_deepstack.shape[1]))
+                w_ms = torch.softmax(self.ds_scale_logits[: 1 + n_ds], dim=0)
+                h_cmp_in = w_ms[0] * self.ds_l0_norm(h_vis_l0.float())
+                for i_ds in range(n_ds):
+                    h_cmp_in = h_cmp_in + w_ms[1 + i_ds] * self.ds_norms[i_ds](h_vis_deepstack[:, i_ds].float())
+            else:
+                h_cmp_in = h_vis_l0
             delta_l0, sal = self.l0_compare.forward_with_saliency(
-                h_vis_l0, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
+                h_cmp_in, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
             )
             v = v + delta_l0
         return v, sal
 
-    def encode_visual(self, h_vis, vis_roles=None, h_vis_l0=None, vis_mask=None, span_grids=None):
+    def encode_visual(
+        self,
+        h_vis,
+        vis_roles=None,
+        h_vis_l0=None,
+        vis_mask=None,
+        span_grids=None,
+        h_vis_deepstack=None,
+    ):
         v, _ = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
         )
         return v
 
@@ -917,6 +1315,32 @@ class RegisterVelocityNet(nn.Module):
         gate_in = torch.cat([q_vec, q_mean, vis_diff], dim=-1)
         return torch.sigmoid(self.gate_net(gate_in)).unsqueeze(-1)
 
+    def _prepare_query_coords(self, vis_encoded, vis_roles=None, vis_mask=None, span_grids=None):
+        if (not self.platonic_subspaces) or self.spatial_head is None or vis_encoded is None or vis_encoded.shape[1] == 0:
+            return None, None
+        vm_2d = vis_mask if (vis_mask is not None and vis_mask.ndim == 2 and not torch.is_floating_point(vis_mask)) else None
+        return build_query_patch_coords_01(
+            vis_encoded.shape[0],
+            vis_encoded.shape[1],
+            vis_roles=vis_roles,
+            vis_mask=vm_2d,
+            span_grids=span_grids,
+            device=vis_encoded.device,
+        )
+
+    def _subspace_sigma_mult(self, k_len, subspace_eta_mult, device):
+        if subspace_eta_mult is None or k_len < 3:
+            return None
+        vals = [float(x) for x in subspace_eta_mult]
+        if len(vals) != 3:
+            raise ValueError(f"Expected 3-tuple subspace_eta_mult=(m_eq, m_sp, m_mo), got {subspace_eta_mult}")
+        (s0, e0), (s1, e1), (s2, e2) = subspace_slices(k_len)
+        mult = torch.ones((1, k_len, 1), device=device, dtype=torch.float32)
+        mult[:, s0:e0, :] = vals[0]
+        mult[:, s1:e1, :] = vals[1]
+        mult[:, s2:e2, :] = vals[2]
+        return mult
+
     def forward_encoded(
         self,
         x_t,
@@ -928,10 +1352,15 @@ class RegisterVelocityNet(nn.Module):
         prompt_encoded=None,
         prompt_mask=None,
         vis_saliency=None,
+        qry_coords_01=None,
+        qry_valid_mask=None,
+        return_spatial=False,
     ):
-        """Evaluate velocity using pre-projected visual & prompt context (fast across ODE steps)."""
+        """Evaluate velocity using pre-projected visual & prompt context (with optional Mid-Depth Spatial Zoom)."""
         k_len = x_t.shape[1]
         x = self.x_in(x_t.float()) + self.reg_pos[:, :k_len, :]
+        if self.subspace_emb is not None:
+            x = x + self.subspace_emb(self.subspace_ids[:k_len]).unsqueeze(0)
         if self.slot_emb is not None:
             x = x + self.slot_emb(self.slot_ids[:k_len]).unsqueeze(0)
         cond = self.time_mlp(sinusoidal_timestep_embedding(t, self.flow_dim))
@@ -942,13 +1371,33 @@ class RegisterVelocityNet(nn.Module):
             if (self.saliency_topk > 0 and vis_saliency is not None and vis_mask is not None and vis_mask.ndim == 2)
             else vis_mask
         )
-        for block in self.blocks:
-            x = block(x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask)
+        spatial_pred = None
+        use_zoom = self.platonic_subspaces and (self.spatial_head is not None) and (k_len >= 3) and (len(self.blocks) >= 1)
+        if use_zoom:
+            mid_idx = max(0, (len(self.blocks) // 2) - 1)
+            for b_i in range(mid_idx + 1):
+                x = self.blocks[b_i](
+                    x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask
+                )
+            (_, _), (s_sp, e_sp), (_, _) = subspace_slices(k_len)
+            spatial_pred = self.spatial_head(x[:, s_sp:e_sp, :])
+            zoom_mask = self.spatial_head.build_zoom_attn_mask(
+                spatial_pred, k_len, eff_vis_mask, qry_coords_01, qry_valid_mask
+            )
+            for b_i in range(mid_idx + 1, len(self.blocks)):
+                x = self.blocks[b_i](
+                    x, cond, vis_encoded, vis_mask=zoom_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask
+                )
+        else:
+            for block in self.blocks:
+                x = block(x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask)
         shift, scale = self.out_ada(cond).chunk(2, dim=-1)
         x = _modulate(self.out_norm(x), shift, scale)
         v = self.out_proj(x)
         if gate is not None:
             v = v * gate[:, :k_len, :]
+        if return_spatial:
+            return v, spatial_pred
         return v
 
     def forward(
@@ -963,15 +1412,26 @@ class RegisterVelocityNet(nn.Module):
         span_grids=None,
         q_tokens=None,
         q_mask=None,
+        h_vis_deepstack=None,
+        return_spatial=False,
     ):
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
+        )
+        qry_c, qry_m = self._prepare_query_coords(
+            vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
         )
         prompt_encoded = self.encode_question_tokens(q_tokens)
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
         return self.forward_encoded(
             x_t, t, vis_encoded, vis_mask=vis_mask, q_summary=q_summary, gate=gate,
             prompt_encoded=prompt_encoded, prompt_mask=q_mask, vis_saliency=vis_sal,
+            qry_coords_01=qry_c, qry_valid_mask=qry_m, return_spatial=return_spatial,
         )
 
     def integrate_encoded(
@@ -987,6 +1447,10 @@ class RegisterVelocityNet(nn.Module):
         steps=4,
         solver="euler",
         return_gate=False,
+        span_grids=None,
+        qry_coords_01=None,
+        qry_valid_mask=None,
+        return_spatial=False,
     ):
         """Integrate velocity field from t=0 to t=1 reusing pre-encoded visual & prompt features."""
         if steps < 1:
@@ -994,6 +1458,10 @@ class RegisterVelocityNet(nn.Module):
         if solver not in SOLVERS:
             raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
+        if qry_coords_01 is None and self.platonic_subspaces:
+            qry_coords_01, qry_valid_mask = self._prepare_query_coords(
+                vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
+            )
         eff_vis_mask = (
             build_dual_focus_visual_mask(vis_mask, vis_saliency, x_init.shape[1], self.saliency_topk)
             if (self.saliency_topk > 0 and vis_saliency is not None and vis_mask is not None and vis_mask.ndim == 2)
@@ -1002,24 +1470,51 @@ class RegisterVelocityNet(nn.Module):
         x = x_init.float()
         bsz = x.shape[0]
         dt = 1.0 / float(steps)
+        last_spatial = None
         for step in range(steps):
+            is_last = (step == steps - 1)
             t0 = torch.full((bsz,), step * dt, device=x.device, dtype=torch.float32)
-            v0 = self.forward_encoded(
-                x, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
-                prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
-            )
             if solver == "heun":
+                v0 = self.forward_encoded(
+                    x, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                    prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                    qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
+                )
                 x_pred = x + dt * v0
                 t1 = torch.full((bsz,), (step + 1) * dt, device=x.device, dtype=torch.float32)
-                v1 = self.forward_encoded(
-                    x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
-                    prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
-                )
+                if is_last and return_spatial:
+                    v1, last_spatial = self.forward_encoded(
+                        x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                        prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                        qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=True,
+                    )
+                else:
+                    v1 = self.forward_encoded(
+                        x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                        prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                        qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
+                    )
                 x = x + 0.5 * dt * (v0 + v1)
             else:
+                if is_last and return_spatial:
+                    v0, last_spatial = self.forward_encoded(
+                        x, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                        prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                        qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=True,
+                    )
+                else:
+                    v0 = self.forward_encoded(
+                        x, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                        prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                        qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
+                    )
                 x = x + dt * v0
+        if return_gate and return_spatial:
+            return x, gate, last_spatial
         if return_gate:
             return x, gate
+        if return_spatial:
+            return x, last_spatial
         return x
 
     def integrate(
@@ -1035,10 +1530,21 @@ class RegisterVelocityNet(nn.Module):
         steps=4,
         solver="euler",
         return_gate=False,
+        span_grids=None,
+        h_vis_deepstack=None,
+        return_spatial=False,
     ):
         """Integrate dx/dt = g_theta * v_theta(x, t | H_vis, Delta_L0, H_prompt) from t=0 to t=1."""
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
+        )
+        qry_c, qry_m = self._prepare_query_coords(
+            vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
         )
         prompt_encoded = self.encode_question_tokens(q_tokens)
         return self.integrate_encoded(
@@ -1053,6 +1559,10 @@ class RegisterVelocityNet(nn.Module):
             steps=steps,
             solver=solver,
             return_gate=return_gate,
+            span_grids=span_grids,
+            qry_coords_01=qry_c,
+            qry_valid_mask=qry_m,
+            return_spatial=return_spatial,
         )
 
     def _expand_encoded_context(
@@ -1066,6 +1576,8 @@ class RegisterVelocityNet(nn.Module):
         prompt_mask=None,
         vis_saliency=None,
         gate=None,
+        qry_coords_01=None,
+        qry_valid_mask=None,
     ):
         """Broadcast B=1 pre-encoded visual/prompt context across G trajectories without copying ViT/L0 work."""
         def _exp(t):
@@ -1075,7 +1587,7 @@ class RegisterVelocityNet(nn.Module):
                 return t.expand(target_bsz, *t.shape[1:])
             raise ValueError(f"Cannot broadcast batch {t.shape[0]} to {target_bsz}")
 
-        return (
+        base_tuple = (
             _exp(vis_encoded),
             _exp(vis_roles),
             _exp(vis_mask),
@@ -1085,6 +1597,9 @@ class RegisterVelocityNet(nn.Module):
             _exp(vis_saliency),
             _exp(gate),
         )
+        if qry_coords_01 is not None or qry_valid_mask is not None:
+            return (*base_tuple, _exp(qry_coords_01), _exp(qry_valid_mask))
+        return base_tuple
 
     def _drift_step_encoded(
         self,
@@ -1098,22 +1613,46 @@ class RegisterVelocityNet(nn.Module):
         prompt_encoded=None,
         prompt_mask=None,
         solver="euler",
+        qry_coords_01=None,
+        qry_valid_mask=None,
+        return_spatial=False,
     ):
         """Compute deterministic single-step ODE drift endpoint mu_theta(x_s, t_s)."""
         bsz = x_cur.shape[0]
         t0 = torch.full((bsz,), step_idx * dt, device=x_cur.device, dtype=torch.float32)
-        v0 = self.forward_encoded(
-            x_cur, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
-            prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
-        )
         if solver == "heun":
+            v0 = self.forward_encoded(
+                x_cur, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
+            )
             x_pred = x_cur + dt * v0
             t1 = torch.full((bsz,), (step_idx + 1) * dt, device=x_cur.device, dtype=torch.float32)
+            if return_spatial:
+                v1, sp = self.forward_encoded(
+                    x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                    prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                    qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=True,
+                )
+                return x_cur + 0.5 * dt * (v0 + v1), sp
             v1 = self.forward_encoded(
                 x_pred, t1, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
                 prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
             )
             return x_cur + 0.5 * dt * (v0 + v1)
+        if return_spatial:
+            v0, sp = self.forward_encoded(
+                x_cur, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+                prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+                qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=True,
+            )
+            return x_cur + dt * v0, sp
+        v0 = self.forward_encoded(
+            x_cur, t0, vis_encoded, vis_mask=eff_vis_mask, q_summary=q_summary, gate=gate,
+            prompt_encoded=prompt_encoded, prompt_mask=prompt_mask, vis_saliency=None,
+            qry_coords_01=qry_coords_01, qry_valid_mask=qry_valid_mask, return_spatial=False,
+        )
         return x_cur + dt * v0
 
     def rollout_sde_encoded(
@@ -1133,6 +1672,9 @@ class RegisterVelocityNet(nn.Module):
         branch_steps=(0, 1),
         antithetic=True,
         generator=None,
+        span_grids=None,
+        subspace_eta_mult=None,
+        return_spatial=False,
     ):
         """Sample G early-branching Flow-SDE register trajectories with exact Gaussian log-probabilities."""
         if steps < 1:
@@ -1142,11 +1684,23 @@ class RegisterVelocityNet(nn.Module):
         x = x_init.float()
         bsz, k_len, _ = x.shape
         gate = self.compute_gate(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
-        (
-            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
-        ) = self._expand_encoded_context(
-            bsz, vis_encoded, vis_roles, vis_mask, q_summary, prompt_encoded, prompt_mask, vis_saliency, gate
+        qry_c_1, qry_m_1 = self._prepare_query_coords(
+            vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
         )
+        if qry_c_1 is not None:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e, qry_c_e, qry_m_e
+            ) = self._expand_encoded_context(
+                bsz, vis_encoded, vis_roles, vis_mask, q_summary, prompt_encoded, prompt_mask, vis_saliency, gate,
+                qry_coords_01=qry_c_1, qry_valid_mask=qry_m_1,
+            )
+        else:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+            ) = self._expand_encoded_context(
+                bsz, vis_encoded, vis_roles, vis_mask, q_summary, prompt_encoded, prompt_mask, vis_saliency, gate
+            )
+            qry_c_e = qry_m_e = None
         eff_vis_mask = (
             build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
             if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
@@ -1155,27 +1709,49 @@ class RegisterVelocityNet(nn.Module):
         rms_0 = x.detach().pow(2).mean(dim=(1, 2), keepdim=True).clamp_min(1e-8).sqrt()
         branch_tuple = tuple(sorted(set(int(s) for s in branch_steps if 0 <= int(s) < int(steps))))
         if not branch_tuple or float(sde_eta) <= 0.0:
+            zero_lp = torch.zeros((bsz,), device=x.device, dtype=torch.float32)
+            if return_spatial:
+                pred, last_sp = self.integrate_encoded(
+                    x, vis_e, vis_roles=None, vis_mask=mask_e, q_summary=q_sum_e,
+                    prompt_encoded=prompt_e, prompt_mask=p_mask_e, vis_saliency=vis_sal_e,
+                    steps=steps, solver=solver, return_gate=False,
+                    qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=True,
+                )
+                return pred, zero_lp, [], gate_e, last_sp
             pred = self.integrate_encoded(
                 x, vis_e, vis_roles=None, vis_mask=mask_e, q_summary=q_sum_e,
                 prompt_encoded=prompt_e, prompt_mask=p_mask_e, vis_saliency=vis_sal_e,
                 steps=steps, solver=solver, return_gate=False,
+                qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=False,
             )
-            zero_lp = torch.zeros((bsz,), device=x.device, dtype=torch.float32)
             return pred, zero_lp, [], gate_e
 
         dt = 1.0 / float(steps)
         sqrt_dt = math.sqrt(dt)
         branch_rank = {s: idx for idx, s in enumerate(branch_tuple)}
+        sub_mult = self._subspace_sigma_mult(k_len, subspace_eta_mult, x.device)
         trajectory = []
         step_logps = []
+        last_spatial = None
         for step in range(steps):
-            mu = self._drift_step_encoded(
-                x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
-                gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
-            )
+            want_sp = bool(return_spatial and (step == steps - 1))
+            if want_sp:
+                mu, last_spatial = self._drift_step_encoded(
+                    x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                    gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+                    qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=True,
+                )
+            else:
+                mu = self._drift_step_encoded(
+                    x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                    gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+                    qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=False,
+                )
             if step in branch_rank:
                 rk = branch_rank[step]
                 sigma = float(sde_eta) * (float(sde_decay) ** rk) * rms_0  # [B, 1, 1]
+                if sub_mult is not None:
+                    sigma = sigma * sub_mult  # [B, K, 1]
                 if bool(antithetic) and bsz >= 2:
                     half = bsz // 2
                     eps_h = torch.randn((half, *x.shape[1:]), dtype=torch.float32, device=x.device, generator=generator)
@@ -1204,6 +1780,8 @@ class RegisterVelocityNet(nn.Module):
                 x = mu
 
         total_logp = torch.stack(step_logps, dim=0).mean(dim=0)
+        if return_spatial:
+            return x, total_logp, trajectory, gate_e, last_spatial
         return x, total_logp, trajectory, gate_e
 
     def rollout_sde(
@@ -1224,10 +1802,18 @@ class RegisterVelocityNet(nn.Module):
         branch_steps=(0, 1),
         antithetic=True,
         generator=None,
+        h_vis_deepstack=None,
+        subspace_eta_mult=None,
+        return_spatial=False,
     ):
         """Encode Layer-0/4 visual & prompt features once (B=1) and branch G Flow-SDE trajectories."""
         vis_encoded, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
         )
         prompt_encoded = self.encode_question_tokens(q_tokens)
         return self.rollout_sde_encoded(
@@ -1246,6 +1832,9 @@ class RegisterVelocityNet(nn.Module):
             branch_steps=branch_steps,
             antithetic=antithetic,
             generator=generator,
+            span_grids=span_grids,
+            subspace_eta_mult=subspace_eta_mult,
+            return_spatial=return_spatial,
         )
 
     def recompute_sde_endpoint(
@@ -1263,19 +1852,29 @@ class RegisterVelocityNet(nn.Module):
         q_mask=None,
         steps=4,
         solver="euler",
+        h_vis_deepstack=None,
+        return_spatial=False,
     ):
         """Differentiably replay recorded Flow-SDE noise realizations under live theta_flow (Pathwise Flow-GRPO).
 
         At `ppo_ep == 0` (when parameters equal rollout parameters), reproduces `rollout_sde` bit-for-bit
-        while preserving full first-order autograd through Layer-4 `RegisterVelocityNet` and Layer-0
-        `CrossImageComparisonBlock` (`BiSNR + MassL0` + 2D Fourier `vis_pos_proj`).
+        while preserving full first-order autograd through Layer-4 `RegisterVelocityNet` (including
+        `SpatialApertureHead` zoom bias) and Layer-0/DeepStack `CrossImageComparisonBlock`.
         """
         if steps < 1:
             raise ValueError("SDE integration steps must be >= 1")
         if solver not in SOLVERS:
             raise ValueError(f"Unsupported solver {solver}; expected one of {SOLVERS}")
         vis_enc, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
+        )
+        qry_c_1, qry_m_1 = self._prepare_query_coords(
+            vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
         )
         prompt_enc = self.encode_question_tokens(q_tokens)
         gate = self.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
@@ -1288,7 +1887,7 @@ class RegisterVelocityNet(nn.Module):
             idx_list = list(range(int(x_init.shape[0])))
         m_bsz = len(idx_list)
         if m_bsz == 0:
-            return x_init[:0].float()
+            return (x_init[:0].float(), None) if return_spatial else x_init[:0].float()
 
         if x_init.shape[0] == 1:
             x = x_init.float().expand(m_bsz, -1, -1).contiguous()
@@ -1297,11 +1896,20 @@ class RegisterVelocityNet(nn.Module):
             x = x_init.float().index_select(0, idx_t_init)
         k_len = x.shape[1]
 
-        (
-            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
-        ) = self._expand_encoded_context(
-            m_bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
-        )
+        if qry_c_1 is not None:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e, qry_c_e, qry_m_e
+            ) = self._expand_encoded_context(
+                m_bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate,
+                qry_coords_01=qry_c_1, qry_valid_mask=qry_m_1,
+            )
+        else:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+            ) = self._expand_encoded_context(
+                m_bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
+            )
+            qry_c_e = qry_m_e = None
         eff_vis_mask = (
             build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
             if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
@@ -1324,16 +1932,28 @@ class RegisterVelocityNet(nn.Module):
 
         dt = 1.0 / float(steps)
         sqrt_dt = math.sqrt(dt)
+        last_spatial = None
         for step in range(steps):
-            mu = self._drift_step_encoded(
-                x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
-                gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
-            )
+            want_sp = bool(return_spatial and (step == steps - 1))
+            if want_sp:
+                mu, last_spatial = self._drift_step_encoded(
+                    x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                    gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+                    qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=True,
+                )
+            else:
+                mu = self._drift_step_encoded(
+                    x, step, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
+                    gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+                    qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=False,
+                )
             if step in noise_by_step:
                 eps_s, sig_s = noise_by_step[step]
                 x = mu + sig_s * sqrt_dt * eps_s
             else:
                 x = mu
+        if return_spatial:
+            return x, last_spatial
         return x
 
     def evaluate_sde_logprob(
@@ -1350,6 +1970,7 @@ class RegisterVelocityNet(nn.Module):
         steps=4,
         solver="euler",
         ref_velocity_net=None,
+        h_vis_deepstack=None,
     ):
         """Differentiably score recorded Flow-SDE transitions (+ exact closed-form Gaussian KL to ref)."""
         if not trajectory:
@@ -1362,15 +1983,32 @@ class RegisterVelocityNet(nn.Module):
         dt = 1.0 / float(steps)
 
         vis_enc, vis_sal = self.encode_visual_with_saliency(
-            h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+            h_vis,
+            vis_roles=vis_roles,
+            h_vis_l0=h_vis_l0,
+            vis_mask=vis_mask,
+            span_grids=span_grids,
+            h_vis_deepstack=h_vis_deepstack,
+        )
+        qry_c_1, qry_m_1 = self._prepare_query_coords(
+            vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
         )
         prompt_enc = self.encode_question_tokens(q_tokens)
         gate = self.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
-        (
-            vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
-        ) = self._expand_encoded_context(
-            bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
-        )
+        if qry_c_1 is not None:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e, qry_c_e, qry_m_e
+            ) = self._expand_encoded_context(
+                bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate,
+                qry_coords_01=qry_c_1, qry_valid_mask=qry_m_1,
+            )
+        else:
+            (
+                vis_e, _, mask_e, q_sum_e, prompt_e, p_mask_e, vis_sal_e, gate_e
+            ) = self._expand_encoded_context(
+                bsz, vis_enc, vis_roles, vis_mask, q_summary, prompt_enc, q_mask, vis_sal, gate
+            )
+            qry_c_e = qry_m_e = None
         eff_vis_mask = (
             build_dual_focus_visual_mask(mask_e, vis_sal_e, k_len, self.saliency_topk)
             if (self.saliency_topk > 0 and vis_sal_e is not None and mask_e is not None and mask_e.ndim == 2)
@@ -1381,21 +2019,38 @@ class RegisterVelocityNet(nn.Module):
         if ref_velocity_net is not None:
             with torch.no_grad():
                 r_vis, r_sal = ref_velocity_net.encode_visual_with_saliency(
-                    h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+                    h_vis,
+                    vis_roles=vis_roles,
+                    h_vis_l0=h_vis_l0,
+                    vis_mask=vis_mask,
+                    span_grids=span_grids,
+                    h_vis_deepstack=h_vis_deepstack,
+                )
+                r_qc_1, r_qm_1 = ref_velocity_net._prepare_query_coords(
+                    r_vis, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
                 )
                 r_prompt = ref_velocity_net.encode_question_tokens(q_tokens)
                 r_gate = ref_velocity_net.compute_gate(r_vis, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
-                (
-                    r_vis_e, _, r_mask_e, r_qsum_e, r_prompt_e, r_pmask_e, r_sal_e, r_gate_e
-                ) = ref_velocity_net._expand_encoded_context(
-                    bsz, r_vis, vis_roles, vis_mask, q_summary, r_prompt, q_mask, r_sal, r_gate
-                )
+                if r_qc_1 is not None:
+                    (
+                        r_vis_e, _, r_mask_e, r_qsum_e, r_prompt_e, r_pmask_e, r_sal_e, r_gate_e, r_qc_e, r_qm_e
+                    ) = ref_velocity_net._expand_encoded_context(
+                        bsz, r_vis, vis_roles, vis_mask, q_summary, r_prompt, q_mask, r_sal, r_gate,
+                        qry_coords_01=r_qc_1, qry_valid_mask=r_qm_1,
+                    )
+                else:
+                    (
+                        r_vis_e, _, r_mask_e, r_qsum_e, r_prompt_e, r_pmask_e, r_sal_e, r_gate_e
+                    ) = ref_velocity_net._expand_encoded_context(
+                        bsz, r_vis, vis_roles, vis_mask, q_summary, r_prompt, q_mask, r_sal, r_gate
+                    )
+                    r_qc_e = r_qm_e = None
                 r_eff_mask = (
                     build_dual_focus_visual_mask(r_mask_e, r_sal_e, k_len, ref_velocity_net.saliency_topk)
                     if (ref_velocity_net.saliency_topk > 0 and r_sal_e is not None and r_mask_e is not None and r_mask_e.ndim == 2)
                     else r_mask_e
                 )
-                ref_ctx = (r_vis_e, r_eff_mask, r_qsum_e, r_gate_e, r_prompt_e, r_pmask_e)
+                ref_ctx = (r_vis_e, r_eff_mask, r_qsum_e, r_gate_e, r_prompt_e, r_pmask_e, r_qc_e, r_qm_e)
 
         step_logps = []
         step_kls = []
@@ -1409,6 +2064,7 @@ class RegisterVelocityNet(nn.Module):
             mu = self._drift_step_encoded(
                 x_cur, s_idx, dt, vis_e, eff_vis_mask=eff_vis_mask, q_summary=q_sum_e,
                 gate=gate_e, prompt_encoded=prompt_e, prompt_mask=p_mask_e, solver=solver,
+                qry_coords_01=qry_c_e, qry_valid_mask=qry_m_e, return_spatial=False,
             )
             lp = -0.5 * scale_nd * ((x_next - mu).pow(2) / var).mean(dim=(1, 2))
             step_logps.append(lp)
@@ -1417,6 +2073,7 @@ class RegisterVelocityNet(nn.Module):
                     mu_ref = ref_velocity_net._drift_step_encoded(
                         x_cur, s_idx, dt, ref_ctx[0], eff_vis_mask=ref_ctx[1], q_summary=ref_ctx[2],
                         gate=ref_ctx[3], prompt_encoded=ref_ctx[4], prompt_mask=ref_ctx[5], solver=solver,
+                        qry_coords_01=ref_ctx[6], qry_valid_mask=ref_ctx[7], return_spatial=False,
                     )
                 kl = 0.5 * ((mu - mu_ref).pow(2) / var).mean(dim=(1, 2))
                 step_kls.append(kl)
@@ -1594,6 +2251,159 @@ class RegisterDispersionBank:
         if norm.item() > 1e-5:
             self.entries.append((u.detach().cpu(), str(class_label)))
         return loss
+
+
+def slice_spatial_prediction(spatial_pred, row_idx):
+    """Slice a single row `b` out of a batched `SpatialApertureHead` prediction dict."""
+    if not isinstance(spatial_pred, dict):
+        return None
+    i = int(row_idx)
+    return {
+        k: (v[i] if (torch.is_tensor(v) and v.ndim >= 1 and i < v.shape[0]) else v)
+        for k, v in spatial_pred.items()
+    }
+
+
+def compute_spatial_aperture_loss(spatial_pred_b, record):
+    """Supervise `SpatialApertureHead` with presence BCE (all images) + Box L1/GIoU + 3x3 Region CE (defective)."""
+    if not isinstance(spatial_pred_b, dict) or not isinstance(record, dict):
+        return None
+    anom_logit = spatial_pred_b["anom_logit"].float().view(())
+    is_def = bool(record.get("defective"))
+    target_pres = anom_logit.new_ones(()) if is_def else anom_logit.new_zeros(())
+    loss = F.binary_cross_entropy_with_logits(anom_logit, target_pres)
+    if not is_def:
+        return loss
+
+    bbox_n = record.get("bbox_norm")
+    if isinstance(bbox_n, (list, tuple)) and len(bbox_n) == 4:
+        raw_vals = [float(v) for v in bbox_n]
+        scale = 1000.0 if max(abs(v) for v in raw_vals) > 1.5 else 1.0
+        gx1, gy1 = max(0.0, min(1.0, raw_vals[0] / scale)), max(0.0, min(1.0, raw_vals[1] / scale))
+        gx2, gy2 = max(0.0, min(1.0, raw_vals[2] / scale)), max(0.0, min(1.0, raw_vals[3] / scale))
+        if gx2 < gx1:
+            gx1, gx2 = gx2, gx1
+        if gy2 < gy1:
+            gy1, gy2 = gy2, gy1
+        if (gx2 - gx1) > 1e-3 and (gy2 - gy1) > 1e-3:
+            pred_xyxy = spatial_pred_b["box_xyxy"].float().view(4)
+            gt_xyxy = pred_xyxy.new_tensor([gx1, gy1, gx2, gy2])
+            l1_box = F.l1_loss(pred_xyxy, gt_xyxy)
+
+            px1, py1, px2, py2 = pred_xyxy[0], pred_xyxy[1], pred_xyxy[2], pred_xyxy[3]
+            ix1 = torch.maximum(px1, gt_xyxy[0])
+            iy1 = torch.maximum(py1, gt_xyxy[1])
+            ix2 = torch.minimum(px2, gt_xyxy[2])
+            iy2 = torch.minimum(py2, gt_xyxy[3])
+            inter = (ix2 - ix1).clamp_min(0.0) * (iy2 - iy1).clamp_min(0.0)
+            area_p = (px2 - px1).clamp_min(1e-4) * (py2 - py1).clamp_min(1e-4)
+            area_g = (gt_xyxy[2] - gt_xyxy[0]) * (gt_xyxy[3] - gt_xyxy[1])
+            union = (area_p + area_g - inter).clamp_min(1e-4)
+            iou = inter / union
+
+            ex1 = torch.minimum(px1, gt_xyxy[0])
+            ey1 = torch.minimum(py1, gt_xyxy[1])
+            ex2 = torch.maximum(px2, gt_xyxy[2])
+            ey2 = torch.maximum(py2, gt_xyxy[3])
+            area_c = ((ex2 - ex1) * (ey2 - ey1)).clamp_min(1e-4)
+            giou = iou - (area_c - union) / area_c
+            loss = loss + l1_box + (1.0 - giou)
+
+    reg_idx = resolve_region_9_index(location=record.get("location"), bbox_norm=bbox_n)
+    if reg_idx is not None and "grid_logits" in spatial_pred_b:
+        g_logits = spatial_pred_b["grid_logits"].float().view(1, len(REGIONS_9))
+        g_tgt = torch.tensor([int(reg_idx)], device=g_logits.device, dtype=torch.long)
+        loss = loss + 0.50 * F.cross_entropy(g_logits, g_tgt)
+    return loss
+
+
+class PlatonicAlignmentBank:
+    """Platonic Representation Alignment (Huh et al., ICML 2024; REPA, ICLR 2025) for Layer-4 Registers.
+
+    Prevents pointwise L2 velocity regression from collapsing K=24 registers onto a 2D mean subspace
+    (`erank ~ 2.5`) by aligning:
+      1. 3-Subspace Directional Cosine Geometry (`R_eq`, `R_sp`, `R_mo`) with Step-0 smooth floor.
+      2. Cross-Image Relational Neighborhood KL (`D_KL(p_T || p_S)`) over a FIFO Teacher memory bank.
+      3. Teacher-Matched `[K, K]` Token Gram Geometry + Inter-Subspace Orthogonality (expands `erank`).
+    Requires zero extra GPU forward passes (reuses cached stationary Teacher `x1*`).
+    """
+
+    def __init__(self, max_size=256, tau_teacher=0.12, tau_student=0.15):
+        self.max_size = int(max_size)
+        self.tau_teacher = max(1e-3, float(tau_teacher))
+        self.tau_student = max(1e-3, float(tau_student))
+        self.bank = deque(maxlen=self.max_size)
+
+    def loss_and_update(self, delta_student, delta_teacher, update_bank=True):
+        ds = delta_student.float()
+        dt = delta_teacher.detach().float()
+        if ds.ndim == 3:
+            ds = ds[0]
+        if dt.ndim == 3:
+            dt = dt[0]
+        k_len, _ = ds.shape
+        dt_norm_rms = dt.pow(2).mean().sqrt().item()
+        if dt_norm_rms <= 1e-6:
+            return ds.new_zeros(())
+
+        slices = subspace_slices(k_len)
+        n_sub = len(slices)
+        u_s_list = []
+        u_t_list = []
+        dir_terms = []
+        for s_i, e_i in slices:
+            v_s = ds[s_i:e_i].mean(dim=0)
+            v_t = dt[s_i:e_i].mean(dim=0)
+            t_len_l2 = (v_t.pow(2).sum() + 1e-12).sqrt()
+            # Smooth Step-0 floor (0.10 * ||v_t||) prevents 1/eps gradient spike when v_s == 0 at Step 0!
+            eps_s = torch.clamp(0.10 * t_len_l2.detach(), min=1e-3)
+            u_s = v_s / (v_s.pow(2).sum() + eps_s.pow(2)).sqrt()
+            u_t = v_t / t_len_l2
+            u_s_list.append(u_s)
+            u_t_list.append(u_t)
+            dir_terms.append(1.0 - torch.dot(u_s, u_t))
+        loss_dir = torch.stack(dir_terms).mean()
+
+        inv_sqrt_m = 1.0 / math.sqrt(float(n_sub))
+        z_s = torch.cat(u_s_list, dim=-1) * inv_sqrt_m  # [n_sub * D]
+        z_t = torch.cat(u_t_list, dim=-1) * inv_sqrt_m
+
+        if len(self.bank) >= 4:
+            hist = torch.stack(list(self.bank), dim=0).to(device=ds.device, dtype=torch.float32)
+            cands = torch.cat([z_t.unsqueeze(0), hist], dim=0)  # [1 + M, n_sub * D]
+            logits_t = torch.mv(cands, z_t) / self.tau_teacher
+            logits_s = torch.mv(cands, z_s) / self.tau_student
+            p_t = F.softmax(logits_t, dim=0)
+            log_p_s = F.log_softmax(logits_s, dim=0)
+            loss_rel = self.tau_student * F.kl_div(log_p_s.unsqueeze(0), p_t.unsqueeze(0), reduction="batchmean")
+        else:
+            loss_rel = ds.new_zeros(())
+
+        # Teacher-Guided [K, K] Token Gram Matching + Inter-Subspace Orthogonality
+        row_t_l2 = (dt.pow(2).sum(dim=-1, keepdim=True) + 1e-12).sqrt()
+        eps_row = torch.clamp(0.10 * row_t_l2.mean().detach(), min=1e-3)
+        u_rows_s = ds / (ds.pow(2).sum(dim=-1, keepdim=True) + eps_row.pow(2)).sqrt()
+        u_rows_t = dt / row_t_l2
+        if k_len >= 2:
+            gram_s = torch.mm(u_rows_s, u_rows_s.t())
+            gram_t = torch.mm(u_rows_t, u_rows_t.t())
+            off_mask = ~torch.eye(k_len, device=ds.device, dtype=torch.bool)
+            off_s = gram_s.masked_select(off_mask)
+            off_t = gram_t.masked_select(off_mask)
+            ceil_t = torch.clamp(off_t.abs(), min=0.35)
+            loss_gram = (off_s - off_t).pow(2).mean() + F.relu(off_s.abs() - ceil_t).pow(2).mean()
+        else:
+            loss_gram = ds.new_zeros(())
+
+        if n_sub >= 2:
+            sub_mat = torch.stack(u_s_list, dim=0)
+            sub_gram = torch.mm(sub_mat, sub_mat.t())
+            sub_off = sub_gram.masked_select(~torch.eye(n_sub, device=ds.device, dtype=torch.bool))
+            loss_gram = loss_gram + F.relu(sub_off.abs() - 0.20).pow(2).mean()
+
+        if update_bank and float(z_t.norm().item()) > 0.25:
+            self.bank.append(z_t.detach().cpu())
+        return loss_dir + 0.50 * loss_rel + 0.50 * loss_gram
 
 
 def locate_visual_spans(input_ids_1d, vision_start_id, vision_end_id, image_token_id):
@@ -1776,6 +2586,27 @@ def _decoder_layers(base_model):
     raise AttributeError("Could not locate decoder layers on Qwen3-VL model")
 
 
+def _text_backbone(base_model):
+    """Locate the Qwen3VLTextModel owner module of `.layers` (where `._deepstack_process` lives)."""
+    root = base_model.get_base_model() if hasattr(base_model, "get_base_model") else base_model
+    candidates = [
+        lambda m: m.model.language_model,
+        lambda m: m.language_model.model,
+        lambda m: m.language_model,
+        lambda m: m.model,
+        lambda m: m,
+    ]
+    for fn in candidates:
+        try:
+            obj = fn(root)
+            layers = getattr(obj, "layers", None)
+            if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+                return obj
+        except AttributeError:
+            continue
+    return None
+
+
 def _embed_tokens(base_model):
     emb = base_model.get_input_embeddings()
     if emb is None:
@@ -1948,6 +2779,10 @@ class FlowRegModule(nn.Module):
         query_readout=False,
         prompt_cross_attn=False,
         saliency_topk=0,
+        deepstack_l0=False,
+        self_context_l0=False,
+        spatial_mass_l0=False,
+        platonic_subspaces=False,
         placeholder_token_id=0,
         init_register_embeds=None,
     ):
@@ -1984,6 +2819,10 @@ class FlowRegModule(nn.Module):
             query_readout=bool(query_readout),
             prompt_cross_attn=bool(prompt_cross_attn),
             saliency_topk=max(0, int(saliency_topk)),
+            deepstack_l0=bool(deepstack_l0),
+            self_context_l0=bool(self_context_l0),
+            spatial_mass_l0=bool(spatial_mass_l0),
+            platonic_subspaces=bool(platonic_subspaces) and (int(num_registers) >= 3),
             placeholder_token_id=int(placeholder_token_id),
         )
         if init_register_embeds is not None:
@@ -2013,6 +2852,10 @@ class FlowRegModule(nn.Module):
                 pos2d=pos2d,
                 prompt_cross_attn=prompt_cross_attn,
                 saliency_topk=saliency_topk,
+                deepstack_l0=deepstack_l0,
+                self_context_l0=self_context_l0,
+                spatial_mass_l0=spatial_mass_l0,
+                platonic_subspaces=platonic_subspaces,
             )
         )
         self.query_readout = (
@@ -2033,7 +2876,7 @@ class FlowRegModule(nn.Module):
     def from_pretrained(cls, directory, map_location="cpu"):
         directory = Path(directory)
         cfg = json.loads((directory / "flowreg_config.json").read_text(encoding="utf-8"))
-        # Backward compatible with v1/v2/v3 checkpoints missing newer flags
+        # Backward compatible with v1/v2/v3/v4 checkpoints missing newer flags
         cfg.setdefault("use_gate", False)
         cfg.setdefault("num_slots", 1)
         cfg.setdefault("use_l0_comparison", False)
@@ -2048,6 +2891,10 @@ class FlowRegModule(nn.Module):
             cfg["prompt_cross_attn"] = bool(cfg.pop("option_cross_attn"))
         cfg.setdefault("prompt_cross_attn", False)
         cfg.setdefault("saliency_topk", 0)
+        cfg.setdefault("deepstack_l0", False)
+        cfg.setdefault("self_context_l0", False)
+        cfg.setdefault("spatial_mass_l0", False)
+        cfg.setdefault("platonic_subspaces", False)
         module = cls(**cfg)
         state = torch.load(directory / "flowreg_weights.pt", map_location=map_location, weights_only=True)
         module.load_state_dict(state, strict=True)
@@ -2365,6 +3212,7 @@ class FlowRegWrapper(nn.Module):
         self.tokenizer = tokenizer
         self.vision_start_id, self.vision_end_id, self.image_token_id = _config_vision_ids(base_model, tokenizer)
         self.layers = _decoder_layers(base_model)
+        self.text_backbone = _text_backbone(base_model)
         self.embed_module = _embed_tokens(base_model)
         layer_idx = self.flowreg.config["layer_idx"]
         if not (0 <= layer_idx < len(self.layers)):
@@ -2441,6 +3289,9 @@ class FlowRegWrapper(nn.Module):
         h_r = torch.stack([hidden[b, s:e, :] for b, (s, e) in enumerate(reg_slices)], dim=0)
         h_vis, vis_roles, vis_mask = _extract_visual_context(hidden, ctx["visual_roles"])
         h_vis_l0 = ctx.get("h_vis_l0")
+        ds_list = ctx.get("_ds_list")
+        h_vis_deepstack = torch.stack(ds_list, dim=1) if ds_list else None
+        ctx["h_vis_deepstack"] = h_vis_deepstack
         span_grids = ctx.get("span_grids")
         q_tokens = q_mask = q_summary = None
         vnet = self.flowreg.velocity_net
@@ -2464,6 +3315,7 @@ class FlowRegWrapper(nn.Module):
                 vis_roles=vis_roles.detach() if vis_roles is not None else None,
                 vis_mask=vis_mask.detach() if vis_mask is not None else None,
                 h_vis_l0=h_vis_l0.detach() if h_vis_l0 is not None else None,
+                h_vis_deepstack=h_vis_deepstack.detach() if h_vis_deepstack is not None else None,
                 span_grids=span_grids,
                 q_tokens=q_tokens.detach() if q_tokens is not None else None,
                 q_mask=q_mask.detach() if q_mask is not None else None,
@@ -2475,6 +3327,7 @@ class FlowRegWrapper(nn.Module):
         mode = ctx.get("mode", self.flowreg.config["mode"])
         gate_tensor = None
         vis_sal = None
+        spatial_pred = None
         if ctx.get("override_registers") is not None:
             ovr = ctx["override_registers"].to(device=hidden.device)
             injected = ovr.to(dtype=hidden.dtype)
@@ -2495,13 +3348,22 @@ class FlowRegWrapper(nn.Module):
             else:
                 t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
                 vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                    h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+                    h_vis,
+                    vis_roles=vis_roles,
+                    h_vis_l0=h_vis_l0,
+                    vis_mask=vis_mask,
+                    span_grids=span_grids,
+                    h_vis_deepstack=h_vis_deepstack,
+                )
+                qry_c, qry_m = vnet._prepare_query_coords(
+                    vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
                 )
                 prompt_enc = vnet.encode_question_tokens(q_tokens)
                 gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
-                delta_tensor = vnet.forward_encoded(
+                delta_tensor, spatial_pred = vnet.forward_encoded(
                     h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor,
                     prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
+                    qry_coords_01=qry_c, qry_valid_mask=qry_m, return_spatial=True,
                 )
                 pred = h_r.float() + delta_tensor
                 if q_readout is not None and q_tokens is not None:
@@ -2514,13 +3376,22 @@ class FlowRegWrapper(nn.Module):
         elif mode == "mse":
             t0 = torch.zeros((hidden.shape[0],), device=hidden.device, dtype=torch.float32)
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+                h_vis,
+                vis_roles=vis_roles,
+                h_vis_l0=h_vis_l0,
+                vis_mask=vis_mask,
+                span_grids=span_grids,
+                h_vis_deepstack=h_vis_deepstack,
+            )
+            qry_c, qry_m = vnet._prepare_query_coords(
+                vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
             )
             prompt_enc = vnet.encode_question_tokens(q_tokens)
             gate_tensor = vnet.compute_gate(vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, q_summary=q_summary)
-            delta_tensor = vnet.forward_encoded(
+            delta_tensor, spatial_pred = vnet.forward_encoded(
                 h_r, t0, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_tensor,
                 prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
+                qry_coords_01=qry_c, qry_valid_mask=qry_m, return_spatial=True,
             )
             pred = h_r.float() + delta_tensor
             if ctx.get("teacher_target") is not None:
@@ -2546,9 +3417,17 @@ class FlowRegWrapper(nn.Module):
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
         elif mode == "flow":
             cfg = self.flowreg.config
-            # Pre-project visual, 2D-geometric L0 residual/saliency, and user-prompt features ONCE per batch
+            # Pre-project visual, DeepStack multi-scale L0 residual/saliency, and user-prompt features ONCE per batch
             vis_enc, vis_sal = vnet.encode_visual_with_saliency(
-                h_vis, vis_roles=vis_roles, h_vis_l0=h_vis_l0, vis_mask=vis_mask, span_grids=span_grids
+                h_vis,
+                vis_roles=vis_roles,
+                h_vis_l0=h_vis_l0,
+                vis_mask=vis_mask,
+                span_grids=span_grids,
+                h_vis_deepstack=h_vis_deepstack,
+            )
+            qry_c, qry_m = vnet._prepare_query_coords(
+                vis_enc, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
             )
             prompt_enc = vnet.encode_question_tokens(q_tokens)
             # 1. Flow Matching loss against self-teacher target (or Null-Equilibrium R_0 on intact normal images)
@@ -2579,6 +3458,7 @@ class FlowRegWrapper(nn.Module):
                 v_pred = vnet.forward_encoded(
                     x_t, t, vis_enc, vis_mask=vis_mask, q_summary=q_summary, gate=gate_fm,
                     prompt_encoded=prompt_enc, prompt_mask=q_mask, vis_saliency=vis_sal,
+                    qry_coords_01=qry_c, qry_valid_mask=qry_m, return_spatial=False,
                 )
                 mse_b = (v_pred - u_target).pow(2).mean(dim=(1, 2)) / scale_b
                 ctx["align_loss"] = mse_b.mean()
@@ -2596,7 +3476,7 @@ class FlowRegWrapper(nn.Module):
                 x_init = h_r.float()
             steps = ctx.get("ode_steps", cfg["ode_steps"])
             solver = ctx.get("solver", cfg["solver"])
-            pred, gate_tensor = vnet.integrate_encoded(
+            pred, gate_tensor, spatial_pred = vnet.integrate_encoded(
                 x_init,
                 vis_enc,
                 vis_roles=vis_roles,
@@ -2608,6 +3488,10 @@ class FlowRegWrapper(nn.Module):
                 steps=steps,
                 solver=solver,
                 return_gate=True,
+                span_grids=span_grids,
+                qry_coords_01=qry_c,
+                qry_valid_mask=qry_m,
+                return_spatial=True,
             )
             # 3. Optional Post-ODE readout + Radial Trust-Ball displacement bound
             if q_readout is not None and q_tokens is not None:
@@ -2622,11 +3506,12 @@ class FlowRegWrapper(nn.Module):
 
         ctx["transport_norm"] = transport_norm
         ctx["delta_tensor"] = delta_tensor
+        ctx["spatial_pred"] = spatial_pred
         ctx["gate_tensor"] = gate_tensor
         ctx["gate_mean"] = float(gate_tensor.detach().mean().item()) if gate_tensor is not None else 1.0
         ctx["vis_saliency"] = vis_sal.detach().float() if torch.is_tensor(vis_sal) else None
         ctx["vis_roles_compact"] = vis_roles.detach() if torch.is_tensor(vis_roles) else None
-        ctx["vis_mask_compact"] = vis_mask.detach() if torch.is_tensor(vis_mask) else None
+        ctx["vis_mask_compact"] = vis_mask.detach() if vis_mask is not None else None
         ctx["captured_reg_before"] = h_r.detach().float()
         ctx["captured_reg_after"] = injected.detach().float()
         if ctx.get("track_prefill_once", False):
@@ -2644,16 +3529,65 @@ class FlowRegWrapper(nn.Module):
         self._active_ctx = ctx
         h_emb = self.embed_module.register_forward_hook(self._embed_hook)
         h_l0 = None
+        has_ops = bool(ctx.get("latent_ops") and any(op is not None for op in ctx["latent_ops"]))
         need_l0 = (
             (self.flowreg.config.get("use_l0_comparison", False) and not ctx.get("capture_last_k"))
-            or bool(ctx.get("latent_ops") and any(op is not None for op in ctx["latent_ops"]))
+            or has_ops
         )
         if need_l0:
             h_l0 = self.layers[0].register_forward_pre_hook(self._l0_pre_hook, with_kwargs=True)
+
+        need_ds = (
+            (self.flowreg.config.get("deepstack_l0", False) and not ctx.get("capture_last_k"))
+            or has_ops
+        )
+        orig_deepstack = None
+        tb = self.text_backbone
+        if need_ds and tb is not None and hasattr(tb, "_deepstack_process"):
+            orig_deepstack = tb._deepstack_process
+
+            def _wrapped_deepstack(hidden_states, visual_pos_masks, visual_embeds):
+                active = self._active_ctx
+                if (
+                    active is None
+                    or active.get("_prefill_done", False)
+                    or hidden_states is None
+                    or hidden_states.shape[1] <= 1
+                    or visual_pos_masks is None
+                    or visual_embeds is None
+                ):
+                    return orig_deepstack(hidden_states, visual_pos_masks, visual_embeds)
+                pos_2d = (
+                    visual_pos_masks.squeeze(-1) if visual_pos_masks.ndim == 3 else visual_pos_masks
+                ).to(device=hidden_states.device, dtype=torch.bool)
+                ds_full = torch.zeros_like(hidden_states)
+                ds_full[pos_2d, :] = visual_embeds.to(device=ds_full.device, dtype=ds_full.dtype)
+                ops_now = active.get("latent_ops")
+                if ops_now and any(op is not None for op in ops_now) and active.get("visual_roles") is not None:
+                    ds_full = apply_latent_patch_perturbation(
+                        ds_full,
+                        active["visual_roles"],
+                        span_grids=active.get("span_grids"),
+                        latent_ops=ops_now,
+                    )
+                    visual_embeds = ds_full[pos_2d, :]
+                if (
+                    self.flowreg.config.get("deepstack_l0", False)
+                    and (not active.get("capture_last_k"))
+                    and active.get("visual_roles") is not None
+                ):
+                    ds_vis, _, _ = _extract_visual_context(ds_full.detach(), active["visual_roles"])
+                    active.setdefault("_ds_list", []).append(ds_vis)
+                return orig_deepstack(hidden_states, visual_pos_masks, visual_embeds)
+
+            tb._deepstack_process = _wrapped_deepstack
+
         h_lay = self.layers[layer_idx].register_forward_hook(self._layer_hook)
         try:
             yield ctx
         finally:
+            if orig_deepstack is not None and tb is not None:
+                tb._deepstack_process = orig_deepstack
             h_emb.remove()
             if h_l0 is not None:
                 h_l0.remove()

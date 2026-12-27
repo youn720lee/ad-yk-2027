@@ -55,7 +55,9 @@ from flowreg_eval_fast import (
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
-     apply_trust_ball_bound,
+    apply_trust_ball_bound,
+    resolve_region_9_index,
+    slice_spatial_prediction,
 )
 from flowreg_oracle_check import TASKS, option_token_ids, select_eval_subset
 from flowreg_train import (
@@ -241,6 +243,46 @@ def compute_box_grounding_score(raw_text, record, task):
     if kind == "box":
         return 0.35
     return 0.0
+
+
+def compute_aperture_grounding_bonus(spatial_pred_g, record, task, is_correct, lambda_aperture=0.0):
+    """Bayes-Symmetric Answer-Gated Internal Spatial-Aperture Bonus (works in BOTH Direct & `<think>` RL).
+
+    - Zero on `OA / OC / DD / DA` and `0.0` whenever `is_correct == False` (zero reward farming).
+    - On intact Normal `AD` (`is_correct == True`): `+lambda_aperture * (1 - focus_gate)` in `[0, lambda_ap]`.
+    - On Defective `AD / DL / DC` (`is_correct == True`): `+lambda_aperture * IoU_or_Region * (0.5 + 0.5 * focus_gate)` in `[0, lambda_ap]`.
+    """
+    w_ap = float(lambda_aperture)
+    if w_ap <= 0.0 or (not bool(is_correct)) or not isinstance(spatial_pred_g, dict) or not isinstance(record, dict):
+        return 0.0
+    if str(task or "") in ("Object Analysis", "Object Classification", "Defect Description", "Defect Analysis"):
+        return 0.0
+    if "focus_gate" in spatial_pred_g and torch.is_tensor(spatial_pred_g["focus_gate"]):
+        fg_val = float(spatial_pred_g["focus_gate"].detach().float().mean().item())
+    elif "anom_logit" in spatial_pred_g and torch.is_tensor(spatial_pred_g["anom_logit"]):
+        fg_val = float(torch.sigmoid(spatial_pred_g["anom_logit"].detach().float()).mean().item())
+    else:
+        return 0.0
+    fg_val = min(1.0, max(0.0, fg_val))
+
+    if not record.get("defective"):
+        return w_ap * (1.0 - fg_val)
+
+    gt_box = record.get("bbox_norm")
+    if isinstance(gt_box, (list, tuple)) and len(gt_box) == 4 and torch.is_tensor(spatial_pred_g.get("box_xyxy")):
+        pred_1000 = [1000.0 * float(v) for v in spatial_pred_g["box_xyxy"].detach().float().view(4).tolist()]
+        scale = 1000.0 if max(abs(float(v)) for v in gt_box) > 1.5 else 1.0
+        gt_1000 = [float(v) * (1000.0 / scale) for v in gt_box]
+        _, shaped = compute_box_iou_1000(pred_1000, gt_1000)
+        return w_ap * shaped * (0.5 + 0.5 * fg_val)
+
+    reg_idx = resolve_region_9_index(location=record.get("location"), bbox_norm=gt_box)
+    if reg_idx is not None and torch.is_tensor(spatial_pred_g.get("grid_logits")):
+        probs_9 = torch.softmax(spatial_pred_g["grid_logits"].detach().float().view(-1), dim=0)
+        if int(reg_idx) < int(probs_9.numel()):
+            p_reg = float(probs_9[int(reg_idx)].item())
+            return w_ap * p_reg * (0.5 + 0.5 * fg_val)
+    return w_ap * fg_val
 
 
 def find_think_decision_token_index(
@@ -431,6 +473,7 @@ def compute_counterfactual_reward(
     lambda_box=0.0,
     null_penalty=0.0,
     quiet_bonus=0.0,
+    aperture_bonus=0.0,
 ):
     """Answer-Gated Spatial-Counterfactual & Null-Calibrated Coupled Reward (zero external SBERT models)."""
     acc = 1.0 if bool(is_correct) else 0.0
@@ -439,7 +482,7 @@ def compute_counterfactual_reward(
         tau = max(1e-4, float(tau_margin))
         gain = float(alpha_cf) * math.tanh((float(margin_transported) - float(margin_null)) / tau)
     coupled_box = (float(lambda_box) * float(box_score)) if (bool(is_correct) and float(lambda_box) > 0.0) else 0.0
-    return acc + coupled_box + float(format_bonus) + gain + float(null_penalty) + float(quiet_bonus)
+    return acc + coupled_box + float(format_bonus) + gain + float(null_penalty) + float(quiet_bonus) + float(aperture_bonus)
 
 
 def standardize_group_advantages(rewards_list, eps=1e-6, flat_tol=1e-5):
@@ -541,12 +584,14 @@ def slice_single_l4_context(l4_ctx_batched, row_idx):
     """Extract a single B=1 Layer-4 context dict from a batched `capture_l4_context` pass."""
     i = int(row_idx)
     span_g = l4_ctx_batched.get("span_grids")
+    ds_b = l4_ctx_batched.get("h_vis_deepstack")
     return dict(
         h_r=l4_ctx_batched["h_r"][i : i + 1],
         h_vis=l4_ctx_batched["h_vis"][i : i + 1],
         vis_roles=l4_ctx_batched["vis_roles"][i : i + 1] if l4_ctx_batched["vis_roles"] is not None else None,
         vis_mask=l4_ctx_batched["vis_mask"][i : i + 1] if l4_ctx_batched["vis_mask"] is not None else None,
         h_vis_l0=l4_ctx_batched["h_vis_l0"][i : i + 1] if l4_ctx_batched["h_vis_l0"] is not None else None,
+        h_vis_deepstack=ds_b[i : i + 1] if ds_b is not None else None,
         span_grids=[span_g[i]] if (span_g is not None and i < len(span_g)) else None,
         q_tokens=l4_ctx_batched["q_tokens"][i : i + 1] if l4_ctx_batched["q_tokens"] is not None else None,
         q_mask=l4_ctx_batched["q_mask"][i : i + 1] if l4_ctx_batched["q_mask"] is not None else None,
@@ -554,7 +599,16 @@ def slice_single_l4_context(l4_ctx_batched, row_idx):
     )
 
 
-def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps):
+def _sample_sde_registers_from_l4(
+    wrapper,
+    l4_ctx,
+    group_size,
+    sde_eta,
+    sde_decay,
+    branch_steps,
+    subspace_eta_mult=None,
+    return_spatial=False,
+):
     """Sample G Trust-Ball-bounded Flow-SDE register trajectories from a B=1 Layer-4 context."""
     cfg = wrapper.flowreg.config
     vnet = wrapper.flowreg.velocity_net
@@ -562,9 +616,10 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
     ode_steps = int(cfg["ode_steps"])
     solver = str(cfg["solver"])
     max_ratio = float(cfg.get("max_transport_ratio", 0.0))
+    eff_sub_mult = subspace_eta_mult if cfg.get("platonic_subspaces", False) else None
 
     h_r0 = l4_ctx["h_r"].expand(int(group_size), -1, -1).contiguous()
-    x_sde, old_flow_logp, sde_traj, _ = vnet.rollout_sde(
+    x_sde, old_flow_logp, sde_traj, _, spatial_g = vnet.rollout_sde(
         h_r0,
         h_vis=l4_ctx["h_vis"],
         vis_roles=l4_ctx["vis_roles"],
@@ -580,6 +635,9 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
         sde_decay=sde_decay,
         branch_steps=branch_steps,
         antithetic=True,
+        h_vis_deepstack=l4_ctx.get("h_vis_deepstack"),
+        subspace_eta_mult=eff_sub_mult,
+        return_spatial=True,
     )
     if q_readout is not None and l4_ctx["q_tokens"] is not None:
         vis_enc_1, _ = vnet.encode_visual_with_saliency(
@@ -588,6 +646,7 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
             h_vis_l0=l4_ctx["h_vis_l0"],
             vis_mask=l4_ctx["vis_mask"],
             span_grids=l4_ctx["span_grids"],
+            h_vis_deepstack=l4_ctx.get("h_vis_deepstack"),
         )
         q_tok_g = l4_ctx["q_tokens"].expand(int(group_size), -1, -1)
         q_msk_g = l4_ctx["q_mask"].expand(int(group_size), -1) if l4_ctx["q_mask"] is not None else None
@@ -598,6 +657,8 @@ def _sample_sde_registers_from_l4(wrapper, l4_ctx, group_size, sde_eta, sde_deca
     r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
     delta_norms_1d = delta_group.pow(2).mean(dim=(1, 2)).sqrt().detach()
     tnorm = float(delta_group.pow(2).mean().sqrt().item())
+    if return_spatial:
+        return r1_group, old_flow_logp, sde_traj, tnorm, delta_norms_1d, spatial_g
     return r1_group, old_flow_logp, sde_traj, tnorm, delta_norms_1d
 
 
@@ -632,6 +693,7 @@ def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_
         q_mask=l4["q_mask"],
         steps=ode_steps,
         solver=solver,
+        h_vis_deepstack=l4.get("h_vis_deepstack"),
     )
     if q_readout is not None and l4["q_tokens"] is not None:
         vis_enc_1, _ = vnet.encode_visual_with_saliency(
@@ -640,6 +702,7 @@ def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_
             h_vis_l0=l4["h_vis_l0"],
             vis_mask=l4["vis_mask"],
             span_grids=l4["span_grids"],
+            h_vis_deepstack=l4.get("h_vis_deepstack"),
         )
         q_tok_m = l4["q_tokens"].expand(m_bsz, -1, -1)
         q_msk_m = l4["q_mask"].expand(m_bsz, -1) if l4["q_mask"] is not None else None
@@ -674,6 +737,8 @@ def rollout_think_groups_batched(
     lambda_quiet=0.0,
     space_letter_ids=None,
     think_ans_weight=0.55,
+    subspace_eta_mult=None,
+    lambda_aperture=0.0,
 ):
     """Batched multi-prompt `<think>` rollout: runs M*G autoregressive sequences in ONE B300 generate() call."""
     if not prepared_think_prompts:
@@ -696,6 +761,8 @@ def rollout_think_groups_batched(
                 is_anchor=bool(p0.get("is_anchor", False)),
                 space_letter_ids=space_letter_ids,
                 think_ans_weight=think_ans_weight,
+                subspace_eta_mult=subspace_eta_mult,
+                lambda_aperture=lambda_aperture,
             )
         ]
 
@@ -737,8 +804,9 @@ def rollout_think_groups_batched(
         m_null = compute_option_gold_margin(null_logits_m[i], valid_ids, gold_id, prior_offsets=p["prior_offsets"])
 
         l4_i = slice_single_l4_context(l4_m, i)
-        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i = _sample_sde_registers_from_l4(
-            wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps
+        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i, sp_i = _sample_sde_registers_from_l4(
+            wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps,
+            subspace_eta_mult=subspace_eta_mult, return_spatial=True,
         )
         per_prompt_meta.append({
             "mcq": mcq,
@@ -755,6 +823,7 @@ def rollout_think_groups_batched(
             "sde_traj": traj_i,
             "tnorm": tnorm_i,
             "delta_norms": dnorms_i,
+            "spatial_pred": sp_i,
             "think_inp_cpu": p["think_inputs"],
         })
         r1_chunks.append(r1_i)
@@ -811,7 +880,7 @@ def rollout_think_groups_batched(
         base_idx = i * g_sz
         mcq = meta["mcq"]
         opts = mcq["options"]
-        rewards, comp_tensors, tok_weight_tensors, correct_flags, fmt_flags, cf_gains, box_scores = [], [], [], [], [], [], []
+        rewards, comp_tensors, tok_weight_tensors, correct_flags, fmt_flags, cf_gains, box_scores, ap_scores = [], [], [], [], [], [], [], []
         gen_tok_count = 0
         for g in range(g_sz):
             flat_idx = base_idx + g
@@ -841,6 +910,13 @@ def rollout_think_groups_batched(
             q_bon = compute_null_quietness_bonus(
                 float(meta["delta_norms"][g].item()), meta["tnorm"], is_def_meta, lambda_quiet=lambda_quiet
             )
+            ap_bon = compute_aperture_grounding_bonus(
+                slice_spatial_prediction(meta.get("spatial_pred"), g),
+                rec_meta,
+                mcq["task"],
+                is_ok,
+                lambda_aperture=lambda_aperture,
+            )
             m_g = compute_option_gold_margin(
                 dir_logits_all[flat_idx], meta["valid_ids"], meta["gold_id"], prior_offsets=meta["prior_offsets"]
             )
@@ -856,12 +932,14 @@ def rollout_think_groups_batched(
                 lambda_box=eff_lbox,
                 null_penalty=null_pen,
                 quiet_bonus=q_bon,
+                aperture_bonus=ap_bon,
             )
             rewards.append(rew)
             correct_flags.append(int(is_ok))
             fmt_flags.append(int(fmt_ok))
             cf_gains.append(m_g - meta["m_null"])
             box_scores.append(b_sc)
+            ap_scores.append(ap_bon)
 
         advantages, is_flat = standardize_group_advantages(rewards)
         results.append({
@@ -882,6 +960,7 @@ def rollout_think_groups_batched(
             "correct_mean": sum(correct_flags) / float(len(correct_flags)),
             "fmt_mean": sum(fmt_flags) / float(len(fmt_flags)),
             "box_mean": sum(box_scores) / float(len(box_scores)),
+            "aperture_mean": sum(ap_scores) / float(len(ap_scores)),
             "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
             "gen_tokens": gen_tok_count,
             "transport_norm": meta["tnorm"],
@@ -904,6 +983,10 @@ def _score_direct_trajectory_group(
     fp_penalty=0.0,
     lambda_quiet=0.0,
     quiet_norm_tol=0.14,
+    spatial_pred=None,
+    record=None,
+    task=None,
+    lambda_aperture=0.0,
 ):
     """Compute zero-variance Rao-Blackwellized Flow rewards + unbiased discrete Token rewards."""
     g_sz = int(logits_g.shape[0])
@@ -923,6 +1006,7 @@ def _score_direct_trajectory_group(
     greedy_flags = []
     p_golds = []
     cf_gains = []
+    ap_bonuses = []
     cand_probs_rows = []
     act_adv_rows = []
     m_opts = len(valid_ids)
@@ -954,19 +1038,30 @@ def _score_direct_trajectory_group(
             if torch.is_tensor(delta_norms)
             else 0.0
         )
+        ap_bonus = (
+            compute_aperture_grounding_bonus(
+                slice_spatial_prediction(spatial_pred, g),
+                record,
+                task,
+                greedy_ok,
+                lambda_aperture=lambda_aperture,
+            )
+            if (spatial_pred is not None and float(lambda_aperture) > 0.0)
+            else 0.0
+        )
         err_flow_pen = -err_w * (1.0 - p_gold) if err_w > 0.0 else 0.0
         err_tok_pen = (-err_w if (err_w > 0.0 and not act_ok) else 0.0)
 
         # Rao-Blackwellized zero-coin-flip reward for continuous Layer-0/4 Flow-SDE velocity update
-        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + err_flow_pen
+        r_flow = (0.5 if greedy_ok else 0.0) + p_gold + cf_bonus + q_bonus + ap_bonus + err_flow_pen
         # Unbiased discrete sample reward for legacy single-action token policy update
-        r_tok = (1.0 if act_ok else 0.0) + cf_bonus + err_tok_pen
+        r_tok = (1.0 if act_ok else 0.0) + cf_bonus + ap_bonus + err_tok_pen
 
         # Exact All-Option Rao-Blackwellized Action Advantages (0 coin-flip dropout on hard wrong prompts!)
         r_mean_g = float((probs_1 * r_opt_vec).sum().item())
         r_var_g = float((probs_1 * (r_opt_vec - r_mean_g).pow(2)).sum().clamp_min(0.0).item())
         r_std_g = math.sqrt(r_var_g)
-        traj_w = max(0.35, min(2.0, 1.0 + cf_bonus + q_bonus))
+        traj_w = max(0.35, min(2.2, 1.0 + cf_bonus + q_bonus + ap_bonus))
         if r_std_g > 1e-6:
             adv_m = (traj_w / float(g_sz)) * ((r_opt_vec - r_mean_g) / max(r_std_g, 0.15))
         else:
@@ -980,6 +1075,7 @@ def _score_direct_trajectory_group(
         greedy_flags.append(int(greedy_ok))
         p_golds.append(p_gold)
         cf_gains.append(m_g - float(m_null))
+        ap_bonuses.append(ap_bonus)
 
     # Hard-Boundary Probability Saturation Gate:
     # CRITICAL Bayes-Symmetry Invariant: `act_adv_t` (Pathwise all-option classification gradient) and `adv_tok`
@@ -1039,6 +1135,7 @@ def _score_direct_trajectory_group(
         "is_flat": bool(flat_flow and flat_tok and flat_pathwise),
         "correct_mean": sum(greedy_flags) / float(max(1, len(greedy_flags))),
         "cf_gain_mean": sum(cf_gains) / float(max(1, len(cf_gains))),
+        "aperture_mean": sum(ap_bonuses) / float(max(1, len(ap_bonuses))),
     }
 
 
@@ -1059,6 +1156,8 @@ def rollout_direct_groups_batched(
     readout_chunk_size=24,
     fp_penalty=0.0,
     lambda_quiet=0.0,
+    subspace_eta_mult=None,
+    lambda_aperture=0.0,
 ):
     """Batched multi-prompt 1-Token Direct Flow-SDE rollout across M*G trajectories on B300."""
     if not prepared_direct_prompts:
@@ -1074,6 +1173,8 @@ def rollout_direct_groups_batched(
                 action_temp=action_temp, record=p0.get("record"),
                 fp_penalty=fp_penalty, lambda_quiet=lambda_quiet,
                 is_anchor=bool(p0.get("is_anchor", False)),
+                subspace_eta_mult=subspace_eta_mult,
+                lambda_aperture=lambda_aperture,
             )
         ]
 
@@ -1105,8 +1206,9 @@ def rollout_direct_groups_batched(
         m_null = compute_option_gold_margin(null_logits_m[i], valid_ids, gold_id, prior_offsets=p["prior_offsets"])
 
         l4_i = slice_single_l4_context(l4_m, i)
-        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i = _sample_sde_registers_from_l4(
-            wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps
+        r1_i, old_lp_i, traj_i, tnorm_i, dnorms_i, sp_i = _sample_sde_registers_from_l4(
+            wrapper, l4_i, g_sz, sde_eta, sde_decay, branch_steps,
+            subspace_eta_mult=subspace_eta_mult, return_spatial=True,
         )
         rec_i = p.get("record")
         is_def_i = (
@@ -1116,6 +1218,7 @@ def rollout_direct_groups_batched(
         )
         per_meta.append({
             "mcq": mcq,
+            "record": rec_i,
             "is_defective": is_def_i,
             "is_anchor": bool(p.get("is_anchor", False)),
             "prior_offsets": p["prior_offsets"],
@@ -1128,6 +1231,7 @@ def rollout_direct_groups_batched(
             "sde_traj": traj_i,
             "tnorm": tnorm_i,
             "delta_norms": dnorms_i,
+            "spatial_pred": sp_i,
             "direct_inp_cpu": p["dir_inputs"],
         })
         r1_chunks.append(r1_i)
@@ -1183,6 +1287,10 @@ def rollout_direct_groups_batched(
             base_tnorm=meta["tnorm"],
             fp_penalty=fp_penalty,
             lambda_quiet=lambda_quiet,
+            spatial_pred=meta.get("spatial_pred"),
+            record=meta.get("record"),
+            task=meta["mcq"]["task"],
+            lambda_aperture=lambda_aperture,
         )
         results.append({
             "kind": "direct",
@@ -1218,6 +1326,8 @@ def rollout_direct_group(
     fp_penalty=0.0,
     lambda_quiet=0.0,
     is_anchor=False,
+    subspace_eta_mult=None,
+    lambda_aperture=0.0,
 ):
     """Roll out 1 Null baseline + G Antithetic Flow-SDE trajectories for a 1-Token Direct VQA prompt."""
     wrapper.flowreg.eval()
@@ -1241,8 +1351,9 @@ def rollout_direct_group(
     m_null = compute_option_gold_margin(null_logits, valid_ids, gold_id, prior_offsets=prior_offsets)
 
     # 2. Vectorized Antithetic Early-Branching Flow-SDE rollout at Layer 4
-    r1_group, old_flow_logp, sde_traj, tnorm, dnorms = _sample_sde_registers_from_l4(
-        wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps
+    r1_group, old_flow_logp, sde_traj, tnorm, dnorms, sp_g = _sample_sde_registers_from_l4(
+        wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps,
+        subspace_eta_mult=subspace_eta_mult, return_spatial=True,
     )
 
     # 3. Batched 1-Token Direct readout across G trajectories
@@ -1274,6 +1385,10 @@ def rollout_direct_group(
         base_tnorm=tnorm,
         fp_penalty=fp_penalty,
         lambda_quiet=lambda_quiet,
+        spatial_pred=sp_g,
+        record=record,
+        task=mcq["task"],
+        lambda_aperture=lambda_aperture,
     )
     return {
         "kind": "direct",
@@ -1317,18 +1432,14 @@ def rollout_think_group(
     is_anchor=False,
     space_letter_ids=None,
     think_ans_weight=0.55,
+    subspace_eta_mult=None,
+    lambda_aperture=0.0,
 ):
     """Roll out G coupled (Flow-SDE register + `<think>` token sequence) trajectories."""
     if space_letter_ids is None and hasattr(processor, "tokenizer"):
         space_letter_ids = resolve_space_option_letter_ids(processor.tokenizer)
     wrapper.flowreg.eval()
     wrapper.base_model.eval()
-    cfg = wrapper.flowreg.config
-    vnet = wrapper.flowreg.velocity_net
-    q_readout = wrapper.flowreg.query_readout
-    ode_steps = int(cfg["ode_steps"])
-    solver = str(cfg["solver"])
-    max_ratio = float(cfg.get("max_transport_ratio", 0.0))
 
     opts = mcq["options"]
     gold_letter = str(mcq["answer"]).strip().upper()
@@ -1349,41 +1460,10 @@ def rollout_think_group(
     l4_ctx = think_ctx["l4_context"]
 
     # 2. Sample G Flow-SDE register trajectories at Layer 4
-    h_r0 = l4_ctx["h_r"].expand(int(group_size), -1, -1).contiguous()
-    x_sde, old_flow_logp, sde_traj, _ = vnet.rollout_sde(
-        h_r0,
-        h_vis=l4_ctx["h_vis"],
-        vis_roles=l4_ctx["vis_roles"],
-        vis_mask=l4_ctx["vis_mask"],
-        q_summary=l4_ctx["q_summary"],
-        h_vis_l0=l4_ctx["h_vis_l0"],
-        span_grids=l4_ctx["span_grids"],
-        q_tokens=l4_ctx["q_tokens"],
-        q_mask=l4_ctx["q_mask"],
-        steps=ode_steps,
-        solver=solver,
-        sde_eta=sde_eta,
-        sde_decay=sde_decay,
-        branch_steps=branch_steps,
-        antithetic=True,
+    r1_group, old_flow_logp, sde_traj, tnorm, delta_norms_1d, sp_g = _sample_sde_registers_from_l4(
+        wrapper, l4_ctx, group_size, sde_eta, sde_decay, branch_steps,
+        subspace_eta_mult=subspace_eta_mult, return_spatial=True,
     )
-    if q_readout is not None and l4_ctx["q_tokens"] is not None:
-        vis_enc_1, _ = vnet.encode_visual_with_saliency(
-            l4_ctx["h_vis"],
-            vis_roles=l4_ctx["vis_roles"],
-            h_vis_l0=l4_ctx["h_vis_l0"],
-            vis_mask=l4_ctx["vis_mask"],
-            span_grids=l4_ctx["span_grids"],
-        )
-        q_tok_g = l4_ctx["q_tokens"].expand(int(group_size), -1, -1)
-        q_msk_g = l4_ctx["q_mask"].expand(int(group_size), -1) if l4_ctx["q_mask"] is not None else None
-        vis_g = vis_enc_1.expand(int(group_size), -1, -1) if vis_enc_1 is not None else None
-        vm_g = l4_ctx["vis_mask"].expand(int(group_size), -1) if l4_ctx["vis_mask"] is not None else None
-        x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
-
-    r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
-    delta_norms_1d = delta_group.pow(2).mean(dim=(1, 2)).sqrt().detach()
-    tnorm = float(delta_group.pow(2).mean().sqrt().item())
 
     # Ground-truth visual-evidence margin gain of the sampled registers (immune to text gaming!)
     dir_batch_g = repeat_single_input(direct_inp_gpu, int(group_size))
@@ -1419,6 +1499,7 @@ def rollout_think_group(
     fmt_flags = []
     cf_gains = []
     box_scores = []
+    ap_scores = []
     gen_tok_count = 0
     for g in range(int(group_size)):
         comp_1d = trim_generated_completion(raw_comps[g], pad_token_id, eos_token_id)
@@ -1446,6 +1527,9 @@ def rollout_think_group(
         q_bon = compute_null_quietness_bonus(
             float(delta_norms_1d[g].item()), tnorm, is_def_rec, lambda_quiet=lambda_quiet
         )
+        ap_bon = compute_aperture_grounding_bonus(
+            slice_spatial_prediction(sp_g, g), record, mcq["task"], is_ok, lambda_aperture=lambda_aperture
+        )
         m_g = compute_option_gold_margin(dir_logits_g[g], valid_ids, gold_id, prior_offsets=prior_offsets)
         eff_lbox = effective_task_box_weight(mcq["task"], lambda_box)
         rew = compute_counterfactual_reward(
@@ -1459,12 +1543,14 @@ def rollout_think_group(
             lambda_box=eff_lbox,
             null_penalty=null_pen,
             quiet_bonus=q_bon,
+            aperture_bonus=ap_bon,
         )
         rewards.append(rew)
         correct_flags.append(int(is_ok))
         fmt_flags.append(int(fmt_ok))
         cf_gains.append(m_g - m_null)
         box_scores.append(b_sc)
+        ap_scores.append(ap_bon)
 
     advantages, is_flat = standardize_group_advantages(rewards)
     return {
@@ -1485,6 +1571,7 @@ def rollout_think_group(
         "correct_mean": sum(correct_flags) / float(len(correct_flags)),
         "fmt_mean": sum(fmt_flags) / float(len(fmt_flags)),
         "box_mean": sum(box_scores) / float(len(box_scores)),
+        "aperture_mean": sum(ap_scores) / float(len(ap_scores)),
         "cf_gain_mean": sum(cf_gains) / float(len(cf_gains)),
         "gen_tokens": gen_tok_count,
         "transport_norm": tnorm,
@@ -1797,6 +1884,7 @@ def update_bilevel_policy(
                 steps=ode_steps,
                 solver=solver,
                 ref_velocity_net=ref_vnet,
+                h_vis_deepstack=l4.get("h_vis_deepstack"),
             )
             if pathwise_flow:
                 # Scale-invariant Riemannian drift anchor: cancels 1/eta_k^2 blowup (5.22x at eta_3=0.07) across C1/C2/C3!
@@ -1814,6 +1902,7 @@ def update_bilevel_policy(
                         h_vis_l0=l4["h_vis_l0"],
                         vis_mask=l4["vis_mask"],
                         span_grids=l4["span_grids"],
+                        h_vis_deepstack=l4.get("h_vis_deepstack"),
                     )
                     qr_live = q_read_live(
                         l4["h_r"],
@@ -1829,6 +1918,7 @@ def update_bilevel_policy(
                             h_vis_l0=l4["h_vis_l0"],
                             vis_mask=l4["vis_mask"],
                             span_grids=l4["span_grids"],
+                            h_vis_deepstack=l4.get("h_vis_deepstack"),
                         )
                         qr_ref = q_read_ref(
                             l4["h_r"],
@@ -1840,8 +1930,19 @@ def update_bilevel_policy(
                     rms_0_sq = l4["h_r"].detach().float().pow(2).mean().clamp_min(1e-8)
                     qr_kl = 0.5 * (qr_live - qr_ref).pow(2).mean() / ((ref_eta_kl ** 2) * rms_0_sq)
                     eff_f_kl = eff_f_kl + qr_kl
-                grp_flow_loss = (beta_flow * eff_f_kl).mean() / n_kl_flow_groups
-                if beta_flow > 0.0:
+                sde_pg_term = eff_f_kl.new_zeros(())
+                if (
+                    cfg.get("platonic_subspaces", False)
+                    and float(getattr(args, "lambda_aperture", 0.0)) > 0.0
+                    and (not grp.get("is_flat", False))
+                    and (not grp.get("is_flat_flow", True))
+                ):
+                    adv_f = grp.get("advantages_flow", grp["advantages"])
+                    ratio_f = torch.exp((new_lp - grp["old_flow_logp"]).clamp(-10.0, 10.0))
+                    surr_f = torch.minimum(ratio_f * adv_f, ratio_f.clamp(1.0 - eps_clip, 1.0 + eps_clip) * adv_f)
+                    sde_pg_term = -0.12 * surr_f.mean()
+                grp_flow_loss = ((beta_flow * eff_f_kl).mean() + sde_pg_term) / n_kl_flow_groups
+                if beta_flow > 0.0 or sde_pg_term.requires_grad:
                     grp_flow_loss.backward()
                 ep_loss_flow += float(grp_flow_loss.detach().item())
                 ep_flow_kl += float(eff_f_kl.detach().mean().item()) / n_kl_flow_groups
@@ -2082,6 +2183,8 @@ def options():
                    help="Symmetric Null-Hypothesis penalty on normal-image false alarms/boxes & defective Box:none collapse")
     p.add_argument("--lambda-quiet", type=float, default=0.0,
                    help="Null-Equilibrium register quietness reward weight on intact normal images")
+    p.add_argument("--lambda-aperture", type=float, default=0.0,
+                   help="Bayes-symmetric answer-gated internal SpatialApertureHead grounding bonus weight (Direct & <think>)")
     p.add_argument("--tau-margin", type=float, default=1.5)
     p.add_argument("--format-bonus", type=float, default=0.15)
     p.add_argument("--prior-tau", type=float, default=0.0,
@@ -2154,6 +2257,7 @@ def options():
         _set_preset("sde_eta", "--sde-eta", 0.16 if is_cascade else 0.11)
         _set_preset("fp_penalty", "--fp-penalty", 0.25)
         _set_preset("lambda_quiet", "--lambda-quiet", 0.0)
+        _set_preset("lambda_aperture", "--lambda-aperture", 0.25)
         _set_preset("intra_cat_ref_prob", "--intra-cat-ref-prob", 0.75)
         _set_preset("null_verify_prob", "--null-verify-prob", 0.0)
         _set_preset("alpha_cf", "--alpha-cf", 0.30)
@@ -2399,6 +2503,7 @@ CASCADE_SCALE_SPECS = (
         "target_weights": {"Object Classification": 1, "Object Analysis": 1, "Anomaly Detection": 1},
         "step_share": 50.0 / 180.0,
         "eta_mult": 1.00,
+        "subspace_eta_mult": (1.00, 0.70, 0.50),
     },
     {
         "name": "C2_spatial",
@@ -2406,6 +2511,7 @@ CASCADE_SCALE_SPECS = (
         "target_weights": {"Defect Localization": 2, "Anomaly Detection": 1},
         "step_share": 50.0 / 180.0,
         "eta_mult": 0.6875,
+        "subspace_eta_mult": (0.50, 1.00, 0.60),
     },
     {
         "name": "C3_morphology",
@@ -2418,6 +2524,7 @@ CASCADE_SCALE_SPECS = (
         },
         "step_share": 80.0 / 180.0,
         "eta_mult": 0.4375,
+        "subspace_eta_mult": (0.50, 0.55, 1.00),
     },
 )
 
@@ -2453,6 +2560,7 @@ def build_cascade_schedule(
                 "end_step": tot,
                 "num_steps": tot,
                 "sde_eta": round(base_eta * float(spec["eta_mult"]), 6),
+                "subspace_eta_mult": tuple(spec["subspace_eta_mult"]),
                 "target_weights": dict(spec["target_weights"]),
                 "anchor_weights": prior_tasks,
                 "replay_ratio": rep if prior_tasks else 0.0,
@@ -2502,6 +2610,7 @@ def build_cascade_schedule(
             "end_step": cur + n_st - 1,
             "num_steps": n_st,
             "sde_eta": round(base_eta * float(sp["eta_mult"]), 6),
+            "subspace_eta_mult": tuple(sp["subspace_eta_mult"]),
             "target_weights": dict(sp["target_weights"]),
             "anchor_weights": anchor_w,
             "replay_ratio": rep if anchor_w else 0.0,
@@ -3260,7 +3369,7 @@ def run(args):
         )
         print(f"  Cascade: {casc_desc} | dual_anchor_alpha={args.cascade_chain_alpha:.2f}", flush=True)
     print(
-        f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, fp_pen={args.fp_penalty}, "
+        f"  Reward : Null-Calibrated Box-Counterfactual (box_w={args.lambda_box}, ap_w={args.lambda_aperture}, fp_pen={args.fp_penalty}, "
         f"quiet_w={args.lambda_quiet}, ref_jit={args.intra_cat_ref_prob:.2f}, null_p={args.null_verify_prob:.2f}, alpha_cf={args.alpha_cf}) | "
         f"KL(flow={args.beta_flow}, tok={args.beta_tok}) | train_imgs={len(train_rows):,} (unseen={len(unseen_rows):,}) | lat_log={args.latent_logical_prob:.2f}",
         flush=True,
@@ -3419,6 +3528,7 @@ def run(args):
             t_step = time.monotonic()
             cur_stage = _stage_for_step(step)
             active_sde_eta = float(cur_stage["sde_eta"]) if cur_stage is not None else float(args.sde_eta)
+            active_sub_mult = cur_stage.get("subspace_eta_mult") if cur_stage is not None else None
             n_dir = int(args.direct_prompts_per_step)
             n_th = int(args.think_prompts_per_step)
             target_total = n_dir + n_th
@@ -3470,6 +3580,8 @@ def run(args):
                     action_temp=args.action_temp,
                     fp_penalty=args.fp_penalty,
                     lambda_quiet=args.lambda_quiet,
+                    subspace_eta_mult=active_sub_mult,
+                    lambda_aperture=args.lambda_aperture,
                 )
                 for ro in dir_ros:
                     rollouts.append(ro)
@@ -3498,6 +3610,8 @@ def run(args):
                     lambda_quiet=args.lambda_quiet,
                     space_letter_ids=space_letter_ids,
                     think_ans_weight=args.think_ans_weight,
+                    subspace_eta_mult=active_sub_mult,
+                    lambda_aperture=args.lambda_aperture,
                 )
                 for ro in th_ros:
                     rollouts.append(ro)
@@ -3560,6 +3674,8 @@ def run(args):
                         action_temp=args.action_temp,
                         fp_penalty=args.fp_penalty,
                         lambda_quiet=args.lambda_quiet,
+                        subspace_eta_mult=active_sub_mult,
+                        lambda_aperture=args.lambda_aperture,
                     )
                     for ro_ex in ex_ros:
                         rollouts.append(ro_ex)
@@ -3587,6 +3703,8 @@ def run(args):
                         lambda_quiet=args.lambda_quiet,
                         space_letter_ids=space_letter_ids,
                         think_ans_weight=args.think_ans_weight,
+                        subspace_eta_mult=active_sub_mult,
+                        lambda_aperture=args.lambda_aperture,
                     )
                     for ro_ex_th in ex_th_ros:
                         rollouts.append(ro_ex_th)
@@ -3612,6 +3730,8 @@ def run(args):
 
             all_rews = [rw for ro in rollouts for rw in ro["rewards"]]
             cf_gains = [ro["cf_gain_mean"] for ro in rollouts]
+            ap_means = [ro.get("aperture_mean", 0.0) for ro in rollouts]
+            ap_rate = sum(ap_means) / max(1, len(ap_means))
             tnorms = [ro["transport_norm"] for ro in rollouts]
             th_rolls = [ro for ro in rollouts if ro["kind"] == "think"]
             fmt_rate = (sum(ro["fmt_mean"] for ro in th_rolls) / len(th_rolls)) if th_rolls else 1.0
@@ -3626,6 +3746,7 @@ def run(args):
                 reward_mean=sum(all_rews) / max(1, len(all_rews)),
                 cf_gain=sum(cf_gains) / max(1, len(cf_gains)),
                 box_score=box_rate,
+                aperture_bonus=ap_rate,
                 fmt_rate=fmt_rate,
                 active_groups=int(upd.get("active_groups", 0)),
                 total_groups=len(rollouts),
@@ -3664,9 +3785,10 @@ def run(args):
                     for sh, full in short_map if win_acc.get(full)
                 )
                 st_tag = f"[{cur_stage['label'].split(':')[0]} eta={active_sde_eta:.3f}] " if cur_stage is not None else ""
+                ap_tag = f", ap={ap_rate:.2f}" if float(getattr(args, "lambda_aperture", 0.0)) > 0.0 else ""
                 msg = (
                     f"[GRPO {step:3d}/{args.steps}] {st_tag}rew={log_row['reward_mean']:.3f} "
-                    f"(cf={log_row['cf_gain']:+.2f}, box={box_rate:.2f}, fmt={100.0 * fmt_rate:3.0f}%, "
+                    f"(cf={log_row['cf_gain']:+.2f}, box={box_rate:.2f}{ap_tag}, fmt={100.0 * fmt_rate:3.0f}%, "
                     f"act={log_row['active_groups']}/{log_row['total_groups']}) | "
                     f"fkl={log_row['flow_kl']:.4f} tkl={log_row['tok_kl']:.4f} | "
                     f"rl {acc_str} | norm={log_row['transport_norm']:.3f} | "

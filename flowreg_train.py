@@ -53,6 +53,7 @@ from flowreg_eval_fast import (
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
+    PlatonicAlignmentBank,
     RegisterDispersionBank,
     SOLVERS,
     SOURCES,
@@ -60,9 +61,11 @@ from flowreg_model import (
     build_teacher_inputs,
     compute_effective_rank,
     compute_slot_orthogonality_loss,
+    compute_spatial_aperture_loss,
     concise_summary,
     default_placeholder_token_id,
     get_text_hidden_size,
+    slice_spatial_prediction,
 )
 from flowreg_oracle_check import (
     TASKS,
@@ -1015,6 +1018,8 @@ def format_step_line(step, total_steps, epoch, total_epochs, log_row, task_acc, 
     acc_str = " ".join(parts)
     anti_str = (
         f"kl={log_row.get('kl_loss', 0.0):.3f}"
+        + (f", plat={log_row['plat_loss']:.3f}" if log_row.get("plat_loss", 0.0) > 0 else "")
+        + (f", spat={log_row['spat_loss']:.3f}" if log_row.get("spat_loss", 0.0) > 0 else "")
         + (f", pkl={log_row['prior_kl_loss']:.3f}" if log_row.get("prior_kl_loss", 0.0) > 0 else "")
         + (f", anti={log_row['anti_loss']:.3f}" if log_row.get("anti_loss", 0.0) > 0 else "")
         + f" | erank={log_row.get('erank', 0.0):.1f}"
@@ -1111,9 +1116,23 @@ def options():
                         help="Bridge source noise scale (0.35 prevents x_t shortcut attenuation under NullEqFM)")
     parser.add_argument("--teacher-mode", choices=("register_aligned", "visual_semantic", "visual_only"), default="visual_semantic")
     parser.add_argument("--grounded-flow", action="store_true", default=False,
-                        help="Unified 3-Pillar FlowReg preset: 2D Fourier pos + Unit-Z BiSNR+MassL0 + Full-Rank Multi-Scale Teacher + Paired Counterfactual Twins + Pre-Verdict Box-Grounded <think>")
+                        help="Unified 4-Pillar Platonic Spatial-Zoom FlowReg preset: DeepStack Multi-Scale L0 + Self-Context & Spatial-Mass + Mid-ODE SpatialApertureHead + Platonic 3-Subspace Alignment")
+    parser.add_argument("--platonic-flow", action="store_true", default=False,
+                        help="Explicit alias for the 4-Pillar Platonic Multi-Scale Spatial-Zoom FlowReg preset")
 
     # Universal task-agnostic & class-agnostic FlowReg architecture switches
+    parser.add_argument("--deepstack-l0", dest="deepstack_l0", action="store_true", default=False,
+                        help="Capture Qwen3-VL ViT DeepStack multi-scale visual features and fuse into L0 comparison & fine stream")
+    parser.add_argument("--no-deepstack-l0", dest="deepstack_l0", action="store_false")
+    parser.add_argument("--self-context-l0", dest="self_context_l0", action="store_true", default=False,
+                        help="Radius-excluded intra-query local self-contextual innovation (cancels cross-SKU brand clashes)")
+    parser.add_argument("--no-self-context-l0", dest="self_context_l0", action="store_false")
+    parser.add_argument("--spatial-mass-l0", dest="spatial_mass_l0", action="store_true", default=False,
+                        help="Bidirectional 2D optimal-transport centroid shift inside MassL0 (detects zero-count part swaps)")
+    parser.add_argument("--no-spatial-mass-l0", dest="spatial_mass_l0", action="store_false")
+    parser.add_argument("--platonic-subspaces", dest="platonic_subspaces", action="store_true", default=False,
+                        help="Partition K registers into (R_eq, R_sp, R_mo) with mid-depth SpatialApertureHead progressive zoom")
+    parser.add_argument("--no-platonic-subspaces", dest="platonic_subspaces", action="store_false")
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
     parser.add_argument("--robust-snr-l0", dest="robust_snr_l0", action="store_true", default=True,
@@ -1205,6 +1224,10 @@ def options():
     parser.add_argument("--lambda-ortho", type=float, default=0.0)
     parser.add_argument("--lambda-disp", type=float, default=0.0)
     parser.add_argument("--disp-margin", type=float, default=0.25)
+    parser.add_argument("--lambda-platonic", type=float, default=0.0,
+                        help="Platonic 3-Subspace Directional + Relational Neighborhood KL + Token Gram Matching loss weight")
+    parser.add_argument("--lambda-spatial", type=float, default=0.0,
+                        help="Mid-ODE SpatialApertureHead supervision weight (Presence BCE + Box L1/GIoU + 3x3 Region CE)")
     parser.add_argument("--preserve-prob", type=float, default=0.0,
                         help="Legacy v2 open-ended KL pass (0.0)")
 
@@ -1266,6 +1289,12 @@ def options():
         args.lambda_null = 0.0
         args.lambda_ortho = 0.0
         args.lambda_disp = 0.0
+        args.deepstack_l0 = False
+        args.self_context_l0 = False
+        args.spatial_mass_l0 = False
+        args.platonic_subspaces = False
+        args.lambda_platonic = 0.0
+        args.lambda_spatial = 0.0
         args.preserve_prob = 0.0
     elif args.v2_compat:
         args.noise_sigma = 0.05
@@ -1297,6 +1326,12 @@ def options():
         args.lambda_null = 0.15
         args.lambda_ortho = 0.25
         args.lambda_disp = 0.25
+        args.deepstack_l0 = False
+        args.self_context_l0 = False
+        args.spatial_mass_l0 = False
+        args.platonic_subspaces = False
+        args.lambda_platonic = 0.0
+        args.lambda_spatial = 0.0
         args.preserve_prob = 0.5
     elif args.v3_compat:
         args.noise_sigma = 0.05
@@ -1327,15 +1362,34 @@ def options():
         args.focal_gamma = 0.0
         args.lambda_prior_kl = 0.0
         args.lambda_kl = 0.35
-    elif args.grounded_flow:
-        # Confound-Free Unified 3-Pillar FlowReg:
-        # Random-Ref-Invariant 2D BiSNR + Ungated Global MassL0 + Stationary Register-Aligned Teacher + Paired Twins + Pre-Verdict <think>
+        args.deepstack_l0 = False
+        args.self_context_l0 = False
+        args.spatial_mass_l0 = False
+        args.platonic_subspaces = False
+        args.lambda_platonic = 0.0
+        args.lambda_spatial = 0.0
+    elif args.grounded_flow or args.platonic_flow:
+        # Confound-Free Unified 4-Pillar Platonic Multi-Scale Spatial-Zoom FlowReg:
+        # DeepStack Multi-Scale L0 + Self-Context & Spatial-Mass + Mid-ODE SpatialApertureHead + Platonic 3-Subspace Alignment
         explicit_cli = {tok.split("=")[0] for tok in sys.argv[1:] if tok.startswith("--")}
+        args.grounded_flow = True
         args.use_l0_comparison = True
         args.robust_snr_l0 = True
         args.bidirectional_l0 = True
         args.mass_l0 = True
         args.pos2d = True
+        if "--no-deepstack-l0" not in explicit_cli:
+            args.deepstack_l0 = True
+        if "--no-self-context-l0" not in explicit_cli:
+            args.self_context_l0 = True
+        if "--no-spatial-mass-l0" not in explicit_cli:
+            args.spatial_mass_l0 = True
+        if "--no-platonic-subspaces" not in explicit_cli:
+            args.platonic_subspaces = True
+        if "--lambda-platonic" not in explicit_cli:
+            args.lambda_platonic = 0.30
+        if "--lambda-spatial" not in explicit_cli:
+            args.lambda_spatial = 0.35
         if "--saliency-topk" not in explicit_cli:
             args.saliency_topk = 0
         if "--teacher-mode" not in explicit_cli:
@@ -1383,6 +1437,8 @@ def options():
             tag += "-GThink"
             if args.mass_l0 and not args.bidirectional_l0:
                 tag += "-MassL0"
+        if getattr(args, "platonic_subspaces", False) or getattr(args, "deepstack_l0", False):
+            tag += "-PlatZoom"
         if args.null_eq_flow:
             tag += "-NullFM"
         if abs(args.noise_sigma - 0.05) > 1e-6:
@@ -1824,6 +1880,7 @@ def backward_micro_batch(
     ad_norm_weight=1.0,
     teacher_cache=None,
     adaptive_state=None,
+    platonic_bank=None,
 ):
     """High-throughput batched Multi-Image / Multi-QA forward+backward with Stratified Flow Matching."""
     if adaptive_state is None:
@@ -1882,6 +1939,7 @@ def backward_micro_batch(
         for i, q_it in enumerate(rec_qas):
             item = dict(q_it)
             item["teacher_x1"] = x1 if (w_vals[i] > 0.0 and not is_null_eq) else None
+            item["teacher_x1_ref"] = x1 if (i == 0 and not is_null_eq) else None
             item["teacher_is_null"] = bool(is_null_eq and w_vals[i] > 0.0)
             item["teacher_w"] = float(w_vals[i])
             item["teacher_t"] = float(t_vals[i])
@@ -1892,6 +1950,9 @@ def backward_micro_batch(
     qa_weight_sum = 0.0
     align_loss_img_sum = 0.0
     anti_loss_img_sum = 0.0
+    plat_loss_img_sum = 0.0
+    spat_loss_img_sum = 0.0
+    ds_hits_sum = 0
     kl_loss_sum = 0.0
     kl_count = 0
     prior_kl_loss_sum = 0.0
@@ -1904,6 +1965,7 @@ def backward_micro_batch(
 
     def _exec_subbatch(sub_items):
         nonlocal qa_loss_w_sum, qa_weight_sum, align_loss_img_sum, anti_loss_img_sum
+        nonlocal plat_loss_img_sum, spat_loss_img_sum, ds_hits_sum
         nonlocal kl_loss_sum, kl_count, prior_kl_loss_sum, prior_kl_count, t_norm_img_sum
 
         if not sub_items:
@@ -1968,8 +2030,11 @@ def backward_micro_batch(
             for it in sub_items
         ]
         grad_backup = None
+        plat_bank_backup = None
         if len(sub_items) > 1:
             grad_backup = [p.grad.detach().clone() if p.grad is not None else None for p in trainable_params]
+            if platonic_bank is not None:
+                plat_bank_backup = list(platonic_bank.bank)
 
         out = ctx = oa_gpu = base_oa_logits = prior_gpu = base_prior_logits = curr_prior_logits = None
         sub_loss = delta_all = gate_all = None
@@ -2021,6 +2086,9 @@ def backward_micro_batch(
             local_qa_weight = 0.0
             local_align = 0.0
             local_anti = 0.0
+            local_plat = 0.0
+            local_spat = 0.0
+            local_ds_hits = 1 if (ctx.get("h_vis_deepstack") is not None) else 0
             local_kl_sum = 0.0
             local_kl_cnt = 0
             local_prior_kl_sum = 0.0
@@ -2032,6 +2100,10 @@ def backward_micro_batch(
 
             delta_all = ctx.get("delta_tensor")
             gate_all = ctx.get("gate_tensor")
+            spatial_all = ctx.get("spatial_pred")
+            h_r0_all = ctx.get("captured_reg_before")
+            lam_plat = float(getattr(args, "lambda_platonic", 0.0))
+            lam_spat = float(getattr(args, "lambda_spatial", 0.0))
 
             for b, it in enumerate(sub_items):
                 task = it["task"]
@@ -2126,9 +2198,27 @@ def backward_micro_batch(
                     delta_b = delta_all[b : b + 1] if delta_all is not None else None
                     if delta_b is not None:
                         local_tnorm_sum += float(delta_b.detach().pow(2).mean().sqrt().item())
+                    if lam_spat > 0.0 and spatial_all is not None:
+                        sp_b = slice_spatial_prediction(spatial_all, b)
+                        spat_l = compute_spatial_aperture_loss(sp_b, it["record"])
+                        if spat_l is not None:
+                            w_spat = lam_spat * spat_l
+                            local_spat += float(w_spat.detach().item())
+                            sub_loss = sub_loss + w_spat / float(args.grad_accum)
                     if is_def and delta_b is not None:
                         local_gdefs.append(gate_b_val)
                         local_eranks.append(compute_effective_rank(delta_b))
+                        if (
+                            lam_plat > 0.0
+                            and platonic_bank is not None
+                            and it.get("teacher_x1_ref") is not None
+                            and h_r0_all is not None
+                        ):
+                            delta_star_b = it["teacher_x1_ref"] - h_r0_all[b : b + 1]
+                            plat_l = platonic_bank.loss_and_update(delta_b, delta_star_b)
+                            w_plat = lam_plat * plat_l
+                            local_plat += float(w_plat.detach().item())
+                            sub_loss = sub_loss + w_plat / float(args.grad_accum)
                         anti_term = delta_b.new_zeros(())
                         if args.lambda_ortho > 0.0 and num_slots > 1:
                             ortho_l, scos = compute_slot_orthogonality_loss(delta_b, num_slots=num_slots)
@@ -2161,6 +2251,9 @@ def backward_micro_batch(
             if grad_backup is not None:
                 for p, g_prev in zip(trainable_params, grad_backup):
                     p.grad = g_prev
+            if platonic_bank is not None and plat_bank_backup is not None:
+                from collections import deque
+                platonic_bank.bank = deque(plat_bank_backup, maxlen=platonic_bank.max_size)
 
         # IMPORTANT: recurse OUTSIDE `except` so Python clears exc.__traceback__ frames holding
         # multi-GB intermediate layer activations before allocating the split sub-batches!
@@ -2189,6 +2282,9 @@ def backward_micro_batch(
         qa_weight_sum += local_qa_weight
         align_loss_img_sum += local_align
         anti_loss_img_sum += local_anti
+        plat_loss_img_sum += local_plat
+        spat_loss_img_sum += local_spat
+        ds_hits_sum += local_ds_hits
         kl_loss_sum += local_kl_sum
         kl_count += local_kl_cnt
         prior_kl_loss_sum += local_prior_kl_sum
@@ -2230,12 +2326,16 @@ def backward_micro_batch(
     mean_prior_kl = prior_kl_loss_sum / max(1, prior_kl_count)
     lam_prior_val = float(getattr(args, "lambda_prior_kl", 0.0))
     mean_anti = anti_loss_img_sum / max(1, n_images)
+    mean_plat = plat_loss_img_sum / max(1, n_images)
+    mean_spat = spat_loss_img_sum / max(1, n_images)
     total_per_img = (
         mean_qa
         + args.lambda_align * mean_align
         + args.lambda_kl * mean_kl
         + lam_prior_val * mean_prior_kl
         + mean_anti
+        + mean_plat
+        + mean_spat
     )
     return dict(
         n_images=n_images,
@@ -2245,6 +2345,9 @@ def backward_micro_batch(
         kl_loss_sum=mean_kl * n_images,
         prior_kl_loss_sum=mean_prior_kl * n_images,
         anti_loss_sum=anti_loss_img_sum,
+        plat_loss_sum=plat_loss_img_sum,
+        spat_loss_sum=spat_loss_img_sum,
+        ds_hits=ds_hits_sum,
         transport_norm_sum=t_norm_img_sum,
         eranks=eranks,
         slot_coss=slot_coss,
@@ -2522,6 +2625,10 @@ def run(args):
             query_readout=args.query_readout,
             prompt_cross_attn=args.prompt_cross_attn,
             saliency_topk=args.saliency_topk,
+            deepstack_l0=args.deepstack_l0,
+            self_context_l0=args.self_context_l0,
+            spatial_mass_l0=args.spatial_mass_l0,
+            platonic_subspaces=args.platonic_subspaces,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -2556,6 +2663,11 @@ def run(args):
     )
     warmup_steps = int(round(total_steps * args.warmup_ratio))
     dispersion_bank = RegisterDispersionBank(max_size=48, margin=args.disp_margin) if args.lambda_disp > 0.0 else None
+    platonic_bank = (
+        PlatonicAlignmentBank(max_size=256)
+        if float(getattr(args, "lambda_platonic", 0.0)) > 0.0
+        else None
+    )
 
     step = 0
     start_epoch = 0
@@ -2608,8 +2720,8 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (topk={args.saliency_topk}, q_read={args.query_readout}) | "
-        f"L0_CrossAttn={args.use_l0_comparison} (snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
+        f"L0_CrossAttn={args.use_l0_comparison} (ds={args.deepstack_l0}, self={args.self_context_l0}, sp_mass={args.spatial_mass_l0}, snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
         f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
         f"ref_jit={getattr(args, 'intra_cat_ref_prob', 0.0):.2f} | lat_logical={args.latent_logical_prob:.2f} | "
         f"think={args.think_prob:.2f} (grounded={args.grounded_think}) | ODE={args.ode_steps} ({args.solver}, {args.flow_source})",
@@ -2618,7 +2730,7 @@ def run(args):
     print(
         f"  Losses : LA_tau={args.logit_adjust_tau} (alpha={args.logit_adjust_alpha}, phrases={len(args._option_stats['appear']) if args._option_stats else 0:,}) | "
         f"uniform_tasks={args.uniform_loss} | vis_kl={args.lambda_kl} (univ={args.universal_kl}) | "
-        f"align={args.lambda_align} | prior_kl={args.lambda_prior_kl}",
+        f"align={args.lambda_align} | plat={args.lambda_platonic} | spat={args.lambda_spatial} | prior_kl={args.lambda_prior_kl}",
         flush=True,
     )
     print(
@@ -2807,6 +2919,7 @@ def run(args):
                     ad_norm_weight=ad_norm_weight,
                     teacher_cache=teacher_cache,
                     adaptive_state=adaptive_micro_state,
+                    platonic_bank=platonic_bank,
                 )
 
                 last_cursor = int(micro_recs[-1]["cursor"])
@@ -2817,6 +2930,9 @@ def run(args):
                 accum_stats["kl_loss"] += st["kl_loss_sum"]
                 accum_stats["prior_kl_loss"] += st.get("prior_kl_loss_sum", 0.0)
                 accum_stats["anti_loss"] += st["anti_loss_sum"]
+                accum_stats["plat_loss"] += st.get("plat_loss_sum", 0.0)
+                accum_stats["spat_loss"] += st.get("spat_loss_sum", 0.0)
+                accum_counts["ds_hits"] += int(st.get("ds_hits", 0))
                 accum_stats["transport_norm"] += st["transport_norm_sum"]
                 for v_er in st["eranks"]:
                     if v_er > 0.0:
@@ -2863,6 +2979,9 @@ def run(args):
                         kl_loss=accum_stats["kl_loss"] / accum_count,
                         prior_kl_loss=accum_stats["prior_kl_loss"] / accum_count,
                         anti_loss=accum_stats["anti_loss"] / accum_count,
+                        plat_loss=accum_stats["plat_loss"] / accum_count,
+                        spat_loss=accum_stats["spat_loss"] / accum_count,
+                        ds_hits=int(accum_counts["ds_hits"]),
                         transport_norm=accum_stats["transport_norm"] / accum_count,
                         erank=accum_stats["erank"] / max(1, accum_counts["erank"]),
                         slot_cos=accum_stats["slot_cos"] / max(1, accum_counts["slot_cos"]),
