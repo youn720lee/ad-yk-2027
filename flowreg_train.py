@@ -1782,8 +1782,8 @@ def evaluate_thinking_validation(
     desc="Val-Think",
     workers=4,
     allow_prefix_cache=True,
-    think_batch_images=8,
-    max_batch_tokens=98304,
+    think_batch_images=4,
+    max_batch_tokens=32768,
 ):
     """Batched autoregressive <think>...</think>\\nAnswer: X evaluation on stratified 7-task Val subset."""
     wrapper.flowreg.eval()
@@ -3093,8 +3093,21 @@ def main():
     args = options()
     import fcntl
     args.out.mkdir(parents=True, exist_ok=True)
-    with (args.out / "train.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_path = args.out / "train.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lock.seek(0)
+            holder = lock.read().strip() or "unknown process"
+            raise RuntimeError(
+                f"Output directory lock is currently held ({lock_path} -> {holder}). "
+                f"Check `ps -ef | grep flowreg_train.py` and terminate any hung process before retrying."
+            ) from exc
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f"pid={os.getpid()}\n")
+        lock.flush()
         run(args)
 
 

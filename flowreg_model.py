@@ -174,8 +174,14 @@ class AdaLNFlowBlock(nn.Module):
                 attn_mask = key_mask
             else:
                 raise ValueError(f"Unsupported key_mask ndim={key_mask.ndim}")
-            if torch.is_floating_point(attn_mask) and attn_mask.dtype != q.dtype:
-                attn_mask = attn_mask.to(dtype=q.dtype)
+            if torch.is_floating_point(attn_mask):
+                # Pure cuBLAS GEMM path for [B, H, K=24, V] float additive zoom bias:
+                # avoids Blackwell SM100/SM103 CUTLASS FMHA float32 non-aligned masked kernel hangs.
+                scale = 1.0 / math.sqrt(float(self.head_dim))
+                scores = torch.matmul(q, k.transpose(-2, -1)) * scale + attn_mask.to(dtype=q.dtype)
+                probs = torch.softmax(scores, dim=-1)
+                out = torch.matmul(probs, v)
+                return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
 
@@ -602,18 +608,17 @@ class CrossImageComparisonBlock(nn.Module):
         d2 = (pq[:, None, :] - pq[None, :, :]).pow(2).sum(dim=-1)
         r2_excl = (8.5 / float(max(nq, 12))) if nq >= 16 else 1e-6
         valid_nb = d2 > r2_excl
-        if not bool(valid_nb.any(dim=-1).all().item()):
-            valid_nb = ~torch.eye(nq, device=device, dtype=torch.bool)
-        qs = self.self_q_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-        ks = self.self_k_proj(hq).view(1, nq, self.num_heads, self.head_dim).transpose(1, 2)
-        vs = vq_2d.view(1, nq, self.num_heads, self.app_head_dim).transpose(1, 2)
-        hollow_bias = torch.where(
-            valid_nb[None, None, :, :],
-            qs.new_zeros((1, 1, nq, nq)),
-            qs.new_full((1, 1, nq, nq), float("-inf")),
-        )
-        matched_self = F.scaled_dot_product_attention(qs, ks, vs, attn_mask=hollow_bias)
-        matched_self = matched_self.transpose(1, 2).contiguous().view(nq, self.app_dim)
+        non_diag = ~torch.eye(nq, device=device, dtype=torch.bool)
+        valid_nb = torch.where(valid_nb.any(dim=-1, keepdim=True), valid_nb, non_diag)
+        qs = self.self_q_proj(hq).view(nq, self.num_heads, self.head_dim).transpose(0, 1)  # [H, N_q, d]
+        ks = self.self_k_proj(hq).view(nq, self.num_heads, self.head_dim).transpose(0, 1)  # [H, N_q, d]
+        vs = vq_2d.view(nq, self.num_heads, self.app_head_dim).transpose(0, 1)  # [H, N_q, d_v]
+        # Pure cuBLAS GEMM + finite -1e9 mask (zero host sync, zero SM103 float32 masked FMHA kernel hang)
+        scale_s = 1.0 / math.sqrt(float(self.head_dim))
+        logits_s = torch.matmul(qs, ks.transpose(-2, -1)) * scale_s
+        logits_s = logits_s.masked_fill(~valid_nb.unsqueeze(0), -1.0e9)
+        attn_s = torch.softmax(logits_s, dim=-1)
+        matched_self = torch.matmul(attn_s, vs).transpose(0, 1).contiguous().view(nq, self.app_dim)
         raw_self = vq_2d - matched_self
         diff_self = raw_self - raw_self.mean(dim=0, keepdim=True)
         if self.robust_snr:
@@ -1027,7 +1032,7 @@ class SpatialApertureHead(nn.Module):
         )
         has_any = mask_bool.any(dim=-1, keepdim=True)
         safe_bool = torch.where(has_any, mask_bool, torch.ones_like(mask_bool))
-        return torch.where(safe_bool, bias_3d, torch.full_like(bias_3d, float("-inf")))
+        return torch.where(safe_bool, bias_3d, torch.full_like(bias_3d, -1.0e9))
 
 
 class RegisterVelocityNet(nn.Module):
@@ -3557,26 +3562,46 @@ class FlowRegWrapper(nn.Module):
                     or visual_embeds is None
                 ):
                     return orig_deepstack(hidden_states, visual_pos_masks, visual_embeds)
+                ops_now = active.get("latent_ops")
+                has_ops_now = bool(ops_now and any(op is not None for op in ops_now))
+                roles_now = active.get("visual_roles")
+                want_ds_capture = (
+                    self.flowreg.config.get("deepstack_l0", False)
+                    and (not active.get("capture_last_k"))
+                    and (roles_now is not None)
+                )
+                if (not has_ops_now) and want_ds_capture:
+                    vis_counts = active.get("_vis_counts")
+                    if vis_counts is None:
+                        vis_counts = [int(c) for c in (roles_now > 0).sum(dim=1).tolist()]
+                        active["_vis_counts"] = vis_counts
+                    if sum(vis_counts) == int(visual_embeds.shape[0]):
+                        ve_det = visual_embeds.detach()
+                        max_v_ds = max(vis_counts) if vis_counts else 0
+                        ds_vis = ve_det.new_zeros((int(hidden_states.shape[0]), max_v_ds, int(ve_det.shape[-1])))
+                        off_v = 0
+                        for b_ds, n_v in enumerate(vis_counts):
+                            if n_v > 0:
+                                ds_vis[b_ds, :n_v] = ve_det[off_v : off_v + n_v]
+                                off_v += n_v
+                        active.setdefault("_ds_list", []).append(ds_vis)
+                        return orig_deepstack(hidden_states, visual_pos_masks, visual_embeds)
+
                 pos_2d = (
                     visual_pos_masks.squeeze(-1) if visual_pos_masks.ndim == 3 else visual_pos_masks
                 ).to(device=hidden_states.device, dtype=torch.bool)
                 ds_full = torch.zeros_like(hidden_states)
                 ds_full[pos_2d, :] = visual_embeds.to(device=ds_full.device, dtype=ds_full.dtype)
-                ops_now = active.get("latent_ops")
-                if ops_now and any(op is not None for op in ops_now) and active.get("visual_roles") is not None:
+                if has_ops_now and roles_now is not None:
                     ds_full = apply_latent_patch_perturbation(
                         ds_full,
-                        active["visual_roles"],
+                        roles_now,
                         span_grids=active.get("span_grids"),
                         latent_ops=ops_now,
                     )
                     visual_embeds = ds_full[pos_2d, :]
-                if (
-                    self.flowreg.config.get("deepstack_l0", False)
-                    and (not active.get("capture_last_k"))
-                    and active.get("visual_roles") is not None
-                ):
-                    ds_vis, _, _ = _extract_visual_context(ds_full.detach(), active["visual_roles"])
+                if want_ds_capture:
+                    ds_vis, _, _ = _extract_visual_context(ds_full.detach(), roles_now)
                     active.setdefault("_ds_list", []).append(ds_vis)
                 return orig_deepstack(hidden_states, visual_pos_masks, visual_embeds)
 
