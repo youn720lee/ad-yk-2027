@@ -95,3 +95,42 @@ bash scripts/ad-yk-2027/experiment.sh status
 ## 학습 세부 설정
 
 두 GRPO 실험은 문항 순서와 난수 시드가 같고 각각 응답 2,048개로 학습합니다. 응답당 보상은 정답 여부(0.9)와 형식 준수 여부(0.1)로 계산합니다. Evidence-Aware GRPO에서는 고정된 Qwen3-VL-8B-Instruct가 모델이 그린 박스와 주변 이미지를 보고 결함이 있는지 판정합니다. 검증기가 결함을 확인한 박스에는 음의 학습 신호를 차단하고 결함이 없다고 판정한 박스에는 양의 신호를 차단합니다. 나머지 토큰에는 응답 전체의 상대 점수를 그대로 적용합니다.
+
+## Cascaded-FlowGRPO의 Shared Defect Evidence
+
+### B300에서 Exp C와 Exp D를 연속 실행하기
+
+프로젝트 루트에서 아래 명령을 실행합니다. 두 실험 모두 같은 Stage 1 `best_direct`에서 시작하고 Shared Defect Evidence를 켭니다. Exp C와 Exp D를 차례로 학습한 뒤 각 모델을 MMAD Random 1-Shot 39,670문항으로 평가합니다.
+
+```bash
+source .venv/bin/activate && \
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+python -u scripts/ad-yk-2027/flowreg_cd.py --decode direct
+```
+
+실행기는 `runs/flowreg-v3/*/best_direct`에서 데이터와 모델 설정이 맞고 학습이 끝난 Stage 1을 찾습니다. 후보가 여러 개면 마지막 명령에 `--stage1 runs/flowreg-v3/<Stage-1-폴더>/best_direct`를 추가하세요. 기존 모델에 Spatial Head가 없으면 이 연산을 적용할 수 없습니다.
+
+`--decode direct`는 `best_direct`, `--decode thinking`은 `best_think`를 평가합니다. `--decode both`는 두 결과를 별도로 기록합니다. 검증에서 Step 0이 선택되면 경고를 출력합니다. 이 경우 선택된 가중치에는 GRPO 업데이트가 없습니다.
+
+출력은 `runs/flowreg-v3/shared-evidence/<Stage-1-가중치-hash-앞-12자리>/` 아래에 저장합니다. `C/`와 `D/`에는 학습 결과가 남고 `mmad/`에는 각 평가의 `scores.csv`, `answers.sqlite`와 Exp C − Exp D의 3,000회 paired bootstrap 결과가 저장됩니다.
+
+### 개별 실험 설정
+
+Stage 2에서 `--shared-defect-evidence`를 켜면 Spatial과 Morphology가 Global보다 더 주목한 Query Image 영역에 가중치를 더 줍니다. 각 velocity 계산에서 첫 번째 Zoom block의 visual cross-attention에만 적용합니다. 두 그룹의 일치도는 Zoom bias를 더하기 전에 계산합니다. 이 연산은 각 Register의 Query 가중치 합과 Reference Image 가중치를 유지합니다. 학습할 파라미터는 늘지 않습니다.
+
+Stage 1의 기존 FlowReg checkpoint를 그대로 사용합니다. `flowreg_config.json`에서 `mode=flow`, `num_registers=24`, `platonic_subspaces=true`, `num_blocks>=2`여야 합니다. 원래 checkpoint에 새 옵션이 없으면 기본값은 꺼짐입니다.
+
+1. 기존 Exp C 명령에 `--shared-defect-evidence`를 추가하고 새 `--out`을 지정합니다. 아래는 기본 preset을 쓰는 예시입니다. 기존 명령에 별도 옵션이 있다면 유지하세요.
+
+```bash
+python -u scripts/ad-yk-2027/flowreg_grpo.py \
+  --cascade-rl --shared-defect-evidence \
+  --init-ckpt runs/flowreg-v3/flow-L4-K24-GroundedFlow-LoRA16/best_direct \
+  --data-dir runs/flowreg-v3/data \
+  --out runs/flowreg-v3/exp-c-shared-evidence
+```
+
+2. Step 0부터 학습 모델과 KL 계산용 Reference Policy에 같은 연산을 적용합니다. 저장된 checkpoint의 `flowreg_config.json`에서 `"shared_defect_evidence": true`를 확인할 수 있습니다. 같은 실험을 재개할 때는 같은 코드와 명령을 사용하세요. 기존 실행 폴더는 코드 hash가 달라져 새 코드로 재개할 수 없습니다.
+3. MMAD Random 1-Shot 평가에서는 기존 checkpoint 선택 기준과 decoding 설정을 유지하고 `--flowreg`와 `--out` 경로만 바꿉니다. 평가기가 checkpoint에서 설정을 읽습니다. 연산의 효과는 같은 Stage 1에서 시작한 Exp C의 OFF와 ON으로 비교합니다. Exp D에서도 같은 비교가 필요하면 기존 `--mixed-rl` 명령에 동일한 옵션을 추가하고 별도 폴더를 사용합니다.
+
+저장소 루트에서 `python -m unittest tests.test_flowreg_shared_evidence tests.test_flowreg_grpo`로 합성 입력과 mock 모델을 검사할 수 있습니다. DC와 DL 개선 여부는 MMAD 39,670문항에서 따로 확인해야 합니다. AD, DD, DA, OA, OC의 변화도 각각 보고합니다.

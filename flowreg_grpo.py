@@ -58,6 +58,7 @@ from flowreg_model import (
     apply_trust_ball_bound,
     resolve_region_9_index,
     slice_spatial_prediction,
+    validate_shared_defect_evidence,
 )
 from flowreg_oracle_check import TASKS, option_token_ids, select_eval_subset
 from flowreg_train import (
@@ -2136,6 +2137,8 @@ def options():
                    help="Cascaded-FlowGRPO (Exp C default: 5,180-image Sequential C1->C2->C3 Coupled Latent + <think> GRPO; add --direct-only for Exp B)")
     p.add_argument("--mixed-rl", action="store_true", default=False,
                    help="Controlled Non-Sequential Mixed i.i.d. Coupled Latent + <think> GRPO (Exp D: exact same 5,180 data/steps/rewards/LRs as --cascade-rl)")
+    p.add_argument("--shared-defect-evidence", action="store_true",
+                   help="Enable pre-zoom Spatial/Morphology agreement in both Stage 2 policies (K=24, platonic subspaces)")
     p.add_argument("--direct-only", action="store_true", default=False,
                    help="Ablation switch (Exp B): run 8x Direct prompts/step with 0 <think> rollouts under the exact same schedule & 5,180-image protocol")
     p.add_argument("--think-ans-weight", type=float, default=0.55,
@@ -2217,6 +2220,8 @@ def options():
             setattr(args, attr, val)
 
     if args.merge_ckpts:
+        if args.shared_defect_evidence:
+            p.error("--merge-ckpts inherits Shared Defect Evidence from its input checkpoints")
         if len(args.merge_ckpts) < 2:
             p.error("--merge-ckpts requires at least 2 checkpoint directories")
         for c_dir in args.merge_ckpts:
@@ -2318,6 +2323,17 @@ def options():
     args.init_ckpt = args.init_ckpt.resolve()
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
+    config_path = args.init_ckpt / "flowreg_config.json"
+    if args.shared_defect_evidence and not config_path.is_file():
+        p.error(f"Missing FlowReg config: {config_path}")
+    if config_path.is_file():
+        init_config = json.loads(config_path.read_text(encoding="utf-8"))
+        args.shared_defect_evidence = args.shared_defect_evidence or bool(init_config.get("shared_defect_evidence"))
+        if args.shared_defect_evidence:
+            try:
+                validate_shared_defect_evidence(**init_config)
+            except ValueError as exc:
+                p.error(str(exc))
     if args.out is None:
         if args.cascade_rl:
             if int(args.cascade_only_stage) in (1, 2, 3):
@@ -2338,6 +2354,8 @@ def options():
             suffix = "LatentFlowGRPO"
         else:
             suffix = "CF-FlowGRPO"
+        if args.shared_defect_evidence:
+            suffix += "-shared-evidence"
         args.out = args.init_ckpt.parent.parent / f"{args.init_ckpt.parent.name}-{suffix}"
     args.out = args.out.resolve()
     if args.out == args.init_ckpt or args.out in args.init_ckpt.parents:
@@ -2936,7 +2954,7 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     mods = [FlowRegModule.from_pretrained(d, map_location="cpu") for d in dirs]
     ref_cfg = mods[0].config
     for m in mods[1:]:
-        for k_chk in ("hidden_size", "num_registers", "layer_idx"):
+        for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence"):
             if m.config.get(k_chk) != ref_cfg.get(k_chk):
                 raise ValueError(f"Incompatible FlowReg config key {k_chk}: {m.config.get(k_chk)} vs {ref_cfg.get(k_chk)}")
 
@@ -3027,6 +3045,16 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     return {"out_dir": str(out_p), "num_ckpts": len(dirs), "lora_pairs_merged": lora_merged_count}
 
 
+def _load_grpo_policy(directory, device, *, shared_defect_evidence, initial=False):
+    """Only Stage 1 inputs may opt in. Resumed policies and anchors must match."""
+    policy = FlowRegModule.from_pretrained(
+        directory, map_location=device, enable_shared_defect_evidence=initial and shared_defect_evidence
+    )
+    if policy.config.get("shared_defect_evidence", False) != shared_defect_evidence:
+        raise ValueError(f"Shared Defect Evidence mismatch in {directory}. Use a fresh --out directory.")
+    return policy.to(device)
+
+
 def run(args):
     import transformers
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration, set_seed
@@ -3061,8 +3089,16 @@ def run(args):
         raise ValueError("Requires one CUDA GPU with bfloat16 support")
 
     args.out.mkdir(parents=True, exist_ok=True)
+    run_file = args.out / "run.json"
+    prev = json.loads(run_file.read_text(encoding="utf-8")) if run_file.is_file() else None
+    shared = args.shared_defect_evidence
+    if prev is not None and prev.get("args", {}).get("shared_defect_evidence", False) != shared:
+        raise ValueError(f"Shared Defect Evidence changed. Use a fresh --out directory: {args.out}")
     final_dir = args.out / "final"
     if (final_dir / "flowreg_weights.pt").is_file():
+        final_cfg = json.loads((final_dir / "flowreg_config.json").read_text(encoding="utf-8"))
+        if final_cfg.get("shared_defect_evidence", False) != shared:
+            raise ValueError(f"Shared Defect Evidence mismatch in {final_dir}. Use a fresh --out directory.")
         print(f"Already complete: {final_dir}", flush=True)
         return
 
@@ -3082,9 +3118,7 @@ def run(args):
         code={name: file_hash(code_dir / name) for name in ("flowreg_model.py", "flowreg_grpo.py", "flowreg_train.py")},
     )
     checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
-    run_file = args.out / "run.json"
-    if run_file.is_file():
-        prev = json.loads(run_file.read_text(encoding="utf-8"))
+    if prev is not None:
         if prev != settings:
             if not checkpoints:
                 write_json(run_file, settings)
@@ -3151,8 +3185,9 @@ def run(args):
             gc.collect()
 
     device = next(base_model.parameters()).device
-    flowreg = FlowRegModule.from_pretrained(active_load_dir, map_location=device).to(device)
-    flowreg_ref = FlowRegModule.from_pretrained(args.init_ckpt, map_location=device).to(device).eval()
+    # Both policies start with the same operator, including Step 0 and KL replay.
+    flowreg = _load_grpo_policy(active_load_dir, device, shared_defect_evidence=shared, initial=last_ckpt is None)
+    flowreg_ref = _load_grpo_policy(args.init_ckpt, device, shared_defect_evidence=shared, initial=True).eval()
     for p in flowreg_ref.parameters():
         p.requires_grad_(False)
 
@@ -3288,7 +3323,7 @@ def run(args):
             if int(nxt_stage["stage_idx"]) > 0:
                 anch_dir = args.out / f"stage_{int(nxt_stage['stage_idx'])}_anchor"
                 if (anch_dir / "flowreg_weights.pt").is_file():
-                    flowreg_ref = FlowRegModule.from_pretrained(anch_dir, map_location=device).to(device).eval()
+                    flowreg_ref = _load_grpo_policy(anch_dir, device, shared_defect_evidence=shared).eval()
                     for p in flowreg_ref.parameters():
                         p.requires_grad_(False)
                     if train_lora and (anch_dir / "lora_adapter").is_dir():
@@ -3355,6 +3390,8 @@ def run(args):
         f"S={flowreg.config['ode_steps']}/{flowreg.config['solver']}, trust_r={flowreg.config.get('max_transport_ratio', 0.0)})",
         flush=True,
     )
+    if shared:
+        print("  Shared Defect Evidence enabled on live and reference policies (first zoomed visual block)", flush=True)
     pw_tag = "Pathwise+AllOptRB" if getattr(args, "pathwise_flow", False) else "ZeroOrder-SDE"
     print(
         f"  Policy : mode={pw_tag} | branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "

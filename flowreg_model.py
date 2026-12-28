@@ -104,6 +104,35 @@ def _modulate(x, shift, scale):
     return x * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
+def validate_shared_defect_evidence(*, mode="flow", num_registers=24, num_blocks=4, platonic_subspaces=False, **_):
+    if mode != "flow" or not platonic_subspaces or int(num_registers) != 24 or int(num_blocks) < 2:
+        raise ValueError("Shared Defect Evidence requires mode='flow', platonic_subspaces=True, K=24 and num_blocks >= 2")
+
+
+def _shared_defect_evidence(logits, probs, query_mask, focus_gate):
+    """Redistribute post-zoom Query mass using agreement measured BEFORE zoom.
+
+    logits/probs: [B, H, 24, V]. query_mask: [B, 1, 1 or 24, V], including
+    padding and any per-register exclusions. Only the agreement is detached.
+    """
+    with torch.no_grad():
+        # A row without Query keys contributes zero, even for a fully masked image.
+        raw = logits.float().masked_fill(~query_mask, torch.finfo(torch.float32).min)
+        maps = raw.softmax(dim=-1) * query_mask
+        eq, sp, mo = (group.mean(dim=-2, keepdim=True) for group in maps.chunk(3, dim=-2))
+        weight = (torch.minimum(sp, mo) - eq).relu() * focus_gate[:, None, None, None]
+
+    start = logits.size(-2) // 3
+    if query_mask.size(-2) > 1:
+        query_mask = query_mask[..., start:, :]
+        weight = weight * query_mask
+    rows = probs[..., start:, :]
+    query = rows * query_mask
+    # sum(weight) <= 1. Add and remove equal mass within each visible Query row.
+    delta = query.sum(-1, keepdim=True) * weight - weight.sum(-1, keepdim=True) * query
+    return torch.cat((probs[..., :start, :], (rows + delta).to(probs.dtype)), dim=-2)
+
+
 class AdaLNFlowBlock(nn.Module):
     """Lightweight AdaLN-Zero block: register self-attn -> [optional prompt cross-attn] -> visual cross-attn -> FFN."""
 
@@ -158,7 +187,7 @@ class AdaLNFlowBlock(nn.Module):
             for gate_slot in gate_slots:
                 self.ada[1].bias[gate_slot * dim : (gate_slot + 1) * dim].fill_(0.1)
 
-    def _mha(self, q, k, v, key_mask=None):
+    def _mha(self, q, k, v, key_mask=None, evidence=None):
         bsz, nq, _ = q.shape
         nk = k.shape[1]
         q = q.view(bsz, nq, self.num_heads, self.head_dim).transpose(1, 2)
@@ -178,14 +207,16 @@ class AdaLNFlowBlock(nn.Module):
                 # Pure cuBLAS GEMM path for [B, H, K=24, V] float additive zoom bias:
                 # avoids Blackwell SM100/SM103 CUTLASS FMHA float32 non-aligned masked kernel hangs.
                 scale = 1.0 / math.sqrt(float(self.head_dim))
-                scores = torch.matmul(q, k.transpose(-2, -1)) * scale + attn_mask.to(dtype=q.dtype)
-                probs = torch.softmax(scores, dim=-1)
+                logits = torch.matmul(q, k.transpose(-2, -1)) * scale
+                probs = torch.softmax(logits + attn_mask.to(dtype=q.dtype), dim=-1)
+                if evidence is not None:
+                    probs = _shared_defect_evidence(logits, probs, *evidence)
                 out = torch.matmul(probs, v)
                 return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
 
-    def forward(self, x, cond, vis_kv, vis_mask=None, prompt_kv=None, prompt_mask=None):
+    def forward(self, x, cond, vis_kv, vis_mask=None, prompt_kv=None, prompt_mask=None, evidence=None):
         if self.use_prompt_attn:
             s1, sc1, g1, sp, scp, gp, s2, sc2, g2, s3, sc3, g3 = self.ada(cond).chunk(12, dim=-1)
         else:
@@ -215,7 +246,8 @@ class AdaLNFlowBlock(nn.Module):
             q = self.cross_q(h)
             kv = self.cross_kv(self.norm_vis(vis_kv))
             k, v = kv.chunk(2, dim=-1)
-            x = x + g2.unsqueeze(1) * self.cross_out(self._mha(q, k, v, key_mask=vis_mask))
+            visual = self._mha(q, k, v, key_mask=vis_mask, evidence=evidence)
+            x = x + g2.unsqueeze(1) * self.cross_out(visual)
 
         # 3. Feed-forward network
         h = _modulate(self.norm3(x), s3, sc3)
@@ -1060,6 +1092,7 @@ class RegisterVelocityNet(nn.Module):
         self_context_l0=False,
         spatial_mass_l0=False,
         platonic_subspaces=False,
+        shared_defect_evidence=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -1083,6 +1116,7 @@ class RegisterVelocityNet(nn.Module):
         self.self_context_l0 = bool(self_context_l0)
         self.spatial_mass_l0 = bool(spatial_mass_l0)
         self.platonic_subspaces = bool(platonic_subspaces) and (self.num_registers >= 3)
+        self.shared_defect_evidence = bool(shared_defect_evidence)
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
                 f"num_registers ({self.num_registers}) must be divisible by num_slots ({self.num_slots})"
@@ -1389,9 +1423,22 @@ class RegisterVelocityNet(nn.Module):
             zoom_mask = self.spatial_head.build_zoom_attn_mask(
                 spatial_pred, k_len, eff_vis_mask, qry_coords_01, qry_valid_mask
             )
+            evidence = None
+            if (
+                self.shared_defect_evidence and k_len == 24
+                and qry_coords_01 is not None and qry_valid_mask is not None
+                and (eff_vis_mask is None or not torch.is_floating_point(eff_vis_mask))
+            ):
+                # Use visibility before the zoom mask's all-empty-row fallback.
+                visible = qry_valid_mask[:, None, :]
+                if eff_vis_mask is not None:
+                    base = eff_vis_mask[:, None, :] if eff_vis_mask.ndim == 2 else eff_vis_mask
+                    visible = visible & base.bool()
+                evidence = (visible[:, None], spatial_pred["focus_gate"])
             for b_i in range(mid_idx + 1, len(self.blocks)):
                 x = self.blocks[b_i](
-                    x, cond, vis_encoded, vis_mask=zoom_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask
+                    x, cond, vis_encoded, vis_mask=zoom_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask,
+                    evidence=evidence if b_i == mid_idx + 1 else None,
                 )
         else:
             for block in self.blocks:
@@ -2790,6 +2837,7 @@ class FlowRegModule(nn.Module):
         platonic_subspaces=False,
         placeholder_token_id=0,
         init_register_embeds=None,
+        shared_defect_evidence=False,
     ):
         super().__init__()
         if mode not in MODES:
@@ -2830,6 +2878,9 @@ class FlowRegModule(nn.Module):
             platonic_subspaces=bool(platonic_subspaces) and (int(num_registers) >= 3),
             placeholder_token_id=int(placeholder_token_id),
         )
+        if shared_defect_evidence:
+            validate_shared_defect_evidence(**self.config)
+            self.config["shared_defect_evidence"] = True
         if init_register_embeds is not None:
             init = init_register_embeds.detach().float().clone()
             if init.shape != (num_registers, hidden_size):
@@ -2861,6 +2912,7 @@ class FlowRegModule(nn.Module):
                 self_context_l0=self_context_l0,
                 spatial_mass_l0=spatial_mass_l0,
                 platonic_subspaces=platonic_subspaces,
+                shared_defect_evidence=shared_defect_evidence,
             )
         )
         self.query_readout = (
@@ -2878,9 +2930,11 @@ class FlowRegModule(nn.Module):
         torch.save(self.state_dict(), directory / "flowreg_weights.pt")
 
     @classmethod
-    def from_pretrained(cls, directory, map_location="cpu"):
+    def from_pretrained(cls, directory, map_location="cpu", *, enable_shared_defect_evidence=False):
         directory = Path(directory)
         cfg = json.loads((directory / "flowreg_config.json").read_text(encoding="utf-8"))
+        if enable_shared_defect_evidence:
+            cfg["shared_defect_evidence"] = True
         # Backward compatible with v1/v2/v3/v4 checkpoints missing newer flags
         cfg.setdefault("use_gate", False)
         cfg.setdefault("num_slots", 1)
