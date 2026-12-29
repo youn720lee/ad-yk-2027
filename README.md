@@ -98,6 +98,19 @@ bash scripts/ad-yk-2027/experiment.sh status
 
 ## Cascaded-FlowGRPO의 Shared Defect Evidence
 
+### B300에서 Exp C 정답 사례로 시연용 HTML 만들기
+
+MMAD Random 1-Shot의 `C-direct` 평가가 끝난 뒤 프로젝트 루트에서 실행합니다.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+.venv/bin/python -B scripts/ad-yk-2027/build_flowgrpo_demo.py
+```
+
+마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_Demo.html`입니다. 이 파일은 모델이 맞힌 VisA PCB 사례를 7개 Task별로 최대 2개씩 담습니다. 사진, 질문, 모델 응답을 오프라인에서 재생합니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
+
+스크립트는 `runs/flowreg-v3/shared-evidence/<ID>/mmad/C-direct/`의 평가 기록과 `C/checkpoint_provenance.json`을 대조합니다. Step 0, 모델 불일치, 일부 Task의 정답 누락 시 생성을 중단합니다. 유효한 실행이 여러 개면 마지막 명령에 `--run <ID>`를 추가하세요. ID는 Stage 1 가중치 SHA-256의 첫 12자리입니다.
+
 ### B300에서 Exp C와 Exp D를 연속 실행하기
 
 프로젝트 루트에서 아래 명령을 실행합니다. 두 실험 모두 같은 Stage 1 `best_direct`에서 시작하고 Shared Defect Evidence를 켭니다. Exp C와 Exp D를 차례로 학습한 뒤 각 모델을 MMAD Random 1-Shot 39,670문항으로 평가합니다.
