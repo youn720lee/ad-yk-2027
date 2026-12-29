@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build an offline correct-case demo from a completed Exp C Direct evaluation.
 
-Run from the B300 project root. Only the Python standard library is needed.
+Run from the B300 project root. The text replay uses only the Python standard library.
+Add --heatmaps to replay selected examples with the Exp C weights on a GPU.
 """
 import argparse
 import base64
@@ -18,7 +19,7 @@ ROOT = Path("runs/flowreg-v3/shared-evidence")
 ANNOTATION = Path("data/mmad/official-20261022/mmad.json")
 IMAGES = Path("data/mmad/images")
 TEMPLATE = Path(__file__).with_name("flowgrpo_demo_template.html")
-OUTPUT = Path("Cascaded-FlowGRPO_ExpC_Visual.html")
+OUTPUT = Path("Cascaded-FlowGRPO_ExpC_IO.html")
 DIGEST = "c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143"
 TASKS = {
     "AD": "Anomaly Detection", "DL": "Defect Localization",
@@ -27,8 +28,16 @@ TASKS = {
 }
 CODES = {v: k for k, v in TASKS.items()}
 CODES.update({"Object Details": "OA", "Object Structure": "OA"})
-# Prefer concise questions with Korean translations in the UI. No predicted answers here.
-PREFERRED = {1: [50, 54, 0, 1, 2, 4, 5, 6], 4: [0, 1, 4, 5, 8], 2: [1, 3, 5], 3: [0, 1, 6]}
+# Different product families make it possible to see the change of task at a glance.
+PRODUCTS = {
+    "AD": ("pcb1", "macaroni2"), "DL": ("candle", "cashew"),
+    "DC": ("pcb2", "pipe_fryum"), "DD": ("chewinggum", "fryum"),
+    "DA": ("pcb4", "pcb1"), "OC": ("pcb3", "capsules"),
+    "OA": ("capsules", "macaroni1"),
+}
+PREFERRED = {"candle": [94, 69, 67, 0, 1, 2], "chewinggum": [43, 49, 50, 0, 1, 2],
+             "cashew": [36, 41, 89, 0, 1, 2], "pcb1": [50, 54, 0, 1, 2, 4, 5, 6], "pcb4": [0, 1, 4, 5, 8],
+             "pcb2": [1, 3, 5], "pcb3": [0, 1, 6]}
 ANSWER = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-E])(?:\s*$|[.):])")
 
 
@@ -94,7 +103,7 @@ def load_db(out, tag):
         require(cfg.get("flowreg_weights_sha256") == tag["flowreg_weights_sha256"]
                 and cfg.get("template") == "random" and cfg.get("annotation_sha256") == DIGEST,
                 "DB settings mismatch")
-        rows = db.execute("SELECT image,idx,ref,gold,pred,raw FROM answers WHERE image LIKE 'VisA/pcb%'")
+        rows = db.execute("SELECT image,idx,ref,gold,pred,raw FROM answers WHERE image LIKE 'VisA/%'")
         return {(k, i): (ref, gold, pred, raw) for k, i, ref, gold, pred, raw in rows}
 
 
@@ -112,11 +121,13 @@ def candidate(row, entry, db):
         return None
     if db is not None:
         require(db.get((key, idx)) == (ref, row["gold"], pred, row["raw"]), "JSONL / DB mismatch")
-    # Use defective PCBs for AD and the Object Details subtype for OA.
-    if (code == "OA" and q["type"] != "Object Details") or (code == "AD" and "/good/" in key):
+    # A stand-alone caption must be intelligible without the other choices.
+    if code == "OA" and q["type"] != "Object Details":
         return None
-    require(re.fullmatch(r"VisA/pcb[1-4]/test/(?:good|bad)/\d+\.JPG", key, re.I)
-            and re.fullmatch(r"VisA/pcb[1-4]/train/good/\d+\.JPG", ref, re.I), "unexpected PCB path")
+    if re.search(r"all of the above|none of the above|both [a-e] and [a-e]", q["Options"][pred], re.I):
+        return None
+    require(re.fullmatch(r"VisA/[a-z0-9_]+/test/(?:good|bad)/\d+\.JPG", key, re.I)
+            and re.fullmatch(r"VisA/[a-z0-9_]+/train/good/\d+\.JPG", ref, re.I), "unexpected VisA path")
     if not (IMAGES / key).is_file() or not (IMAGES / ref).is_file():
         return None
     return dict(t=code, image=key, idx=idx, ref=ref, task=q["type"], q=q["Question"],
@@ -131,7 +142,7 @@ def collect(out, annotation, db):
             require(key in annotation and type(idx) is int and (key, idx) not in seen
                     and 0 <= idx < len(annotation[key]["conversation"]), "unknown or repeated question")
             seen.add((key, idx))
-            if key.startswith("VisA/pcb"):
+            if key.startswith("VisA/"):
                 example = candidate(row, annotation[key], db)
                 if example:
                     pool[example["t"]].append(example)
@@ -139,33 +150,81 @@ def collect(out, annotation, db):
     return pool
 
 
+def product(row):
+    return row["image"].split("/")[1]
+
+
 def choose(pool):
-    coverage = defaultdict(set)
-    for code, rows in pool.items():
-        for row in rows:
-            coverage[row["image"], row["ref"]].add(code)
+    """Two passes. First seek distinct products, then distinct recorded photo pairs."""
+    chosen = {code: [] for code in TASKS}
+    used_photos, used_products = set(), set()
+    for round_no in range(2):
+        def rank(a):
+            key, category = a["image"], product(a)
+            number = int(Path(key).stem)
+            order = [11, 13, 16] if "/good/" in key else PREFERRED.get(category, [0, 1, 2, 3, 4, 5])
+            same_product = any(product(prev) == category for prev in chosen[a["t"]])
+            wrong_side = a["t"] == "AD" and ("/good/" in key) != bool(round_no)
+            return (same_product, wrong_side, category != PRODUCTS[a["t"]][round_no],
+                    category in used_products, order.index(number) if number in order else 100,
+                    len(a["q"]) + len(a["en"][a["pred"]]), key, a["idx"])
 
-    def rank(a):
-        key = a["image"]
-        number = int(Path(key).stem)
-        order = [11, 13] if "/good/" in key else PREFERRED[int(key.split("/")[1][-1])]
-        # Rank image pairs identically across tasks. Never use another image's
-        # localization to illustrate a classification or an appearance answer.
-        return (-len(coverage[key, a["ref"]]), order.index(number) if number in order else 100,
-                key, a["ref"], a["idx"])
+        candidates = {}
+        for code in TASKS:
+            options = [a for a in pool.get(code, [])
+                       if a["image"] not in used_photos and a["ref"] not in used_photos]
+            candidates[code] = sorted(options, key=rank)
+            if not round_no:
+                require(options, f"No validated VisA example for {code}. Check the recorded answers and photos.")
 
-    items = []
-    for code in TASKS:
-        chosen = set()
-        for board in (1, 4):
-            opts = [a for a in pool.get(code, []) if a["image"] not in chosen]
-            if not opts:
+        def assign(key_fn):
+            # Each official image has one fixed Random reference. An augmenting
+            # path lets a scarce task use an image a more flexible task could skip.
+            owners = {}
+
+            def place(code, seen):
+                for a in candidates[code]:
+                    key = key_fn(a)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if key not in owners or place(owners[key]["t"], seen):
+                        owners[key] = a
+                        return True
+                return False
+
+            for code in sorted(TASKS, key=lambda t: len(candidates[t])):
+                place(code, set())
+            return list(owners.values())
+
+        selection = assign(product)
+        if len(selection) != len(TASKS):
+            selection = assign(lambda r: r["ref"])
+        for a in selection:
+            require(not used_photos.intersection((a["image"], a["ref"])), "Repeated input image")
+            chosen[a["t"]].append(a)
+            used_photos.update((a["image"], a["ref"]))
+            used_products.add(product(a))
+        if not round_no:
+            require(all(chosen.values()), "No distinct, correct set for all seven tasks")
+    return [a for group in chosen.values() for a in group]
+
+
+def add_details(items, pool):
+    """Use a separate verified answer only for the exact same two input photos."""
+    matching = {(a["image"], a["ref"], a["t"]): a
+                for code in ("DL", "DC") for a in pool.get(code, [])}
+    for a in items:
+        if a["t"] not in ("AD", "DL", "DC", "DD", "DA") or "/test/bad/" not in a["image"]:
+            continue
+        for code in ("DL", "DC"):
+            if code == a["t"]:
+                continue
+            row = matching.get((a["image"], a["ref"], code))
+            if row is not None:
+                a["detail"] = {k: row[k] for k in
+                               ("image", "ref", "t", "idx", "q", "en", "gold", "pred", "raw")}
                 break
-            example = min(opts, key=lambda a: (not a["image"].startswith(f"VisA/pcb{board}/"), rank(a)))
-            chosen.add(example["image"])
-            items.append(example)
-        require(chosen, f"No validated PCB example for {code}. Check predictions.jsonl, images and raw answers.")
-    return items
 
 
 def render(items, run_id, tag):
@@ -203,13 +262,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", default=os.getenv("FLOW_RUN"), help="12-character Stage 1 run ID")
     parser.add_argument("--out", type=Path, default=OUTPUT, help="Standalone HTML path")
+    parser.add_argument("--heatmaps", action="store_true",
+                        help="Replay selected cases on GPU for predicted focus boxes and Layer-0 comparison maps")
     args = parser.parse_args()
     out, tag = select_run(args.run)
     run_id = out.parents[1].name
     print("Exp C", run_id, "best_direct Step", tag["step"])
     ann = ANNOTATION.read_bytes()
     require(hashlib.sha256(ann).hexdigest() == DIGEST, "official MMAD annotation checksum mismatch")
-    items = choose(collect(out, json.loads(ann), load_db(out, tag)))
+    annotation = json.loads(ann)
+    pool = collect(out, annotation, load_db(out, tag))
+    items = choose(pool)
+    add_details(items, pool)
+    if args.heatmaps:
+        from flowgrpo_demo_maps import add_maps
+        add_maps(items, out.parents[1], annotation, IMAGES)
     path = save(args.out, render(items, run_id, tag), run_id, tag["step"])
     print("HTML:", path.resolve(), len(items), "verified answers from all seven tasks")
 

@@ -6,21 +6,36 @@
 <style>
 *{box-sizing:border-box}body{font:16px/1.5 Arial,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#131414;background:white;margin:0;word-break:keep-all;-webkit-font-smoothing:antialiased}button{color:inherit;background:none;border:0;padding:0;cursor:pointer;font:inherit}button:hover{background:#f2f3f3}button:focus-visible,a:focus-visible{outline:3px solid #555;outline-offset:4px}button:disabled{opacity:.4;cursor:default}svg{width:19px;height:19px;flex:none}a{color:inherit;text-underline-offset:3px}h1,h2,h3,p,figure{margin:0}[hidden]{display:none!important}.wrap{width:min(92%,1500px);margin:auto}.row{display:flex;gap:12px;align-items:center}.between{justify-content:space-between}small{font-size:14px;color:#545758;font-weight:400}.head{height:66px;border-bottom:1px solid #d7dadc}.head .wrap{height:100%}.brand{font-size:21px;letter-spacing:-.65px;font-weight:700}.brand svg{width:29px;height:29px}.brand small{font-size:15px;letter-spacing:-.2px;border-left:1px solid #ccc;padding-left:14px}.tool{display:inline-flex;align-items:center;justify-content:center;gap:7px;font-size:14px;min-height:35px;font-weight:600;padding:6px 10px;border-radius:5px;white-space:nowrap}.frame{border:1px solid #cdd0d1}.icon{padding:7px;min-width:35px}.tools{gap:6px}.runbadge{font-size:14px;padding-right:12px}
 #tabs{display:grid;grid-template-columns:repeat(7,1fr);border-bottom:1px solid #cdced0}.tab{position:relative;top:1px;height:60px;display:flex;gap:9px;align-items:center;justify-content:center;color:#484a4c;border-bottom:3px solid transparent;font-size:clamp(14px,1.15vw,17px)}.tab strong{font:700 14px Consolas,monospace;letter-spacing:.05em}.tab[aria-pressed=true]{color:#101010;font-weight:700;border-color:#111;background:#f7f7f7}.intro{margin:clamp(20px,3.4vh,38px) 0}h1{font-size:clamp(27px,2.3vw,39px);line-height:1.35;letter-spacing:-1.1px}#eng{color:#505456;font-size:clamp(15px,1.28vw,19px);font-weight:400;letter-spacing:-.25px;margin-left:14px}.pager{gap:10px}.pager #num{min-width:80px;text-align:center;font-size:14px;font-weight:bold;white-space:nowrap}.pager #play{margin-left:12px;background:#171818;color:white;padding:8px 15px;min-width:119px}.pager #play:hover{background:#373737}#play svg{width:16px;height:16px}.progress{height:2px;background:#131414;position:relative}.progress span{display:block;background:#a5a7a8;height:100%;width:0}.progress span.running{animation:timing 7s linear forwards}@keyframes timing{from{width:0}to{width:100%}}
-main{--gap:clamp(26px,3vw,54px)}.main{display:grid;grid-template-columns:minmax(0,2.12fr) minmax(320px,1fr);gap:var(--gap);align-items:start}.sectiontop{min-height:54px}.sectiontop h2,.resulttitle{font-size:18px;letter-spacing:-.5px}.pictures,.details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.shot{position:relative;display:block;aspect-ratio:1.31;width:100%;overflow:hidden;background:#f4f5f5;cursor:zoom-in}.shot>img{width:100%;height:100%;display:block;object-fit:contain}.enlarge{position:absolute;right:10px;bottom:10px;display:grid;place-items:center;width:32px;height:32px;background:white;border-radius:50%;box-shadow:0 1px 5px #1112;pointer-events:none}.shot:hover .enlarge{box-shadow:0 0 0 2px #111}.plane{position:absolute;pointer-events:none;overflow:hidden}.guide{position:absolute;outline:2px solid #ffca43;box-shadow:0 0 0 3px #171717b0,inset 0 0 0 1px #12121280;outline-offset:-2px}.guide:after{content:"";position:absolute;inset:0;border:1px solid #ffffffaa}.refguide{outline:2px dashed white;box-shadow:0 0 0 1px #0008,inset 0 0 0 1px #0007}
-figcaption{font-size:15px;text-align:center;margin-top:9px;font-weight:700;letter-spacing:-.3px}figcaption small{margin-left:6px;letter-spacing:0}.detailtop{margin:20px 0 9px;gap:8px}.detailtop strong{font-size:15px}.detailtop small{font-size:13px}.detailtop button{padding:3px 7px;min-height:27px;font-size:13px}.crop{display:block;position:relative;background:#efefef;width:100%;height:clamp(100px,15vh,164px);overflow:hidden;cursor:zoom-in}.crop img{position:absolute;max-width:none}.crop span{position:absolute;bottom:7px;left:7px;background:#fffffff2;padding:3px 8px;font-size:12px;font-weight:bold;border-radius:3px}#detailNote{margin:9px 0 0;font-size:13px;color:#4d5052;letter-spacing:-.25px}#pair{color:#555;font-size:13px}section.result{border-top:2px solid #111}.lang{gap:2px}.lang button{font-size:13px;color:#616364;min-height:28px;padding:4px 6px}.lang i{height:13px;border-left:1px solid #c5c5c5;margin:0 4px}.lang button[aria-pressed=true]{color:#111;text-decoration:underline;text-underline-offset:5px;text-decoration-thickness:2px}
-#question{font-size:clamp(18px,1.45vw,24px);font-weight:600;line-height:1.45;letter-spacing:-.55px;overflow-wrap:anywhere}.flow{margin:18px 0;gap:10px;font-size:14px;color:#494b4b}.flow svg{height:23px;width:23px}.flow span:last-child{border-top:1px solid #ccc;flex:1}.prediction{background:#f1f3f3;padding:clamp(16px,1.6vw,27px);border-radius:5px}.prediction .row{gap:6px;align-items:center}.prediction .row b{font-size:14px;letter-spacing:-.3px}.prediction .row span{font-size:13px;color:#454849}.prediction #meaning{display:block;font-weight:700;font-size:clamp(23px,2.1vw,36px);line-height:1.35;word-break:keep-all;overflow-wrap:anywhere;letter-spacing:-.9px;margin-top:15px}.prediction #meaning.long{font-size:clamp(19px,1.58vw,25px);letter-spacing:-.4px}.prediction #original{font-size:16px;margin-top:5px;color:#484b4e;line-height:1.42}.prediction .trace{border-top:1px solid #c8cccd;padding-top:12px;margin-top:17px;font-size:13px;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}.trace b{font:700 16px Consolas,monospace}.linked{margin-top:24px}.linked h3{font-size:15px;border-bottom:1px solid #bfc2c3;padding-bottom:9px}.related{display:grid;grid-template-columns:94px 1fr;align-items:baseline;border-bottom:1px solid #e3e4e5;padding:10px 0;font-size:15px;gap:8px}.related dt{font-size:13px;color:#505355}.related dd{font-weight:600;margin:0;line-height:1.42;letter-spacing:-.25px;overflow-wrap:anywhere}dl{margin:0}.bottom{border-top:1px solid #ccc;margin-top:clamp(19px,3vh,34px);padding:13px 0 18px;color:#414345;flex-wrap:wrap;font-size:13.5px}.bottom .tool{color:#141516}.bottom .sep{border-left:1px solid #bbb;padding-left:13px}
+
+.main{display:grid;grid-template-columns:minmax(0,2.035fr) clamp(45px,5vw,85px) minmax(0,1fr);align-items:stretch}
+.progress{height:2px;background:#151617}.progress span{display:block;height:100%;background:#b4b7b8;width:0}.progress .running{animation:timing 7s linear forwards}@keyframes timing{from{width:0}to{width:100%}}
+.sectiontop{height:54px}.sectiontop h2{font-size:19px;letter-spacing:-.6px}.sectiontop h2 small{margin-left:5px;letter-spacing:0;font-size:16px}.sectiontop span{color:#55595b;font-size:14px}
+.pictures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.shot{display:block;aspect-ratio:1.32;width:100%;background:#f5f5f4;cursor:zoom-in}.shot img,.shot canvas{width:100%;height:100%;display:block;object-fit:contain}figcaption{text-align:center;font-size:16px;letter-spacing:-.4px;font-weight:700;margin:11px 0 0;line-height:1.5}figcaption small{display:inline-block;font-size:14px;margin-left:6px;letter-spacing:0}
+.process{display:flex;align-items:flex-start;justify-content:center;padding-top:calc(54px + min(10.8vw,176px))}.process svg{width:clamp(24px,2.4vw,38px);height:auto}
+.question{margin-top:23px;padding-top:12px;border-top:1px solid #bfc2c3}.question b,#answerLabel{font-size:15px;letter-spacing:-.25px}.lang{gap:2px}.lang button{font-size:13px;color:#646464;min-height:27px;padding:4px 6px}.lang i{height:13px;border-left:1px solid #bbb;margin:0 4px}.lang button[aria-pressed=true]{text-decoration:underline;text-underline-offset:5px;text-decoration-thickness:2px;color:#111}
+#question{font-size:clamp(19px,1.58vw,25px);font-weight:600;line-height:1.45;margin:6px 0 10px;letter-spacing:-.6px;overflow-wrap:anywhere}
+#options{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 18px;line-height:1.55;color:#43474a;font-size:15px}#options span{display:inline;overflow-wrap:anywhere}#options b{margin-right:5px;color:#191a1b;font-family:Consolas,monospace}#options.dense{font-size:14px}
+.output{border-top:2px solid #151617;display:flex;flex-direction:column;min-width:0}.output .sectiontop{flex:none}
+.response{display:flex;flex-direction:column;background:#f3f4f4;padding:clamp(19px,2.25vw,36px);flex:1;justify-content:center;gap:22px}
+.has-map .response{background:transparent;border-top:1px solid #bfc2c3;padding:16px 0 0;margin-top:23px;justify-content:flex-start;gap:12px}
+#answerLabel{font-weight:bold}.reply{display:flex;align-items:center;gap:clamp(10px,1.2vw,19px)}
+.reply svg{width:clamp(18px,1.7vw,25px);height:auto;flex-shrink:0}.reply>div{min-width:0}.reply #token{font:700 clamp(31px,3.8vw,60px)/1.12 Consolas,monospace}.reply #meaning{font-size:clamp(23px,2vw,34px);line-height:1.35;word-break:keep-all;letter-spacing:-.8px;overflow-wrap:anywhere;display:block}
+.reply #meaning.long{font-size:clamp(19px,1.5vw,24px);letter-spacing:-.4px}.reply #original{font-size:16px;color:#474b4c;line-height:1.35;margin-top:5px;overflow-wrap:anywhere}.verified{font-size:14px;display:flex;align-items:center;gap:5px}.verified svg{width:17px;height:17px}
+.legend{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;letter-spacing:0}.legend i{width:clamp(47px,5.5vw,95px);height:9px;background:linear-gradient(90deg,#2447a0,#169eaa,#ffef7c,#f68c3b,#ae1c18)}.legend span{color:#47494b;font-size:12px;font-weight:400}.legend small{margin:0 3px 0 0}
+.bottom{border-top:1px solid #ccc;margin-top:clamp(19px,3vh,34px);padding:13px 0 18px;color:#414345;flex-wrap:wrap;font-size:13.5px}.bottom .tool{color:#141516}.bottom .sep{border-left:1px solid #bbb;padding-left:13px}
 dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c9;border-radius:12px;padding:0;box-shadow:0 22px 65px #0002;overscroll-behavior:contain}body:has(dialog[open]){overflow:hidden}dialog::backdrop{background:rgb(10 14 17 / .52)}.dialogtop{background:#fff;position:sticky;top:0;padding:18px 25px 16px;border-bottom:1px solid #ddd;z-index:1}.dialogtop h2{font-size:21px;letter-spacing:-.7px}.panel{padding:22px 26px 27px;font-size:15px}.panel p{line-height:1.65;margin-bottom:13px;overflow-wrap:anywhere}.panel h3{font-size:16px;margin:23px 0 6px}.panel h3:first-child{margin-top:0}.panel .source{font-size:13px;margin-bottom:0;color:#444}.panel pre{font:14px/1.65 Consolas,monospace;word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap;background:#f3f4f4;padding:17px;border-radius:6px}.panel .minor{font-size:14px;color:#45484c}.panel a{display:inline-block;margin:0 10px 10px 0}#light{width:min(93vw,115dvh);overflow:hidden}#light .dialogtop{padding:10px 17px}#light h2{font-size:17px}.magnified{max-height:calc(90dvh - 62px);overflow:auto;cursor:zoom-in}.magnified img{display:block;width:100%;height:auto;max-height:calc(90dvh - 62px);object-fit:contain}.magnified.detail{cursor:zoom-out}.magnified.detail img{width:200%;max-height:none}
-@media(min-width:950px) and (max-height:865px){.wrap{max-width:170vh}.head{height:51px}.tab{height:49px}.intro{margin:16px 0}.intro h1{font-size:29px}.sectiontop{min-height:43px}.flow{margin:13px 0}.prediction{padding:16px}.prediction #meaning{margin-top:9px;font-size:26px}.prediction .trace{margin-top:12px;padding-top:10px}.linked{margin-top:17px}.related{padding:8px 0}.detailtop{margin:12px 0 7px}.crop{height:13.8vh}.bottom{margin-top:15px;padding:8px 0}.prediction #original{font-size:15px}figcaption{margin-top:5px}#detailNote{margin-top:7px}}
-@media(max-width:1080px){.wrap{width:94%}.brand small{display:none}.tab{gap:6px}.main{gap:22px;grid-template-columns:1.9fr minmax(300px,1fr)}.pictures,.details{gap:10px}.related{grid-template-columns:77px 1fr}.prediction .trace{gap:5px}.bottom .sep{display:none}}
-@media(max-width:920px){.main{display:block}.intro{margin:19px 0}.wrap{width:92%}.brand{font-size:18px;gap:7px}.head{height:56px}.brand svg{width:23px}.runbadge{display:none}.tab{flex-direction:column;gap:1px;height:61px;font-size:13px}#eng{display:block;font-size:14px;margin:0}.intro h1{font-size:24px}.pager{gap:4px}.pager #play{margin-left:4px;min-width:38px;padding:8px 9px}.pager #play span{display:none}.detailtop{margin-top:12px}.result{margin-top:19px}.sectiontop{min-height:43px}.crop{height:clamp(84px,19vw,135px)}.prediction .trace{gap:10px}.linked{margin-top:15px}.flow{margin:10px 0}.prediction #meaning{margin-top:9px}.bottom{margin-top:18px}.tool{font-size:13px}.intro .pager #num{font-size:12px;min-width:60px}.intro .pager .tool{min-height:30px;min-width:29px;padding:5px}}
-@media(max-width:600px){.head{height:50px}.brand{font-size:16px;gap:5px}.tools{gap:1px}.tools .tool{min-width:30px}.wide{display:none}.tab{font-size:12px;letter-spacing:-.65px;height:54px}.tab strong{font-size:11px;letter-spacing:0}.intro{margin:13px 0;gap:5px}.intro h1{font-size:21px;letter-spacing:-1px}#eng{font-size:12px}.intro .pager{gap:0}.intro .pager #num{min-width:54px}.sectiontop h2{font-size:15px}.sectiontop{min-height:38px}#pair{font-size:11px}.pictures,.details{gap:8px}.enlarge{bottom:4px;right:5px;width:23px;height:23px}.enlarge svg{width:14px}figcaption{font-size:13px;margin-top:5px}figcaption small{display:block;font-size:11px;margin:0}.detailtop strong{font-size:13px}.detailtop{margin:10px 0 6px}.detailtop button{font-size:12px}#detailNote{font-size:12px;margin-top:6px}.crop span{font-size:10px;bottom:4px;left:4px}.bottom .tool{padding:4px}.bottom .row{gap:0}.bottom{gap:3px}.prediction .row b{font-size:13px}.panel{padding:18px}.dialogtop{padding:13px 17px}.prediction #original{font-size:14px}#question{font-size:17px}.prediction{padding:14px}.prediction .trace{padding-top:9px;margin-top:10px}.prediction #meaning{font-size:22px}#light h2{font-size:13px}}
-@media(max-width:365px){.brand svg{display:none}.intro h1{font-size:18px}#eng{font-size:11px}.intro .pager #num{min-width:44px}.intro .pager .tool{padding:3px;min-width:25px}.tab{font-size:11px}}
-@media print{.tools,#tabs,.pager,.bottom,.lang,.enlarge,.detailtop button{display:none!important}.wrap{width:98%}.main{display:grid;grid-template-columns:2fr 1fr}.prediction{border:1px solid #aaa}}
-@media(min-width:950px) and (max-height:940px){
- .head{height:48px}.tab{height:46px}.intro{margin:12px 0}.sectiontop{min-height:39px}.detailtop{margin:9px 0 5px}.bottom{margin-top:12px;padding:6px 0 7px}.bottom .tool{min-height:30px}.flow{margin:10px 0}.linked{margin-top:14px}.related{font-size:14px;padding:7px 0}.prediction .trace{margin-top:10px;padding-top:9px}
-}
-@media(min-width:950px) and (max-height:735px){.intro{margin:10px 0}.head{height:44px}.tab{height:43px}.intro h1{font-size:26px}.sectiontop{min-height:37px}.prediction{padding:13px}.related{padding:6px 0}.linked h3{padding-bottom:7px}.bottom{margin-top:10px;padding:4px 0}}
-@media(min-width:950px) and (min-height:866px) and (max-height:940px){.wrap{max-width:166vh}.crop{height:14vh}}
+
+@media(min-width:951px) and (max-height:920px){.head{height:52px}.tab{height:49px}.wrap{max-width:min(169vh,1500px)}.intro{margin:16px 0}.intro h1{font-size:29px}.sectiontop{height:44px}.question,.has-map .response{margin-top:16px}.question{padding-top:10px}.has-map .response{padding-top:14px;gap:10px}#question{margin:4px 0 8px}figcaption{margin-top:8px}.bottom{margin-top:19px;padding:9px 0 13px}.process{padding-top:calc(44px + min(10vw,18vh))}.reply #original{font-size:15px}#options{font-size:14px}}
+@media(min-width:951px) and (max-height:750px){.head{height:45px}.tab{height:43px}.intro{margin:11px 0}.intro h1{font-size:26px}.sectiontop{height:40px}.bottom{margin-top:14px;padding:7px 0}.question,.has-map .response{margin-top:13px}.question{padding-top:7px}.has-map .response{padding-top:11px;gap:8px}.verified{font-size:13px}}
+@media(max-width:1100px){.wrap{width:94%}.brand small{display:none}.tab{gap:6px}.pictures{gap:10px}.bottom .sep{display:none}.response{padding:18px}.legend{gap:4px}.legend small{font-size:12px}.legend i{width:42px}.reply{gap:10px}}
+@media(max-width:950px){.main{display:block}.intro{margin:17px 0}.wrap{width:92%}.head{height:56px}.brand{font-size:18px;gap:6px}.brand svg{width:24px}.runbadge{display:none}.tab{flex-direction:column;gap:0;height:61px;font-size:13px}.intro h1{font-size:24px}#eng{display:block;font-size:14px;margin:0}.pager{gap:4px}.pager #play{margin-left:4px;min-width:36px;padding:8px}.pager #play span{display:none}.pager #num{min-width:60px;font-size:12px}.pager .tool{min-height:30px;min-width:29px;padding:5px}.question{margin-top:14px;padding-top:8px}.sectiontop{height:42px}.sectiontop h2{font-size:17px}#question{margin:2px 0 6px}.process{display:none}.output{margin-top:20px}.has-map .output{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}.has-map .output .sectiontop{grid-column:1/-1}.has-map .response{border:0;margin:0;justify-content:center;gap:12px;padding:0}.response{gap:13px}#answerLabel{display:none}.reply #original{font-size:14px}.legend{font-size:13px}.bottom{margin-top:18px}#options{gap:4px 14px;font-size:14px}.sectiontop span{font-size:13px}.panel{padding:18px}}
+@media(max-width:600px){.head{height:49px}.brand{font-size:16px;gap:5px}.tools{gap:1px}.tools .tool{min-width:30px}.wide{display:none}.tab{font-size:12px;letter-spacing:-.65px;height:54px}.tab strong{font-size:11px;letter-spacing:0}.intro{margin:13px 0;gap:5px}.intro h1{font-size:21px;letter-spacing:-1px}#eng{font-size:12px}.intro .pager{gap:0}.intro .pager #num{min-width:54px}.intro .pager .tool{min-height:30px;min-width:29px;padding:5px}.sectiontop h2{font-size:16px}.sectiontop h2 small{font-size:13px}.sectiontop{height:38px}.sectiontop span{font-size:12px}.pictures{gap:8px}figcaption{font-size:14px;margin-top:6px}figcaption small{display:block;font-size:12px;margin:0}#question{font-size:17px}#options,#options.dense{font-size:13px;gap:3px 10px}#options b{font-size:13px}.bottom .tool{padding:4px;font-size:13px}.bottom .row{gap:0}.bottom{gap:3px}.has-map .output{grid-template-columns:.95fr 1.05fr;gap:0 12px}.has-map #meaning{font-size:18px}.has-map #original{font-size:13px}.has-map .reply{gap:6px;flex-wrap:wrap}.has-map #token{font-size:25px}.has-map .reply>div{flex-basis:100%}.legend small{display:none}.legend{font-size:11px;gap:4px}.legend i{width:32px}.legend span{font-size:10px}.verified{font-size:12px}.tool{font-size:13px}.dialogtop{padding:12px 17px}#light h2{font-size:13px}}
+@media(max-width:365px){.brand svg{display:none}.intro h1{font-size:18px}#eng{font-size:11px}.intro .pager #num{min-width:44px}.intro .pager .tool{padding:3px;min-width:25px}.tab{font-size:11px}.legend{font-size:10px}}
+@media print{.tools,#tabs,.pager,.bottom,.lang{display:none!important}.wrap{width:98%}.main{display:grid;grid-template-columns:2fr 40px 1fr}.response{border:1px solid #ddd}}
+.boxKey{display:flex;gap:8px;justify-content:center;align-items:center;font-size:14px;min-height:24px}.boxKey i{display:inline-block;width:17px;height:13px;border:3px solid #ffca37;box-shadow:0 0 0 1px #383838,inset 0 0 0 1px #383838}
+#detail{font-size:14px;color:#353839;line-height:1.5;overflow-wrap:anywhere}.verified{font-size:13px}#detail:not([hidden])+.verified{margin-top:-4px}.has-map .response{gap:9px}
+@media(max-width:600px){.boxKey{font-size:11px;gap:5px}.boxKey i{width:13px;height:10px;border-width:2px}#detail,.verified{font-size:12px}#modes .tool{font-size:12px}.verified{gap:4px}}
 </style></head>
 <body>
 <header class="head"><div class="wrap row between">
@@ -35,46 +50,51 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 <div class="row between intro">
 <div><h1><span id="title"></span><span id="eng" lang="en"></span></h1></div>
 <div class="row pager"><button id="prev" aria-label="이전 예시" title="이전 예시" class="tool frame icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><span id="num" aria-live="polite"></span><button id="next" aria-label="다음 예시" title="다음 예시" class="tool frame icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button><button id="play" class="tool" aria-pressed="false" aria-label="자동 시연" title="자동 시연"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path id="playPath" d="M6 4L20 12 6 20Z" fill="currentColor" stroke="none"/></svg><span id="playText">자동 시연</span></button></div></div>
-<div class="main">
-<section class="photos" aria-label="모델 입력과 확대 비교">
+<div class="main" id="main">
+<section class="input">
 <div class="progress"><span id="progress"></span></div>
-<div class="row between sectiontop"><h2>입력 이미지</h2><small id="pair"></small></div>
+<div class="row between sectiontop"><h2>입력 <small>Input</small></h2><span>사진 2장 + 질문과 보기</span></div>
 <div class="pictures">
-<figure><button class="shot" aria-label="양품 사진 확대" id="refZoom"><img id="ref" alt="양품"><span id="refPlane" class="plane"><span id="refFrame" class="guide refguide"></span></span><span class="enlarge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.6 15.6 5 5M10.5 7.6v5.8M7.6 10.5h5.8"/></svg></span></button><figcaption>(a) 양품 <small>Reference Image</small></figcaption></figure>
-<figure><button class="shot" aria-label="검사품 사진 확대" id="queryZoom"><img id="query" alt="검사품"><span id="queryPlane" class="plane"><span id="queryFrame" class="guide"></span></span><span class="enlarge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.6 15.6 5 5M10.5 7.6v5.8M7.6 10.5h5.8"/></svg></span></button><figcaption>(b) 검사품 <small>Query Image</small></figcaption></figure>
+<figure><button class="shot" id="refZoom" aria-label="비교용 양품 원본 사진 확대"><img id="ref" alt="비교용 양품"></button>
+<figcaption>비교용 양품 <small lang="en">Reference Image</small></figcaption></figure>
+<figure><button class="shot" id="queryZoom" aria-label="검사품 원본 사진 확대"><img id="query" alt="검사품"></button>
+<figcaption>검사품 <small lang="en">Query Image</small></figcaption></figure>
 </div>
-<div class="row between detailtop">
-<strong id="focusTitle"></strong><button id="toggle" class="tool frame" aria-pressed="true">영역 표시 끄기</button></div>
-<div class="details">
-<button class="crop" id="refCrop" aria-label="양품 확대 영역 열기"><img id="refInset" alt="양품 확대"><span>양품</span></button>
-<button class="crop" id="queryCrop" aria-label="검사품 확대 영역 열기"><img id="queryInset" alt="검사품 확대"><span>검사품</span></button>
-</div><p id="detailNote"></p></section>
-<section class="result" aria-label="검사 질문과 실제 모델 출력">
-<div class="row between sectiontop"><h2>입력 질문</h2><div class="row lang" role="group" aria-label="질문과 응답 언어"><button class="tool" id="ko" aria-pressed="true">한국어</button><i></i><button class="tool" id="en" aria-pressed="false">English</button></div></div>
-<div id="question"></div>
-<div class="row flow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18m-7-7 7 7 7-7"/></svg><span>Cascaded-FlowGRPO</span><span></span></div>
-<div class="prediction" aria-live="polite">
-<div class="row between"><b id="outputTitle">모델 출력</b><span>Direct</span></div>
-<strong id="meaning"></strong><p id="original" lang="en"></p>
-<div class="trace"><span>응답 문자　<b id="token"></b></span><span id="verified">✓　공식 정답과 일치</span></div>
+<div class="question">
+<div class="row between"><b>질문</b><div class="row lang" role="group" aria-label="질문과 응답 언어"><button class="tool" id="ko" aria-pressed="true">한국어</button><i></i><button class="tool" id="en" aria-pressed="false">English</button></div></div>
+<p id="question"></p>
+<p id="options"></p>
+</div></section>
+<div class="process"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h19m-8-8 8 8-8 8"/></svg></div>
+<section class="output" aria-label="모델 출력">
+<div class="row between sectiontop"><h2>모델 출력 <small>Output</small></h2><span id="direct">Direct</span><div class="row lang" id="modes" role="group" aria-label="출력 이미지 표시 방식" hidden><button class="tool" id="bboxMode" aria-pressed="true">BBox</button><i></i><button class="tool" id="heatMode" aria-pressed="false">Heatmap</button></div></div>
+<figure id="mapFigure" hidden>
+<button class="shot" id="mapZoom" aria-label="검사품 Heatmap 확대"><canvas id="heatmap" aria-label="검사품의 Layer 0 특징 차이"></canvas></button>
+<figcaption class="boxKey" id="boxKey" hidden><i></i>모델이 추정한 불량 위치</figcaption><figcaption class="legend" id="mapKey">Heatmap <small>특징 차이</small><span>작음</span><i></i><span>큼</span></figcaption>
+</figure>
+<div class="response" aria-live="polite">
+<div id="answerLabel">모델 응답</div>
+<div class="reply"><b id="token"></b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h19m-7-7 7 7-7 7"/></svg><div><strong id="meaning"></strong><p id="original" lang="en"></p></div></div>
+<p id="detail" hidden></p><p class="verified"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 13 5 5L20 6"/></svg>응답 문자와 공식 정답이 일치합니다.</p>
+</div></section>
 </div>
-<div class="linked" id="linked"><h3>같은 검사품의 다른 결과</h3><dl id="related"></dl></div>
-</section>
-</div>
-<footer class="row between bottom"><div class="row"><button class="tool" id="prompt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>원문 입력·출력</button><span class="sep">MMAD Random 1-Shot · 저장된 정답 사례</span></div>
+<footer class="row between bottom"><div class="row"><button class="tool" id="prompt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>실제 입력과 출력 보기</button><span class="sep">MMAD Random 1-Shot · 저장된 정답 사례</span></div>
 <button class="tool" id="advance"><span id="nextTask">다음 Task</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></footer>
 </main>
 <dialog id="raw" aria-labelledby="rawTitle"><div class="row between dialogtop"><h2 id="rawTitle">원문 입력과 출력</h2><button class="tool icon close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="panel"><p>Direct 방식에서는 양품과 검사품을 한 장씩 보여 주고, 영어로 질문합니다. 대괄호 자리에 실제 이미지가 들어갑니다.</p><pre id="rawText" lang="en"></pre><h3 id="rawLabel"></h3><pre id="rawAnswer"></pre><p class="minor" id="rawSource"></p><p class="source" id="rawIndex"></p></div></dialog>
 <dialog id="about" aria-labelledby="aboutTitle"><div class="row between dialogtop"><h2 id="aboutTitle">데모 안내</h2><button class="tool icon close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="panel">
 <h3>어떤 문항을 골랐나요?</h3>
 <p id="nCases"></p><p>실제 모델이 맞힌 사례만 보여 줍니다. 전체 평가 성능은 별도로 확인해야 합니다. 이 파일을 열 때 모델을 다시 실행하지 않습니다.</p>
-<h3>무엇을 입력하고 출력하나요?</h3>
-<p>양품과 검사품 사진을 한 장씩 입력하고 영어로 질문합니다. 모델은 보기의 알파벳 한 글자로 답합니다. 화면에는 이해를 돕기 위해 보기의 뜻도 표시합니다. 원문 입력·출력에서 영어 질문과 응답 기록을 확인할 수 있습니다.</p>
-<h3>확대 영역을 어떻게 정했나요?</h3>
-<p>같은 검사품과 양품 조합에서 얻은 DL 또는 OA의 위치 표현을 사진 위의 대략적인 구역으로 옮겼습니다. 모델이 직접 출력한 좌표나 Attention Map은 없습니다. 위치를 특정하기 어려우면 비교용으로 중앙을 확대합니다. 사진을 클릭하면 원하는 지점을 직접 확대할 수 있습니다.</p>
-<h3>시연 방법</h3><p>자동 시연을 켜면 7초마다 다음 Task를 보여 줍니다. 좌우 방향키로 Task를 넘기고, 위아래 방향키로 예시를 바꿀 수 있습니다. 같은 사진의 다른 응답은 각각 독립된 문항의 결과입니다.</p>
+<h3>입력은 무엇인가요?</h3>
+<p>비교할 양품 사진 한 장(Reference Image), 검사할 제품 사진 한 장(Query Image), 영어 질문과 보기를 한 번에 넣습니다. Query Image는 두 번째 사진입니다. 질문은 텍스트입니다.</p>
+<h3>모델이 실제로 출력한 값은 무엇인가요?</h3>
+<p>Direct 평가에서 모델은 보기의 알파벳 한 글자를 출력했습니다. 화면은 그 글자를 해당 문항의 보기와 연결해 뜻을 보여 줍니다. 실제 입력과 출력 보기에서 영어 원문과 응답 기록을 확인할 수 있습니다.</p>
+<div id="boxHelp" hidden><h3>노란 BBox는 어떤 영역인가요?</h3><p>검사품에서 Spatial Head가 불량 후보로 추정한 영역입니다. 같은 문항을 다시 실행했을 때 답이 일치하고 focus gate가 0.5 이상이며 좌표가 유효할 때만 표시합니다. 정답 여부는 객관식 응답을 기준으로 확인합니다. 박스의 경계 정확도는 별도로 검증하지 않았습니다.</p></div>
+<div id="mapHelp" hidden><h3>Heatmap은 무엇을 보여 주나요?</h3>
+<p>같은 가중치와 입력으로 다시 실행해 응답이 일치한 경우에만 표시합니다. 색은 Layer 0에서 두 이미지의 시각 특징이 얼마나 다르게 나타났는지 보여 줍니다. 각 검사품 안에서 차이가 작은 곳부터 큰 곳까지 상대적으로 표시했습니다. 불량 확률이나 정확한 불량 경계는 알 수 없습니다.</p></div>
+<h3>시연 방법</h3><p>자동 시연은 7초마다 다음 Task로 넘어갑니다. 좌우 방향키로 Task를 넘기고, 위아래 방향키로 예시를 바꿀 수 있습니다.</p>
 <h3>평가 정보</h3><p id="provenance" class="minor"></p>
-<h3>자료 출처</h3><p class="source">MMAD · <a href="https://github.com/jam-cc/MMAD" target="_blank" rel="noopener noreferrer">문항과 정답</a><br>VisA · Zou et al., 2022 · Amazon · <a href="https://github.com/amazon-science/spot-diff" target="_blank" rel="noopener noreferrer">PCB 원본 사진</a><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a><br>한국어는 시연용 번역입니다. 번역이 없는 항목은 영어로 표시합니다.</p></div></dialog>
+<h3>자료 출처</h3><p class="source">MMAD · <a href="https://github.com/jam-cc/MMAD" target="_blank" rel="noopener noreferrer">문항과 정답</a><br>VisA · Zou et al., 2022 · Amazon · <a href="https://github.com/amazon-science/spot-diff" target="_blank" rel="noopener noreferrer">VisA 원본 사진</a><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a><br>위치나 유형을 추가로 보여 줄 때는 같은 사진 두 장을 사용한 별도 문항에서 모델이 맞힌 답만 씁니다. 한국어는 시연용 번역입니다. 번역이 없는 항목은 영어로 표시합니다.</p></div></dialog>
 
 <dialog id="light" aria-labelledby="lightTitle"><div class="row between dialogtop"><h2 id="lightTitle">사진 확대</h2><button class="tool icon close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="magnified"><img id="large" alt=""></div></dialog>
 <noscript>사진과 질문을 보려면 브라우저에서 JavaScript를 허용해 주세요.</noscript>
@@ -91,10 +111,28 @@ function validate(x){
  if(!Array.isArray(x.q)||x.q.length>14||!x.images)fail('사례 파일의 형식을 확인하세요.');
  for(const a of x.q){
   if(!Object.hasOwn(types,a.t)||types[a.t]!==a.task||!Number.isInteger(a.idx)||a.idx<0||!/^[A-E]$/.test(a.pred)||a.pred!==a.gold||typeof a.q!=='string'||typeof a.raw!=='string'||typeof a.en!=='object'||!Object.hasOwn(a.en,a.pred)||Object.values(a.en).some(v=>typeof v!=='string'))fail('문항이나 실제 응답을 확인할 수 없습니다.');
-  if(!/^VisA\/pcb[1-4]\/test\/(?:bad|good)\/\d+\.JPG$/i.test(a.image)||!/^VisA\/pcb[1-4]\/train\/good\/\d+\.JPG$/i.test(a.ref)||seen.has(a.image+'|'+a.idx))fail('중복 문항 또는 잘못된 사진 경로입니다.');
+  if(!/^VisA\/[a-z0-9_]+\/test\/(?:bad|good)\/\d+\.JPG$/i.test(a.image)||!/^VisA\/[a-z0-9_]+\/train\/good\/\d+\.JPG$/i.test(a.ref)||seen.has(a.image+'|'+a.idx))fail('중복 문항 또는 잘못된 사진 경로입니다.');
   if(a.raw.trim().match(/^(?:answer\s*:\s*)?\(?([A-E])(?:\s*$|[.):])/i)?.[1]!==a.pred)fail('원본 출력과 응답 문자가 다릅니다.');
   seen.add(a.image+'|'+a.idx);
+  if(used.has(a.image)||used.has(a.ref))fail('Task 간 사진이 중복됩니다. B300에서 최신 명령으로 다시 추출하세요.');
   used.add(a.image);used.add(a.ref);
+  if(a.bbox!==undefined){
+   const {kind,xyxy,gate}=a.bbox;
+   if(!['AD','DL','DC','DD','DA'].includes(a.t)||!a.image.includes('/test/bad/')||kind!=='spatial_aperture'||
+      !Number.isFinite(gate)||gate<.5||gate>1||!Array.isArray(xyxy)||xyxy.length!==4||
+      !xyxy.every(n=>Number.isFinite(n)&&n>=0&&n<=1)||xyxy[0]>=xyxy[2]||xyxy[1]>=xyxy[3])fail('BBox를 검증할 수 없습니다.');
+  }
+  if(a.detail!==undefined){
+   const d=a.detail;
+   if(!['DL','DC'].includes(d.t)||d.t===a.t||d.image!==a.image||d.ref!==a.ref||d.pred!==d.gold||!/^[A-E]$/.test(d.pred)||
+      typeof d.en?.[d.pred]!=='string'||typeof d.raw!=='string'||d.raw.trim().match(/^(?:answer\s*:\s*)?\(?([A-E])(?:\s*$|[.):])/i)?.[1]!==d.pred)fail('부가 응답을 확인할 수 없습니다.');
+  }
+  if(a.map!==undefined){
+   const {w,h,kind,values}=a.map;
+   if(kind!=='flowreg_query_saliency'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w*h>65536||
+     !Array.isArray(values)||values.length!==w*h||!values.every(v=>Number.isInteger(v)&&v>=0&&v<=255)||!values.some(v=>v!==values[0]))
+    fail('Heatmap의 실제 격자와 값이 일치하지 않습니다.');
+  }
  }
  for(const k of Object.keys(types))if(!x.q.some(a=>a.t===k))fail(k+' 정답 사례가 없습니다.');
  for(const k of used)if(typeof x.images[k]!=='string'||!x.images[k].startsWith('data:image/jpeg;base64,/9j/'))fail('검사 사진이 누락되었습니다.');
@@ -134,7 +172,27 @@ Object.assign(trans,{
  'the center of the board':'기판 중앙','on the left and right edges of the board':'기판의 좌우 가장자리',
  'it is a usb micro-b type connector':'USB Micro-B 커넥터','they are placed side by side':'좌우로 나란히 배치됨'
 });
+Object.assign(trans,{
+ 'on the top left candle':'왼쪽 위 양초','on the top right candle':'오른쪽 위 양초','on the bottom left candle':'왼쪽 아래 양초','on the bottom right candle':'오른쪽 아래 양초',
+ 'top left candle':'왼쪽 위 양초','top right candle':'오른쪽 위 양초','bottom left candle':'왼쪽 아래 양초','bottom right candle':'오른쪽 아래 양초',
+ 'near the base of the candle':'양초 밑부분','at the center of the cashew nut':'캐슈넛 중앙','at the center':'중앙',
+ 'medication capsules':'의약품 캡슐','rough and textured':'거칠고 표면에 요철이 있음','irregular and jagged':'불규칙하고 들쭉날쭉함','rough and uneven texture':'거칠고 고르지 않은 질감','rough':'거침','smooth':'매끄러움','faded':'색이 바램','shiny':'광택이 남','irregular':'불규칙함','rough and indented':'거칠고 움푹 들어감','rough and irregular':'거칠고 불규칙함','smooth and shiny':'매끄럽고 광택이 남','dull':'광택이 없음','uneven':'고르지 않음',
+ 'bent':'휘어짐','burnt area':'탄 자국','bent or misaligned components':'부품이 휘거나 정렬이 어긋남',
+ 'a display panel':'디스플레이 패널','a power supply module':'전원 공급 모듈','a microcontroller board':'마이크로컨트롤러 보드',
+ 'a computer motherboard':'컴퓨터 메인보드','a light bulb':'전구','a smartphone':'스마트폰','a smartphone circuit board':'스마트폰 회로 기판','a microcontroller development board':'마이크로컨트롤러 개발 보드',
+ 'printed circuit board (pcb) module':'PCB 모듈','electronic module':'전자 모듈','an electronic module':'전자 모듈','a circuit board':'회로 기판',
+ 'matte':'무광','glossy':'광택이 남','textured':'표면에 요철이 있음','green':'초록색','oval':'타원형','capsules':'캡슐','a capsule':'캡슐','pharmaceutical capsules':'의약품 캡슐','medicine capsules':'의약품 캡슐',
+ 'round':'원형','smooth surface':'매끄러운 표면','bumpy':'울퉁불퉁함','flaky':'얇은 조각으로 벗겨짐','ridged':'줄무늬 홈이 있음','semi-circular':'반원형',
+ 'irregular shape and darker color':'불규칙한 모양과 짙은 색','darker color':'색이 더 짙음','irregular and slightly darker':'불규칙하고 색이 약간 짙음','darker area':'색이 짙은 부분','dark brown to black':'짙은 갈색이나 검은색','darker spots':'색이 짙은 반점','darker discoloration':'더 짙은 색으로 변함',
+ 'faded and faint':'희미하게 색이 바램','uniform and consistent':'균일하고 일정함','short circuit':'단락','corner or edge breakage':'모서리 또는 가장자리 파손','scorch or burn mark':'그을림 또는 탄 자국'
+});
 const oq={
+ 'what is the surface characteristic of the capsules?':'캡슐 표면은 어떤가요?',
+ 'what is the color of the capsules?':'캡슐은 무슨 색인가요?',
+ 'what is the shape of the individual capsules?':'캡슐은 어떤 모양인가요?',
+ 'what is the texture of the pasta pieces?':'파스타의 표면은 어떤가요?',
+ 'what is the texture of the objects?':'물체의 표면은 어떤가요?',
+ 'what is the shape of the individual objects?':'각 물체는 어떤 모양인가요?',
  'what is the effect of the missing component?':'부품이 빠지면 어떤 문제가 생기나요?',
  'where is the micro usb port located on the circuit board?':'Micro USB 포트는 기판 어디에 있나요?',
  'what is the relative position of the micro-usb connector port on the circuit board?':'Micro USB 커넥터는 기판 어디에 있나요?',
@@ -147,7 +205,7 @@ const oq={
  'what kind of product is in the image?':'사진 속 제품은 무엇인가요?',
  'is there any defect in the object?':'검사품에 불량이 있나요?',
  'what is the type of the defect?':'어떤 유형의 불량인가요?',
- 'where is the defect?':'기판의 어느 부분에 불량이 있나요?',
+ 'where is the defect?':'불량은 어디에 있나요?',
  'what is the appearance of the defect?':'불량 부위가 어떻게 보이나요?',
  'what is the potential effect of the defect?':'이 불량은 제품에 어떤 영향을 줄 수 있나요?',
  'what is the effect of the defect?':'이 불량은 제품에 어떤 영향을 주나요?',
@@ -166,12 +224,11 @@ const tasks=[
  ['OC','물체 분류','Object Classification','제품의 생김새를 보고 무엇을 검사하는지 구분합니다.','분류','물체 분류'],
  ['OA','물체 분석','Object Analysis','부품의 모양과 배열을 살펴 제품의 구조를 파악합니다.','분석','물체 분석']
 ];
-let task=0,sample=0,english=false,showFrame=true,timer=null,focus=null;
+let task=0,sample=0,english=false,timer=null;
 const group=()=>cases.filter(a=>a.t===tasks[task][0]);
 const active=()=>group()[sample];
 const getRef=()=>active().ref;
 const answer=()=>active().pred;
-const linked=a=>cases.filter(r=>r.image===a.image&&r.ref===a.ref&&r.t!==a.t);
 const rawText=a=>a.en[a.pred];
 const norm=s=>s.trim().toLowerCase().replace(/[.]$/,'');
 const meaning=a=>english?rawText(a):trans[norm(rawText(a))]||rawText(a);
@@ -186,88 +243,96 @@ tasks.forEach(([short,name,eng,explain,compact,tab],i)=>{
  b.append(part('strong','',short),nameEl);b.onclick=()=>manual(i,sample);
  $('tabs').append(b);
 });
-// Use only unambiguous directional phrases from a recorded DL/OA prediction.
-// Coordinates describe the viewer crop, never the model's output.
-function locate(a){
- if(!a)return null;
- const s=norm(rawText(a));
- if(s==='on the left side of the module, close to the center')return [.31,.5];
- if(s==='on the micro usb connector located at the center left of the board')return [.28,.5];
- if(s==='near the center right of the module')return [.70,.5];
- const regions=[
-  [/^(?:(?:in|at|near|on) the )?(?:approximate )?(?:bottom|lower) (?:center|central)(?: of the (?:pcb|module|board)| area| portion)?$/, .50,.81],
-  [/^(?:(?:in|at|near|on) the )?(?:approximate )?(?:top|upper) (?:center|central)(?: of the (?:pcb|module|board)| area| portion)?$/, .50,.19],
-  [/^(?:in |at |near |on )?(?:the )?(?:top|upper) left(?: corner| side)?$/, .21,.20],
-  [/^(?:in |at |near |on )?(?:the )?(?:top|upper) right(?: corner| side)?$/, .79,.20],
-  [/^(?:in |at |near |on )?(?:the )?(?:bottom|lower) left(?: corner| side)?$/, .21,.80],
-  [/^(?:in |at |near |on )?(?:the )?(?:bottom|lower) right(?: corner| side)?$/, .79,.80],
-  [/^(?:(?:near|on|in|at) the )?(?:approximate )?(?:center|central area|middle|central part)(?: of the (?:pcb|module|board|circuit board))?$/, .5,.5],
-  [/^(?:center left|middle left|left center)(?: side)?$/, .25,.5],
-  [/^(?:center right|middle right|right center)(?: side)?$/, .75,.5]
- ];
- for(const [pat,x,y] of regions)if(pat.test(s))return [x,y];
- return null;
-}
-function drawDetails(){
- for(const id of ['ref','query']){
-  const img=$(id), crop=$(id+'Crop'), inset=$(id+'Inset'), plane=$(id+'Plane'), frame=$(id+'Frame');
-  if(!img.complete||!img.naturalWidth||!img.clientWidth)continue;
-  const scale=Math.min(img.clientWidth/img.naturalWidth,img.clientHeight/img.naturalHeight);
-  const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
-  Object.assign(plane.style,{width:w+'px',height:h+'px',left:(img.clientWidth-w)/2+'px',top:(img.clientHeight-h)/2+'px'});
-  const [x,y]=focus||[.5,.5];
-  const wide=['OC','OA'].includes(active().t)&&!focus;
-  const mag=Math.max(crop.clientWidth/(w*(wide ? .78 : .48)),crop.clientHeight/(h*(wide ? .70 : .46)));
-  const cw=crop.clientWidth/mag,ch=crop.clientHeight/mag;
-  const left=Math.max(0,Math.min(w-cw,x*w-cw/2)),top=Math.max(0,Math.min(h-ch,y*h-ch/2));
-  Object.assign(frame.style,{left:left+'px',top:top+'px',width:cw+'px',height:ch+'px'});
-  frame.hidden=!showFrame;
-  Object.assign(inset.style,{width:w*mag+'px',height:h*mag+'px',left:-left*mag+'px',top:-top*mag+'px'});
+// A replay map is the normalized Query patch difference from the same model.
+// Never derive a saliency image from a predicted word, gold label or image pixels.
+let preferBox=true;
+function drawMap(a){
+ const fig=$('mapFigure'), canvas=$('heatmap'), img=$('query');
+ fig.hidden=true;$('main').classList.remove('has-map');
+ if(a!==active())return;
+ const useBox=Boolean(a.bbox&&(!a.map||preferBox));
+ $('modes').hidden=!(a.bbox&&a.map);$('direct').hidden=!$('modes').hidden;
+ pressed($('bboxMode'),useBox);pressed($('heatMode'),!useBox);
+ if(!(a.bbox||a.map)||!img.complete||!img.naturalWidth)return;
+ canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
+ const ctx=canvas.getContext('2d');
+ ctx.drawImage(img,0,0);
+ $('boxKey').hidden=!useBox;$('mapKey').hidden=useBox;
+ const name=useBox?'BBox · 모델이 추정한 불량 위치':'Heatmap · Layer 0 특징 차이';
+ canvas.setAttribute('aria-label',name);$('mapZoom').setAttribute('aria-label',name+' 확대');
+ if(useBox){
+  const [x1,y1,x2,y2]=a.bbox.xyxy, w=canvas.width,h=canvas.height;
+  const line=Math.max(2,Math.min(w,h)*.009);
+  for(const [color,width] of [['#161616',line*1.55],['#ffce36',line]]){
+   ctx.strokeStyle=color;ctx.lineWidth=width;ctx.strokeRect(x1*w,y1*h,(x2-x1)*w,(y2-y1)*h);
+  }
+  fig.hidden=false;$('main').classList.add('has-map');return;
  }
+ const {h,w,values}=a.map;
+ const colors=[[36,71,160],[22,158,170],[255,239,124],[246,140,59],[174,28,24]];
+ const mask=document.createElement('canvas');mask.width=w;mask.height=h;
+ const mc=mask.getContext('2d'),pixels=mc.createImageData(w,h);
+ for(let i=0;i<values.length;i++){
+  const strength=values[i]/255,t=strength*4,lo=Math.min(Math.floor(t),3);
+  for(let j=0;j<3;j++)pixels.data[i*4+j]=colors[lo][j]+(colors[lo+1][j]-colors[lo][j])*(t-lo);
+  pixels.data[i*4+3]=50+strength*156;
+ }
+ mc.putImageData(pixels,0,0);
+ ctx.imageSmoothingEnabled=true;
+ ctx.drawImage(mask,0,0,canvas.width,canvas.height);
+ fig.hidden=false;$('main').classList.add('has-map');
 }
 function render(){
- const a=active(), other=linked(a), result=meaning(a);
- const location=[a,...other].find(r=>r.t==='DL'||r.t==='OA');
- focus=locate(location);
- put('focusTitle',focus?location.t+' 응답 기준 확대':'중앙 확대 비교');
- put('detailNote',focus?'확대 범위는 '+location.t+'의 위치 응답을 바탕으로 대략 표시했습니다.':'두 사진의 중앙을 같은 비율로 확대한 비교 화면입니다.');
- put('toggle',showFrame?'영역 표시 끄기':'영역 표시 켜기');pressed($('toggle'),showFrame);
+ const a=active(), result=meaning(a);
  pressed($('ko'),!english);pressed($('en'),english);
- put('question',english?a.q:a.ko);
- $('question').lang=english||a.q===a.ko?'en':'ko';
- put('outputTitle','모델 출력 · '+a.t);
- put('meaning',result);$('meaning').lang=result===rawText(a)?'en':'ko';
+ put('question',english?a.q:a.ko);$('question').lang=english||a.q===a.ko?'en':'ko';
+ const choices=Object.entries(a.en);
+ $('options').replaceChildren();
+ const translate=!english&&choices.every(([_,x])=>typeof trans[norm(x)]==='string');
+ const labels=choices.map(([k,x])=>[k,translate?trans[norm(x)]:x]);
+ $('options').lang=translate?'ko':'en';
+ const dense=labels.reduce((sum,[k,x])=>sum+x.length,0)>116;
+ $('options').classList.toggle('dense',dense);
+ if(dense){
+  const view=part('button','tool frame','보기 '+labels.length+'개와 영어 원문 확인');
+  view.onclick=promptView;$('options').append(view);
+ }else{
+  for(const [k,v] of labels){
+   const row=part('span','','');
+   row.append(part('b','',k+'.'),document.createTextNode(v));
+   $('options').append(row);
+  }
+ }
+ $('detail').hidden=!a.detail;
+ if(a.detail)put('detail',(a.detail.t==='DL'?'같은 사진의 위치 응답 (DL)':'같은 사진의 유형 응답 (DC)')+'　'+meaning(a.detail));
+ put('token',a.pred);put('meaning',result);
+ $('meaning').lang=result===rawText(a)?'en':'ko';
  $('meaning').classList.toggle('long',result.length>19);
  put('original',rawText(a));$('original').hidden=english||result===rawText(a);
- put('token',a.pred);
- $('related').replaceChildren();
- const order={AD:['DL','DC','DD','DA'],DC:['DL','DD','DA','AD'],DL:['DC','DD','DA','AD'],DD:['DC','DL','DA','AD'],DA:['DC','DD','DL','AD'],OC:['OA'],OA:['OC']};
- const lookup={AD:'판정',DL:'불량 위치',DC:'불량 유형',DD:'불량 외형',DA:'불량 영향',OC:'물체 분류',OA:'물체 분석'};
- const related=order[a.t].map(k=>other.find(r=>r.t===k)).filter(Boolean).slice(0,3);
- for(const r of related){
-  const el=part('div','related','');el.append(part('dt','',lookup[r.t]),part('dd','',meaning(r)));
-  $('related').append(el);
- }
- $('linked').hidden=!related.length;
- drawDetails();
 }
 function go(i,j){
  task=(i+tasks.length)%tasks.length;sample=(j+group().length)%group().length;
- const a=active(), info=tasks[task];
+ const a=active(),info=tasks[task];
  Array.from($('tabs').children).forEach((b,n)=>pressed(b,n===task));
  put('title',info[1]);put('eng',info[2]);
  put('num','예시 '+(sample+1)+' / '+group().length);$('prev').disabled=$('next').disabled=group().length<2;
  put('nextTask',(task===tasks.length-1?'첫 Task':'다음 Task')+' · '+tasks[(task+1)%tasks.length][0]);
- for(const [id,k] of [['ref',a.ref],['query',a.image]]){
-  if($(id).dataset.key===k)continue;
-  $(id).dataset.key=k;$(id+'Frame').hidden=true;
-  $(id).onload=drawDetails;$(id).src=images[k];$(id+'Inset').src=images[k];
- }
- put('pair','VisA　/　'+a.image.split('/')[1].toUpperCase()+'　/　'+a.image.split('/').pop());
+ $('mapFigure').hidden=true;$('main').classList.remove('has-map');
+ $('modes').hidden=true;$('direct').hidden=false;
+ $('ref').src=images[a.ref];$('query').onload=()=>{if(a===active())drawMap(a)};
+ $('query').src=images[a.image];
+ if($('query').complete)drawMap(a);
  render();
 }
-const resize=new ResizeObserver(drawDetails);
-resize.observe($('ref'));resize.observe($('refCrop'));resize.observe($('query'));
+$('boxHelp').hidden=!cases.some(a=>a.bbox);
+$('bboxMode').onclick=()=>{stop();preferBox=true;drawMap(active())};
+$('heatMode').onclick=()=>{stop();preferBox=false;drawMap(active())};
+$('mapHelp').hidden=!cases.some(a=>a.map);
+$('mapZoom').onclick=()=>{
+ $('large').src=$('heatmap').toDataURL('image/jpeg',.95);$('large').alt=$('heatmap').getAttribute('aria-label');
+ $('large').parentElement.classList.remove('detail');put('lightTitle',$('large').alt);
+ show('light');
+};
 function manual(i,j){stop();go(i,j)}
 function stop(){
  clearTimeout(timer);timer=null;
@@ -290,22 +355,13 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
 $('prev').onclick=()=>manual(task,sample-1);$('next').onclick=()=>manual(task,sample+1);
 $('advance').onclick=()=>{manual(task+1,sample);window.scrollTo(0,0)};
 $('ko').onclick=()=>{english=false;render()};$('en').onclick=()=>{english=true;render()};
-$('toggle').onclick=()=>{showFrame=!showFrame;render()};
-$('refCrop').onclick=()=>zoom(false,true);$('queryCrop').onclick=()=>zoom(true,true);
-function zoom(isQuery,detail=false){
+function zoom(isQuery){
  const src=$(isQuery?'query':'ref');
  $('large').src=src.src;$('large').alt=src.alt;
  const box=$('large').parentElement;box.classList.remove('detail');box.scrollTop=0;box.scrollLeft=0;
  put('lightTitle',(isQuery?'검사품':'양품')+' · 사진을 누르면 두 배로 확대됩니다');
  show('light');
- if(detail){
-  box.classList.add('detail');const f=focus||[.5,.5];
-  requestAnimationFrame(()=>{
-   box.scrollLeft=f[0]*box.scrollWidth-box.clientWidth/2;
-   box.scrollTop=f[1]*box.scrollHeight-box.clientHeight/2;
-  });
-  put('lightTitle',src.alt+' · 사진을 누르면 원래 크기로 돌아갑니다');
- }
+
 }
 $('large').onclick=e=>{
  const box=e.currentTarget.parentElement,rect=e.currentTarget.getBoundingClientRect();
@@ -322,7 +378,9 @@ function promptView(){
  put('rawLabel','평가 파일에 저장된 원본 출력');
  put('rawAnswer',a.raw);
  put('rawSource','Cascaded-FlowGRPO · Exp C · best_direct · Step '+meta.step);
- put('rawIndex','MMAD · '+a.task+' · idx '+a.idx+' (0부터 시작) · 공식 정답 '+a.gold);
+ const extra=a.detail?' · 같은 사진의 '+a.detail.t+' 문항 (idx '+a.detail.idx+') 응답 '+a.detail.pred+' · '+rawText(a.detail):'';
+ const coords=a.bbox?' · BBox (x₁, y₁, x₂, y₂) '+a.bbox.xyxy.map(v=>v.toFixed(3)).join(', '):'';
+ put('rawIndex','MMAD · '+a.task+' · idx '+a.idx+' (0부터 시작) · 공식 정답 '+a.gold+extra+coords);
  show('raw');
 }
 $('refZoom').onclick=()=>zoom(false);$('queryZoom').onclick=()=>zoom(true);
@@ -349,7 +407,7 @@ document.addEventListener('fullscreenchange',()=>{
  $('fullscreen').setAttribute('aria-label',$('fullscreen').title);
 });
 put('runbadge','Exp C　/　Step '+meta.step);
-put('nCases','MMAD Random 1-Shot 39,670문항 중 VisA의 PCB 정답 사례 '+cases.length+'개를 골랐습니다. 모두 한 번의 Exp C 평가에서 나온 기록입니다.');
+put('nCases','MMAD Random 1-Shot 39,670문항 중 VisA 정답 사례 '+cases.length+'개를 골랐습니다. 모두 한 번의 Exp C 평가에서 나온 기록입니다.');
 put('provenance','Cascaded-FlowGRPO · Exp C · best_direct · Step '+meta.step+' · Run '+meta.run+' · FlowReg weights SHA-256 '+meta.weights);
 go(0,0);
 </script></body></html>

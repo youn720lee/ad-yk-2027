@@ -104,14 +104,20 @@ MMAD Random 1-Shot의 `C-direct` 평가가 끝난 뒤 프로젝트 루트에서 
 
 ```bash
 git -C scripts/ad-yk-2027 pull --ff-only origin main && \
-.venv/bin/python -B scripts/ad-yk-2027/build_flowgrpo_demo.py
+.venv/bin/python -B scripts/ad-yk-2027/build_flowgrpo_demo.py --heatmaps
 ```
 
-마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_Visual.html`입니다. 모델이 맞힌 VisA PCB 사례를 7개 Task별로 최대 2개씩 담습니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
+마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_IO.html`입니다. 시연에는 모델이 정답을 맞힌 VisA 문항만 사용합니다. Task마다 최대 두 문항을 골라 서로 다른 제품을 우선 배정하고, 양품과 검사품 사진을 재사용하지 않습니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
 
-파일을 열면 양품과 검사품 사진, 입력 질문, 모델의 응답 문자와 그 뜻이 바로 보입니다. **자동 시연**을 누르면 7초마다 다음 Task로 넘어갑니다. **원문 입력·출력**에서 평가할 때 쓴 영어 문항과 모델의 원본 출력을 확인할 수 있습니다.
+왼쪽 **입력**에는 비교할 양품(Reference Image) 한 장, 검사품(Query Image) 한 장, 질문과 보기가 있습니다. 오른쪽 **모델 출력**에는 평가 기록에 저장된 응답 문자와 해당 보기의 뜻이 나타납니다. **실제 입력과 출력 보기**에서 영어 원문과 응답 기록을 확인할 수 있습니다. **자동 시연**을 누르면 7초마다 다음 Task로 넘어갑니다.
 
-같은 Query Image와 Reference Image를 사용한 문항만 한 화면에 묶습니다. 두 사진의 확대 영역은 DL 또는 OA가 답한 위치 표현을 바탕으로 정한 대략적인 구역입니다. 모델이 직접 출력한 좌표는 없습니다. 위치를 특정할 수 없으면 사진 중앙을 확대합니다.
+`--heatmaps`를 쓰면 B300에서 선택한 문항만 Exp C의 `best_direct`로 다시 추론합니다. 기존 응답을 재현하고 유효한 값이 있을 때만 **출력**에 그림을 표시합니다. 입력 사진은 원본 그대로입니다.
+
+- **BBox**는 Spatial Head가 추정한 불량 후보 영역입니다. AD·DL·DC·DD·DA의 불량 사진 중 focus gate가 0.5 이상이고 좌표가 유효할 때만 노란 테두리를 표시합니다. 이 기준은 화면에 표시할 후보를 고르는 데만 사용합니다. 객관식 정답 여부와 박스 경계의 정확도는 별개입니다.
+- **Heatmap**의 색은 FlowReg의 Layer 0 비교 모듈이 계산한 Query patch별 특징 차이입니다. 사진마다 최솟값과 최댓값으로 색 범위를 정하므로 불량 확률이나 정확한 경계를 뜻하지 않습니다.
+- 둘 다 있으면 BBox가 먼저 표시됩니다. 같은 사진 두 장을 사용한 위치(DL) 또는 유형(DC) 문항에서 모델이 답을 맞혔을 때만 그 답을 보충 설명으로 붙입니다.
+
+터미널의 `Verified focus boxes`와 `Verified Query maps`에서 표시 가능한 개수를 확인하세요. GPU가 없거나 재실행을 생략할 때는 `--heatmaps`를 빼면 됩니다. 이때는 원본 사진과 저장된 텍스트 결과만 담깁니다.
 
 스크립트는 `runs/flowreg-v3/shared-evidence/<ID>/mmad/C-direct/`의 평가 기록과 `C/checkpoint_provenance.json`을 대조합니다. Step 0, 모델 불일치, 일부 Task의 정답 누락 시 생성을 중단합니다. 유효한 실행이 여러 개면 마지막 명령에 `--run <ID>`를 추가하세요. ID는 Stage 1 가중치 SHA-256의 첫 12자리입니다.
 
