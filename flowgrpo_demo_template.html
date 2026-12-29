@@ -33,9 +33,19 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 @media(max-width:600px){.head{height:49px}.brand{font-size:16px;gap:5px}.tools{gap:1px}.tools .tool{min-width:30px}.wide{display:none}.tab{font-size:12px;letter-spacing:-.65px;height:54px}.tab strong{font-size:11px;letter-spacing:0}.intro{margin:13px 0;gap:5px}.intro h1{font-size:21px;letter-spacing:-1px}#eng{font-size:12px}.intro .pager{gap:0}.intro .pager #num{min-width:54px}.intro .pager .tool{min-height:30px;min-width:29px;padding:5px}.sectiontop h2{font-size:16px}.sectiontop h2 small{font-size:13px}.sectiontop{height:38px}.sectiontop span{font-size:12px}.pictures{gap:8px}figcaption{font-size:14px;margin-top:6px}figcaption small{display:block;font-size:12px;margin:0}#question{font-size:17px}#options,#options.dense{font-size:13px;gap:3px 10px}#options b{font-size:13px}.bottom .tool{padding:4px;font-size:13px}.bottom .row{gap:0}.bottom{gap:3px}.has-map .output{grid-template-columns:.95fr 1.05fr;gap:0 12px}.has-map #meaning{font-size:18px}.has-map #original{font-size:13px}.has-map .reply{gap:6px;flex-wrap:wrap}.has-map #token{font-size:25px}.has-map .reply>div{flex-basis:100%}.legend small{display:none}.legend{font-size:11px;gap:4px}.legend i{width:32px}.legend span{font-size:10px}.verified{font-size:12px}.tool{font-size:13px}.dialogtop{padding:12px 17px}#light h2{font-size:13px}}
 @media(max-width:365px){.brand svg{display:none}.intro h1{font-size:18px}#eng{font-size:11px}.intro .pager #num{min-width:44px}.intro .pager .tool{padding:3px;min-width:25px}.tab{font-size:11px}.legend{font-size:10px}}
 @media print{.tools,#tabs,.pager,.bottom,.lang{display:none!important}.wrap{width:98%}.main{display:grid;grid-template-columns:2fr 40px 1fr}.response{border:1px solid #ddd}}
-.boxKey{display:flex;gap:8px;justify-content:center;align-items:center;font-size:14px;min-height:24px}.boxKey i{display:inline-block;width:17px;height:13px;border:3px solid #ffca37;box-shadow:0 0 0 1px #383838,inset 0 0 0 1px #383838}
 #detail{font-size:14px;color:#353839;line-height:1.5;overflow-wrap:anywhere}.verified{font-size:13px}#detail:not([hidden])+.verified{margin-top:-4px}.has-map .response{gap:9px}
 @media(max-width:600px){.boxKey{font-size:11px;gap:5px}.boxKey i{width:13px;height:10px;border-width:2px}#detail,.verified{font-size:12px}#modes .tool{font-size:12px}.verified{gap:4px}}
+
+#modes{gap:13px;flex-wrap:wrap;justify-content:flex-end}#modes label{font-size:14px;display:flex;align-items:center;gap:5px;font-weight:600;white-space:nowrap;cursor:pointer}#modes input{width:15px;height:15px;accent-color:#161717;margin:0;cursor:pointer}
+.layerKeys{display:flex;min-height:24px;font-size:13px;line-height:1.4;align-items:center;justify-content:center;gap:11px;flex-wrap:wrap;font-weight:500}
+.layerKeys span{display:inline-flex;gap:5px;align-items:center}#boxKey i,#gtKey i{display:inline-block;width:14px;height:11px;outline:1px solid #373737}
+#boxKey i{border:3px solid #ffce36;box-shadow:inset 0 0 0 1px #3c3c3c}
+#gtKey i{background:#00eab1}#mapKey i{width:45px;height:8px;background:linear-gradient(90deg,#2447a0,#169eaa,#ffef7c,#f68c3b,#ae1c18)}
+#overlap{font-size:13px;letter-spacing:-.25px;font-variant-numeric:tabular-nums}
+#overlap:empty{display:none}.metrics{flex-wrap:wrap;gap:5px}
+@media(min-width:951px) and (max-width:1365px){.output h2 small{display:none}#modes{gap:8px}#modes label{font-size:13px}.output .sectiontop{gap:5px}}
+@media(max-width:600px){#modes{gap:8px}#modes label{font-size:12px;gap:3px}#modes input{width:13px;height:13px}.output .sectiontop h2 small{display:none}.layerKeys{font-size:11px;gap:5px}.layerKeys span{display:flex;gap:4px}#mapKey i{width:33px}#overlap{font-size:11px}.metrics{justify-content:flex-start}#boxKey i,#gtKey i{width:10px;height:9px}#boxKey i{border-width:2px}}
+@media(max-width:365px){#modes{gap:5px}#modes label{font-size:11px}.output .sectiontop{gap:2px}.output .sectiontop h2{font-size:14px}}
 </style></head>
 <body>
 <header class="head"><div class="wrap row between">
@@ -67,18 +77,25 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 </div></section>
 <div class="process"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h19m-8-8 8 8-8 8"/></svg></div>
 <section class="output" aria-label="모델 출력">
-<div class="row between sectiontop"><h2>모델 출력 <small>Output</small></h2><span id="direct">Direct</span><div class="row lang" id="modes" role="group" aria-label="출력 이미지 표시 방식" hidden><button class="tool" id="bboxMode" aria-pressed="true">BBox</button><i></i><button class="tool" id="heatMode" aria-pressed="false">Heatmap</button></div></div>
+<div class="row between sectiontop"><h2>모델 출력 <small>Output</small></h2><span id="direct">Direct</span><div id="modes" class="row" role="group" aria-label="출력 이미지에 겹쳐 보기" hidden>
+<label id="boxSwitch"><input type="checkbox" id="bboxMode" checked>BBox</label>
+<label><input type="checkbox" id="heatMode" checked>Heatmap</label>
+<label id="gtSwitch"><input type="checkbox" id="gtMode">GT Mask</label></div></div>
 <figure id="mapFigure" hidden>
 <button class="shot" id="mapZoom" aria-label="검사품 Heatmap 확대"><canvas id="heatmap" aria-label="검사품의 Layer 0 특징 차이"></canvas></button>
-<figcaption class="boxKey" id="boxKey" hidden><i></i>모델이 추정한 불량 위치</figcaption><figcaption class="legend" id="mapKey">Heatmap <small>특징 차이</small><span>작음</span><i></i><span>큼</span></figcaption>
+<figcaption class="layerKeys">
+<span id="boxKey" hidden><i></i>모델 BBox</span>
+<span id="mapKey" hidden>특징 차이 <i></i></span>
+<span id="gtKey" hidden><i></i>실제 불량</span>
+<span id="plainKey" hidden>검사품 원본</span></figcaption>
 </figure>
 <div class="response" aria-live="polite">
-<div id="answerLabel">모델 응답</div>
+<div class="row between metrics"><div id="answerLabel">모델 응답</div><small id="overlap"></small></div>
 <div class="reply"><b id="token"></b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h19m-7-7 7 7-7 7"/></svg><div><strong id="meaning"></strong><p id="original" lang="en"></p></div></div>
 <p id="detail" hidden></p><p class="verified"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 13 5 5L20 6"/></svg>응답 문자와 공식 정답이 일치합니다.</p>
 </div></section>
 </div>
-<footer class="row between bottom"><div class="row"><button class="tool" id="prompt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>실제 입력과 출력 보기</button><span class="sep">MMAD Random 1-Shot · 저장된 정답 사례</span></div>
+<footer class="row between bottom"><div class="row"><button class="tool" id="prompt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>실제 입력과 출력 보기</button><span class="sep">MMAD Random 1-Shot · 선별한 정답 사례</span></div>
 <button class="tool" id="advance"><span id="nextTask">다음 Task</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></footer>
 </main>
 <dialog id="raw" aria-labelledby="rawTitle"><div class="row between dialogtop"><h2 id="rawTitle">원문 입력과 출력</h2><button class="tool icon close" aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="panel"><p>Direct 방식에서는 양품과 검사품을 한 장씩 보여 주고, 영어로 질문합니다. 대괄호 자리에 실제 이미지가 들어갑니다.</p><pre id="rawText" lang="en"></pre><h3 id="rawLabel"></h3><pre id="rawAnswer"></pre><p class="minor" id="rawSource"></p><p class="source" id="rawIndex"></p></div></dialog>
@@ -89,7 +106,9 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 <p>비교할 양품 사진 한 장(Reference Image), 검사할 제품 사진 한 장(Query Image), 영어 질문과 보기를 한 번에 넣습니다. Query Image는 두 번째 사진입니다. 질문은 텍스트입니다.</p>
 <h3>모델이 실제로 출력한 값은 무엇인가요?</h3>
 <p>Direct 평가에서 모델은 보기의 알파벳 한 글자를 출력했습니다. 화면은 그 글자를 해당 문항의 보기와 연결해 뜻을 보여 줍니다. 실제 입력과 출력 보기에서 영어 원문과 응답 기록을 확인할 수 있습니다.</p>
-<div id="boxHelp" hidden><h3>노란 BBox는 어떤 영역인가요?</h3><p>검사품에서 Spatial Head가 불량 후보로 추정한 영역입니다. 같은 문항을 다시 실행했을 때 답이 일치하고 focus gate가 0.5 이상이며 좌표가 유효할 때만 표시합니다. 정답 여부는 객관식 응답을 기준으로 확인합니다. 박스의 경계 정확도는 별도로 검증하지 않았습니다.</p></div>
+<div id="boxHelp" hidden><h3>불량 위치는 어떻게 검증했나요?</h3>
+<p>노란 BBox는 모델의 Spatial Head가 자세히 살펴보도록 선택한 범위입니다. GT Mask는 사람이 표시한 실제 불량 픽셀입니다. 모델에는 GT Mask를 입력하지 않습니다. 세 가지 표시를 각각 켜거나 겹쳐 볼 수 있습니다.</p>
+<p>모델 BBox와 GT Mask 전체를 감싼 사각형의 IoU가 0.50 이상이고, 예측 BBox가 실제 불량 픽셀의 80% 이상을 포함한 사례만 담았습니다. Heatmap 최고점 패치의 중심도 GT Mask와 예측 BBox 안에 있어야 합니다. 정상 제품에는 불량 BBox와 GT Mask가 없습니다.</p></div>
 <div id="mapHelp" hidden><h3>Heatmap은 무엇을 보여 주나요?</h3>
 <p>같은 가중치와 입력으로 다시 실행해 응답이 일치한 경우에만 표시합니다. 색은 Layer 0에서 두 이미지의 시각 특징이 얼마나 다르게 나타났는지 보여 줍니다. 각 검사품 안에서 차이가 작은 곳부터 큰 곳까지 상대적으로 표시했습니다. 불량 확률이나 정확한 불량 경계는 알 수 없습니다.</p></div>
 <h3>시연 방법</h3><p>자동 시연은 7초마다 다음 Task로 넘어갑니다. 좌우 방향키로 Task를 넘기고, 위아래 방향키로 예시를 바꿀 수 있습니다.</p>
@@ -106,6 +125,7 @@ function validate(x){
  const fail=msg=>{throw new Error(msg)};
  const m=x?.meta;
  if(!m||m.mode!=='C-direct'||m.template!=='random'||!Number.isInteger(m.step)||m.step<=0||m.n!==39670||!/^[a-f0-9]{12}$/.test(m.run)||!/^[a-f0-9]{64}$/.test(m.weights)||m.annotation!=='c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143')fail('Exp C 평가 기록과 Step을 확인하세요.');
+ if(m.screen!=='visa-gt-v1')fail('이전 시연본에는 GT 검증 정보가 없습니다. B300에서 새로 생성하세요.');
  const types={AD:'Anomaly Detection',DL:'Defect Localization',DC:'Defect Classification',DD:'Defect Description',DA:'Defect Analysis',OC:'Object Classification',OA:'Object Details'};
  const seen=new Set(),used=new Set();
  if(!Array.isArray(x.q)||x.q.length>14||!x.images)fail('사례 파일의 형식을 확인하세요.');
@@ -116,6 +136,13 @@ function validate(x){
   seen.add(a.image+'|'+a.idx);
   if(used.has(a.image)||used.has(a.ref))fail('Task 간 사진이 중복됩니다. B300에서 최신 명령으로 다시 추출하세요.');
   used.add(a.image);used.add(a.ref);
+  const defect=a.image.includes('/test/bad/');
+  if(!a.map)fail('Heatmap이 누락되었습니다.');
+  if(defect){
+   const g=a.gt;
+   if(!a.bbox||!g||!g.peak_hit||!g.peak_in_box||!Number.isFinite(g.box_iou)||g.box_iou<.5||g.box_iou>1||
+    !Number.isFinite(g.coverage)||g.coverage<.8||g.coverage>1||!g.png?.startsWith('data:image/png;base64,'))fail('위치 검증을 통과하지 못했습니다.');
+  }else if(a.gt||a.bbox||!['AD','OC','OA'].includes(a.t))fail('정상 이미지의 Task 또는 BBox를 확인하세요.');
   if(a.bbox!==undefined){
    const {kind,xyxy,gate}=a.bbox;
    if(!['AD','DL','DC','DD','DA'].includes(a.t)||!a.image.includes('/test/bad/')||kind!=='spatial_aperture'||
@@ -128,15 +155,16 @@ function validate(x){
       typeof d.en?.[d.pred]!=='string'||typeof d.raw!=='string'||d.raw.trim().match(/^(?:answer\s*:\s*)?\(?([A-E])(?:\s*$|[.):])/i)?.[1]!==d.pred)fail('부가 응답을 확인할 수 없습니다.');
   }
   if(a.map!==undefined){
-   const {w,h,kind,values}=a.map;
-   if(kind!=='flowreg_query_saliency'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w*h>65536||
-     !Array.isArray(values)||values.length!==w*h||!values.every(v=>Number.isInteger(v)&&v>=0&&v<=255)||!values.some(v=>v!==values[0]))
+   const {w,h,kind,values,peak_index}=a.map;
+   if(!Number.isInteger(peak_index)||kind!=='flowreg_query_saliency'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w*h>65536||
+     !Array.isArray(values)||values.length!==w*h||!values.every(v=>Number.isInteger(v)&&v>=0&&v<=255)||values[peak_index]!==255||!values.includes(0))
     fail('Heatmap의 실제 격자와 값이 일치하지 않습니다.');
   }
  }
  for(const k of Object.keys(types))if(!x.q.some(a=>a.t===k))fail(k+' 정답 사례가 없습니다.');
  for(const k of used)if(typeof x.images[k]!=='string'||!x.images[k].startsWith('data:image/jpeg;base64,/9j/'))fail('검사 사진이 누락되었습니다.');
  if(Object.keys(x.images).length!==used.size)fail('선택한 문항과 이미지가 일치하지 않습니다.');
+ if(!x.q.some(a=>a.t==='AD'&&a.gt))fail('불량 위치를 검증한 AD 사례가 없습니다.');
  return x;
 }
 const {q:cases,images,meta}=validate(JSON.parse($('data').textContent));
@@ -243,31 +271,47 @@ tasks.forEach(([short,name,eng,explain,compact,tab],i)=>{
  b.append(part('strong','',short),nameEl);b.onclick=()=>manual(i,sample);
  $('tabs').append(b);
 });
-// A replay map is the normalized Query patch difference from the same model.
-// Never derive a saliency image from a predicted word, gold label or image pixels.
-let preferBox=true;
-function drawMap(a){
- const fig=$('mapFigure'), canvas=$('heatmap'), img=$('query');
- fig.hidden=true;$('main').classList.remove('has-map');
- if(a!==active())return;
- const useBox=Boolean(a.bbox&&(!a.map||preferBox));
- $('modes').hidden=!(a.bbox&&a.map);$('direct').hidden=!$('modes').hidden;
- pressed($('bboxMode'),useBox);pressed($('heatMode'),!useBox);
- if(!(a.bbox||a.map)||!img.complete||!img.naturalWidth)return;
- canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
- const ctx=canvas.getContext('2d');
- ctx.drawImage(img,0,0);
- $('boxKey').hidden=!useBox;$('mapKey').hidden=useBox;
- const name=useBox?'BBox · 모델이 추정한 불량 위치':'Heatmap · Layer 0 특징 차이';
- canvas.setAttribute('aria-label',name);$('mapZoom').setAttribute('aria-label',name+' 확대');
- if(useBox){
-  const [x1,y1,x2,y2]=a.bbox.xyxy, w=canvas.width,h=canvas.height;
-  const line=Math.max(2,Math.min(w,h)*.009);
-  for(const [color,width] of [['#161616',line*1.55],['#ffce36',line]]){
-   ctx.strokeStyle=color;ctx.lineWidth=width;ctx.strokeRect(x1*w,y1*h,(x2-x1)*w,(y2-y1)*h);
+async function decodeTruth(a,img){
+ const g=a.gt, mask=new Image();
+ mask.src=g.png;await mask.decode();
+ const w=img.naturalWidth,h=img.naturalHeight;
+ if(w!==g.width||h!==g.height||w!==mask.naturalWidth||h!==mask.naturalHeight)
+  throw new Error('GT Mask와 검사품의 크기가 다릅니다.');
+ const layer=document.createElement('canvas');layer.width=w;layer.height=h;
+ const ctx=layer.getContext('2d');ctx.drawImage(mask,0,0);
+ const rgba=ctx.getImageData(0,0,w,h),p=rgba.data;
+ const fg=new Uint8Array(w*h);
+ for(let i=0;i<fg.length;i++)fg[i]=p[i*4]>0;
+ const rim=Math.max(1,Math.round(Math.min(w,h)*.004));
+ const [l,t,r,b]=a.bbox.xyxy.map((v,i)=>Math.ceil(v*(i%2?h:w)-.5));
+ const {w:mw,h:mh,peak_index:peak}=a.map;
+ const u=(peak%mw+.5)/mw,v=(Math.floor(peak/mw)+.5)/mh;
+ const [x1,y1,x2,y2]=a.bbox.xyxy;
+ if(!p[(Math.floor(v*h)*w+Math.floor(u*w))*4]||u<x1||u>=x2||v<y1||v>=y2)
+  throw new Error('Heatmap 최고점의 위치를 검증할 수 없습니다.');
+ let n=0,covered=0,L=w,T=h,R=0,B=0;
+ for(let y=0;y<h;y++){
+  for(let x=0;x<w;x++){
+   const j=(y*w+x)*4;
+   if(!p[j]){p[j+3]=0;continue}
+   n++;if(x>=l&&x<r&&y>=t&&y<b)covered++;
+   if(x<L)L=x;if(x>=R)R=x+1;if(y<T)T=y;if(y>=B)B=y+1;
+   const i=y*w+x;
+   const edge=x<rim||y<rim||x>=w-rim||y>=h-rim||
+    !fg[i-rim]||!fg[i+rim]||!fg[i-rim*w]||!fg[i+rim*w];
+   p[j]=0;p[j+1]=234;p[j+2]=177;p[j+3]=edge?245:72;
   }
-  fig.hidden=false;$('main').classList.add('has-map');return;
  }
+ const area=Math.max(0,Math.min(r,R)-Math.max(l,L))*Math.max(0,Math.min(b,B)-Math.max(t,T));
+ const iou=area/((r-l)*(b-t)+(R-L)*(B-T)-area);
+ if(!n||n===w*h||n!==g.gt_pixels||covered!==g.covered_pixels||iou<.5||covered/n<.8||
+    Math.abs(g.box_iou-iou)>1e-8||Math.abs(g.coverage-covered/n)>1e-8)
+  throw new Error('GT Mask와 예측 위치가 검증 기록과 다릅니다.');
+ ctx.putImageData(rgba,0,0);
+ return layer;
+}
+let currentGT=null,version=0;
+function paintHeat(a,ctx,canvas){
  const {h,w,values}=a.map;
  const colors=[[36,71,160],[22,158,170],[255,239,124],[246,140,59],[174,28,24]];
  const mask=document.createElement('canvas');mask.width=w;mask.height=h;
@@ -280,7 +324,54 @@ function drawMap(a){
  mc.putImageData(pixels,0,0);
  ctx.imageSmoothingEnabled=true;
  ctx.drawImage(mask,0,0,canvas.width,canvas.height);
- fig.hidden=false;$('main').classList.add('has-map');
+
+}
+function paintBox(a,ctx,canvas){
+  const [x1,y1,x2,y2]=a.bbox.xyxy, w=canvas.width,h=canvas.height;
+  const line=Math.max(2,Math.min(w,h)*.009);
+  for(const [color,width] of [['#161616',line*1.55],['#ffce36',line]]){
+   ctx.strokeStyle=color;ctx.lineWidth=width;ctx.strokeRect(x1*w,y1*h,(x2-x1)*w,(y2-y1)*h);
+  }
+
+}
+function drawMap(a){
+ if(a!==active())return;
+ const img=$('query'),canvas=$('heatmap'),ctx=canvas.getContext('2d');
+ if(!img.complete||!img.naturalWidth||a.gt&&!currentGT)return;
+ const useBox=Boolean(a.bbox&&$('bboxMode').checked);
+ const useMap=$('heatMode').checked;
+ const useGT=Boolean(a.gt&&$('gtMode').checked);
+ canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
+ ctx.drawImage(img,0,0);
+ if(useMap)paintHeat(a,ctx,canvas);
+ if(useGT)ctx.drawImage(currentGT,0,0);
+ if(useBox)paintBox(a,ctx,canvas);
+ $('boxKey').hidden=!useBox;$('mapKey').hidden=!useMap;$('gtKey').hidden=!useGT;
+ $('plainKey').hidden=useBox||useMap||useGT;
+ $('boxSwitch').hidden=$('gtSwitch').hidden=!a.gt;
+ $('modes').hidden=false;$('direct').hidden=true;
+ const name=[useBox?'예측 BBox':'',useMap?'Heatmap':'',useGT?'GT Mask':''].filter(Boolean).join(' + ')||'검사품 원본';
+ canvas.setAttribute('aria-label',name);$('mapZoom').setAttribute('aria-label',name+' 확대');
+ $('mapFigure').hidden=false;$('main').classList.add('has-map');
+}
+async function loadLayers(a){
+ const seq=++version;
+ currentGT=null;
+ $('main').style.visibility='hidden';
+ $('ref').src=images[a.ref];$('query').src=images[a.image];
+ try{
+  await Promise.all([$('ref').decode(),$('query').decode()]);
+  if(seq!==version)return;
+  const verified=a.gt?await decodeTruth(a,$('query')):null;
+  if(seq!==version)return;
+  currentGT=verified;
+  render();drawMap(a);
+  $('main').style.visibility='';
+ }catch(err){
+  if(seq!==version)return;
+  stop();
+  document.querySelector('main').replaceChildren(part('p','', '사진 또는 위치 검증에 실패했습니다. '+err.message));
+ }
 }
 function render(){
  const a=active(), result=meaning(a);
@@ -305,6 +396,7 @@ function render(){
  }
  $('detail').hidden=!a.detail;
  if(a.detail)put('detail',(a.detail.t==='DL'?'같은 사진의 위치 응답 (DL)':'같은 사진의 유형 응답 (DC)')+'　'+meaning(a.detail));
+ put('overlap',a.gt?'BBox IoU '+a.gt.box_iou.toFixed(2)+'  ·  GT 포함률 '+(a.gt.coverage*100).toFixed(1)+'%':'정상 사진 · 불량 영역 없음');
  put('token',a.pred);put('meaning',result);
  $('meaning').lang=result===rawText(a)?'en':'ko';
  $('meaning').classList.toggle('long',result.length>19);
@@ -319,14 +411,12 @@ function go(i,j){
  put('nextTask',(task===tasks.length-1?'첫 Task':'다음 Task')+' · '+tasks[(task+1)%tasks.length][0]);
  $('mapFigure').hidden=true;$('main').classList.remove('has-map');
  $('modes').hidden=true;$('direct').hidden=false;
- $('ref').src=images[a.ref];$('query').onload=()=>{if(a===active())drawMap(a)};
- $('query').src=images[a.image];
- if($('query').complete)drawMap(a);
- render();
+ loadLayers(a);
 }
 $('boxHelp').hidden=!cases.some(a=>a.bbox);
-$('bboxMode').onclick=()=>{stop();preferBox=true;drawMap(active())};
-$('heatMode').onclick=()=>{stop();preferBox=false;drawMap(active())};
+for(const id of ['bboxMode','heatMode','gtMode']){
+ $(id).onchange=()=>{stop();drawMap(active())};
+}
 $('mapHelp').hidden=!cases.some(a=>a.map);
 $('mapZoom').onclick=()=>{
  $('large').src=$('heatmap').toDataURL('image/jpeg',.95);$('large').alt=$('heatmap').getAttribute('aria-label');
@@ -380,7 +470,8 @@ function promptView(){
  put('rawSource','Cascaded-FlowGRPO · Exp C · best_direct · Step '+meta.step);
  const extra=a.detail?' · 같은 사진의 '+a.detail.t+' 문항 (idx '+a.detail.idx+') 응답 '+a.detail.pred+' · '+rawText(a.detail):'';
  const coords=a.bbox?' · BBox (x₁, y₁, x₂, y₂) '+a.bbox.xyxy.map(v=>v.toFixed(3)).join(', '):'';
- put('rawIndex','MMAD · '+a.task+' · idx '+a.idx+' (0부터 시작) · 공식 정답 '+a.gold+extra+coords);
+ const gt=a.gt?' · BBox IoU '+a.gt.box_iou.toFixed(3)+' · GT 불량 픽셀 '+a.gt.gt_pixels+'개 중 '+a.gt.covered_pixels+'개 포함 · 최고점 패치 중심이 GT 내부에 있음':'';
+ put('rawIndex','MMAD · '+a.task+' · idx '+a.idx+' (0부터 시작) · 공식 정답 '+a.gold+extra+coords+gt);
  show('raw');
 }
 $('refZoom').onclick=()=>zoom(false);$('queryZoom').onclick=()=>zoom(true);
@@ -407,7 +498,7 @@ document.addEventListener('fullscreenchange',()=>{
  $('fullscreen').setAttribute('aria-label',$('fullscreen').title);
 });
 put('runbadge','Exp C　/　Step '+meta.step);
-put('nCases','MMAD Random 1-Shot 39,670문항 중 VisA 정답 사례 '+cases.length+'개를 골랐습니다. 모두 한 번의 Exp C 평가에서 나온 기록입니다.');
+put('nCases','MMAD Random 1-Shot 39,670문항 중 VisA 정답 사례 '+cases.length+'개를 골랐습니다. 한 번의 Exp C 평가에서 나온 기록입니다. 불량 사진은 위치 검증도 통과했습니다.');
 put('provenance','Cascaded-FlowGRPO · Exp C · best_direct · Step '+meta.step+' · Run '+meta.run+' · FlowReg weights SHA-256 '+meta.weights);
 go(0,0);
 </script></body></html>

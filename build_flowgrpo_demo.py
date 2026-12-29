@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Build an offline correct-case demo from a completed Exp C Direct evaluation.
 
-Run from the B300 project root. The text replay uses only the Python standard library.
-Add --heatmaps to replay selected examples with the Exp C weights on a GPU.
+Run from the B300 project root. All anomaly examples must pass GT mask screening.
 """
 import argparse
 import base64
 from collections import defaultdict
 import hashlib
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,7 @@ ROOT = Path("runs/flowreg-v3/shared-evidence")
 ANNOTATION = Path("data/mmad/official-20261022/mmad.json")
 IMAGES = Path("data/mmad/images")
 TEMPLATE = Path(__file__).with_name("flowgrpo_demo_template.html")
-OUTPUT = Path("Cascaded-FlowGRPO_ExpC_IO.html")
+OUTPUT = Path("Cascaded-FlowGRPO_ExpC_GT.html")
 DIGEST = "c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143"
 TASKS = {
     "AD": "Anomaly Detection", "DL": "Defect Localization",
@@ -154,11 +154,11 @@ def product(row):
     return row["image"].split("/")[1]
 
 
-def choose(pool):
+def choose(pool, verify=None, per_task=2):
     """Two passes. First seek distinct products, then distinct recorded photo pairs."""
     chosen = {code: [] for code in TASKS}
     used_photos, used_products = set(), set()
-    for round_no in range(2):
+    for round_no in range(per_task):
         def rank(a):
             key, category = a["image"], product(a)
             number = int(Path(key).stem)
@@ -173,7 +173,15 @@ def choose(pool):
         for code in TASKS:
             options = [a for a in pool.get(code, [])
                        if a["image"] not in used_photos and a["ref"] not in used_photos]
-            candidates[code] = sorted(options, key=rank)
+            if verify is not None and code == "AD" and not round_no:
+                options = [a for a in options if "/test/bad/" in a["image"]]
+            ranked = sorted(options, key=rank)
+            # Try different products before running through the entire same class.
+            buckets = defaultdict(list)
+            for row in ranked:
+                buckets[product(row)].append(row)
+            candidates[code] = [row for group in zip_longest(*buckets.values()) for row in group
+                                if row is not None]
             if not round_no:
                 require(options, f"No validated VisA example for {code}. Check the recorded answers and photos.")
 
@@ -197,9 +205,20 @@ def choose(pool):
                 place(code, set())
             return list(owners.values())
 
-        selection = assign(product)
-        if len(selection) != len(TASKS):
-            selection = assign(lambda r: r["ref"])
+        while True:
+            selection = assign(product)
+            if len(selection) != len(TASKS):
+                selection = assign(lambda r: r["ref"])
+            if not round_no and len(selection) < len(TASKS):
+                missing = sorted(set(TASKS) - {row["t"] for row in selection})
+                raise ValueError(f"No distinct, GT-verified set for {missing}. No HTML written.")
+            if verify is None:
+                break
+            failed = [a for a in selection if not verify(a)]
+            if not failed:
+                break
+            for rejected in failed:
+                candidates[rejected["t"]].remove(rejected)
         for a in selection:
             require(not used_photos.intersection((a["image"], a["ref"])), "Repeated input image")
             chosen[a["t"]].append(a)
@@ -210,7 +229,7 @@ def choose(pool):
     return [a for group in chosen.values() for a in group]
 
 
-def add_details(items, pool):
+def add_details(items, pool, verify=None):
     """Use a separate verified answer only for the exact same two input photos."""
     matching = {(a["image"], a["ref"], a["t"]): a
                 for code in ("DL", "DC") for a in pool.get(code, [])}
@@ -221,7 +240,7 @@ def add_details(items, pool):
             if code == a["t"]:
                 continue
             row = matching.get((a["image"], a["ref"], code))
-            if row is not None:
+            if row is not None and (verify is None or verify(row)):
                 a["detail"] = {k: row[k] for k in
                                ("image", "ref", "t", "idx", "q", "en", "gold", "pred", "raw")}
                 break
@@ -237,7 +256,7 @@ def render(items, run_id, tag):
             require(data.startswith(b"\xff\xd8\xff"), f"Expected JPEG: {key}")
             images[key] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
         print(a["t"], a["image"], a["idx"], "pred", a["pred"], "gold", a["gold"])
-    meta = dict(run=run_id, step=tag["step"], weights=tag["flowreg_weights_sha256"],
+    meta = dict(screen="visa-gt-v1", run=run_id, step=tag["step"], weights=tag["flowreg_weights_sha256"],
                 template="random", mode="C-direct", n=39670, annotation=DIGEST)
     payload = json.dumps(dict(meta=meta, q=items, images=images), ensure_ascii=False, separators=(",", ":"))
     template = TEMPLATE.read_text(encoding="utf-8")
@@ -262,8 +281,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", default=os.getenv("FLOW_RUN"), help="12-character Stage 1 run ID")
     parser.add_argument("--out", type=Path, default=OUTPUT, help="Standalone HTML path")
-    parser.add_argument("--heatmaps", action="store_true",
-                        help="Replay selected cases on GPU for predicted focus boxes and Layer-0 comparison maps")
+    parser.add_argument("--heatmaps", action="store_true", help=argparse.SUPPRESS)  # compatibility
+    parser.add_argument("--gt-root", type=Path, default=os.getenv("VISA_GT_ROOT"),
+                        help="Optional VisA root (MMAD or original Data/Masks/Anomaly layout)")
+    parser.add_argument("--per-task", type=int, choices=(1, 2), default=2, help="Max verified cases per task")
+    parser.add_argument("--check-masks", action="store_true", help="Check local mask paths without GPU replay")
     args = parser.parse_args()
     out, tag = select_run(args.run)
     run_id = out.parents[1].name
@@ -272,11 +294,26 @@ def main():
     require(hashlib.sha256(ann).hexdigest() == DIGEST, "official MMAD annotation checksum mismatch")
     annotation = json.loads(ann)
     pool = collect(out, annotation, load_db(out, tag))
-    items = choose(pool)
-    add_details(items, pool)
-    if args.heatmaps:
-        from flowgrpo_demo_maps import add_maps
-        add_maps(items, out.parents[1], annotation, IMAGES)
+    from flowgrpo_demo_gt import eligible_pool, Screen
+    eligible, masks = eligible_pool(pool, annotation, IMAGES, args.gt_root)
+    if args.check_masks:
+        print("Mask path check only. No model run or HTML export.")
+        return
+    from flowgrpo_demo_maps import make_replayer
+    verify = Screen(make_replayer(out.parents[1], annotation, IMAGES), masks, IMAGES)
+    try:
+        items = choose(eligible, verify=verify, per_task=args.per_task)
+        add_details(items, eligible, verify=verify)
+    finally:
+        print(f"Screening: {dict(verify.counts)} | exclusions: {dict(verify.reasons)}")
+    for a in items:
+        require(a.get("map"), "missing Heatmap")
+        if "/test/bad/" in a["image"]:
+            require(a.get("gt") and a.get("bbox"), "missing verified BBox")
+            g = a["gt"]
+            print(f"PASS {a['t']} {a['image']} BBox IoU {g['box_iou']:.3f} "
+                  f"GT coverage {g['coverage']:.1%} peak in GT")
+    print("GT-screened defects:", sum("gt" in a for a in items), "| Heatmaps:", len(items))
     path = save(args.out, render(items, run_id, tag), run_id, tag["step"])
     print("HTML:", path.resolve(), len(items), "verified answers from all seven tasks")
 
@@ -284,5 +321,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, TypeError, IndexError, sqlite3.Error) as exc:
+    except (ValueError, KeyError, OSError, TypeError, IndexError, sqlite3.Error, RuntimeError, ImportError) as exc:
         raise SystemExit(f"Demo export stopped: {exc}") from exc

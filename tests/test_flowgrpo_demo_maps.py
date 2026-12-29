@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -52,11 +52,79 @@ class MapTests(unittest.TestCase):
                    vis_mask_compact=torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 0]]),
                    span_grids=[{"qry": (2, 3)}])
         self.assertEqual(maps._query_map(ctx),
-                         dict(h=2, w=3, values=[0, 51, 102, 153, 204, 255], kind="flowreg_query_saliency"))
+                         dict(h=2, w=3, values=[0, 51, 102, 153, 204, 255], peak_index=5,
+                              kind="flowreg_query_saliency"))
         for change in (dict(span_grids=[{"qry": (3, 3)}]), dict(vis_saliency=None),
                        dict(vis_saliency=torch.ones(1, 9)), dict(vis_saliency=torch.full((1, 9), torch.nan))):
             with self.assertRaises(ValueError):
                 maps._query_map({**ctx, **change})
+
+    def test_peak_precedes_quantization_and_breaks_exact_ties_by_first_index(self):
+        ctx = dict(vis_saliency=torch.tensor([[99., 0., 0.9999, 1., 1.]]),
+                   vis_roles_compact=torch.tensor([[1, 2, 2, 2, 2]]),
+                   vis_mask_compact=torch.ones(1, 5), span_grids=[{"qry": (2, 2)}])
+        grid = maps._query_map(ctx)
+        self.assertEqual(grid["values"], [0, 255, 255, 255])
+        self.assertEqual(grid["peak_index"], 2)
+        self.assertEqual(grid["values"][grid["peak_index"]], 255)
+
+    def test_replayer_loads_once_and_prepares_only_the_original_question(self):
+        key = "VisA/pcb1/test/bad/001.JPG"
+        question = dict(Question="target", Options={"A": "a", "B": "b"}, Answer="A", type="Defect Analysis")
+        entry = dict(conversation=[dict(question, Question="other"), question], random_templates=["ref"])
+        item = dict(image=key, idx=1, ref="ref", t="DA", task=question["type"], q="target",
+                    en=question["Options"], pred="A", gold="A")
+        processor = Mock()
+        processor.tokenizer.convert_tokens_to_ids.return_value = 99
+        processor.apply_chat_template.side_effect = lambda messages, **k: str(messages[0]["content"])
+        processor.side_effect = lambda text, **k: dict(
+            input_ids=torch.tensor([list(text[0].encode())]), pixel_values=torch.ones(1, 3),
+            image_grid_thw=torch.tensor([[1, 2, 2], [1, 2, 4]]))
+        model = Mock()
+        letters = iter(["A", "B"])
+
+        def generate(wrapper, proc, items, pad, **kwargs):
+            self.assertIsNone(wrapper.snapshot)
+            qa, = items
+            self.assertEqual(qa["idx"], 1)
+            for k, v in full["inputs"].items():
+                self.assertTrue(torch.equal(v, qa["inputs"][k]))
+            wrapper.snapshot = dict(vis_saliency=torch.tensor([[5., 0., 1.]]),
+                                    vis_roles_compact=torch.tensor([[1, 2, 2]]), vis_mask_compact=torch.ones(1, 3),
+                                    span_grids=[{"qry": (1, 2)}], spatial_pred=dict(
+                                        focus_gate=torch.tensor([0.8]), box_xyxy=torch.tensor([[0., 0., 1., 1.]])))
+            letter = next(letters)
+            return [(key, 1, "ref", question["type"], "A", letter, letter)]
+
+        with patch.object(ev.Image, "open"), patch.object(maps, "_load", return_value=(model, processor, 0)) as load, \
+                patch.object(ev, "generate_batch_with_oom_fallback", side_effect=generate):
+            full = ev.preprocess_image_questions(processor, Path("."), key, entry, allow_prefix_cache=False)[1]
+            processor.reset_mock()
+            replay = maps.make_replayer(".", {key: entry}, ".")
+            self.assertTrue(replay(item))
+            self.assertIsNone(model.snapshot)
+            self.assertIn("map", item)
+            self.assertIn("bbox", item)
+            self.assertFalse(replay(item))
+            self.assertNotIn("map", item)
+            self.assertNotIn("bbox", item)
+            self.assertIsNone(model.snapshot)
+            self.assertEqual(len(entry["conversation"]), 2)
+            self.assertEqual(processor.call_count, 2)
+            load.assert_called_once()
+
+    def test_strict_replay_propagates_load_and_memory_errors(self):
+        with patch.object(maps, "_load", side_effect=ValueError("checkpoint mismatch")):
+            with self.assertRaisesRegex(ValueError, "checkpoint mismatch"):
+                maps.make_replayer(".", {}, ".")
+        model = Mock()
+        with patch.object(maps, "_load", return_value=(model, None, 0)), \
+                patch.object(maps, "_replay", return_value={}), \
+                patch.object(maps, "_query_map", side_effect=torch.cuda.OutOfMemoryError("oom")):
+            replay = maps.make_replayer(".", {"query": {}}, ".")
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                replay(dict(image="query", idx=0))
+            self.assertIsNone(model.snapshot)
 
     def test_capture_preserves_generation_and_reads_real_flowreg_grid(self):
         class Replay(maps._Capture, ev.FlowRegWrapper):
@@ -90,7 +158,7 @@ class MapTests(unittest.TestCase):
             ckpt = folder / "C/best_direct"
             ckpt.mkdir(parents=True)
             (ckpt / "flowreg_weights.pt").write_bytes(b"changed")
-            with patch.object(maps, "check_run", return_value=(folder, {"flowreg_weights_sha256": "0"*64})):
+            with patch("build_flowgrpo_demo.check_run", return_value=(folder, {"flowreg_weights_sha256": "0"*64})):
                 with self.assertRaisesRegex(ValueError, "on-disk"):
                     maps._checkpoint(folder, folder)
 

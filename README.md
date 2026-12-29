@@ -98,28 +98,40 @@ bash scripts/ad-yk-2027/experiment.sh status
 
 ## Cascaded-FlowGRPO의 Shared Defect Evidence
 
-### B300에서 Exp C 정답 사례로 시연용 HTML 만들기
+### B300에서 Exp C의 응답과 불량 위치를 검증하고 시연용 HTML 만들기
 
-MMAD Random 1-Shot의 `C-direct` 평가가 끝난 뒤 프로젝트 루트에서 실행합니다.
+MMAD Random 1-Shot의 `C-direct` 평가가 끝난 뒤 B300에서 실행합니다. 추론에 쓸 GPU와 같은 평가의 `best_direct` checkpoint, VisA 이미지와 GT Mask가 필요합니다.
 
 ```bash
+cd /group-volume/sdp-ai-vision/younkwan/sdp-ai-vision/emnlp2027 && \
 git -C scripts/ad-yk-2027 pull --ff-only origin main && \
-.venv/bin/python -B scripts/ad-yk-2027/build_flowgrpo_demo.py --heatmaps
+.venv/bin/python -B -u scripts/ad-yk-2027/build_flowgrpo_demo.py
 ```
 
-마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_IO.html`입니다. 시연에는 모델이 정답을 맞힌 VisA 문항만 사용합니다. Task마다 최대 두 문항을 골라 서로 다른 제품을 우선 배정하고, 양품과 검사품 사진을 재사용하지 않습니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
+마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_GT.html`입니다. 이전 버전의 HTML에는 GT 검증 정보가 없어 B300에서 새로 만들어야 합니다.
 
-왼쪽 **입력**에는 비교할 양품(Reference Image) 한 장, 검사품(Query Image) 한 장, 질문과 보기가 있습니다. 오른쪽 **모델 출력**에는 평가 기록에 저장된 응답 문자와 해당 보기의 뜻이 나타납니다. **실제 입력과 출력 보기**에서 영어 원문과 응답 기록을 확인할 수 있습니다. **자동 시연**을 누르면 7초마다 다음 Task로 넘어갑니다.
+- 입력 화면에는 실제 양품(Reference Image), 검사품(Query Image), 질문과 보기가 나옵니다. 두 사진은 원본 그대로입니다.
+- 출력 화면에는 평가 기록에 저장된 응답과 그에 해당하는 보기가 나옵니다. 불량 사진에서는 **BBox**, **Heatmap**, **GT Mask**를 각각 켜거나 겹쳐 볼 수 있습니다. 사진을 누르면 확대됩니다.
+- 노란 BBox는 모델의 Spatial Head가 자세히 살펴보도록 선택한 영역입니다. Heatmap은 Layer 0에서 얻은 Query 패치별 특징 차이입니다. 붉은색일수록 그 사진에서 차이가 큽니다. 초록색 GT Mask는 데이터셋에 표시된 실제 불량 영역입니다. 정상 사진(OC, OA와 일부 AD)에서는 Heatmap만 볼 수 있습니다.
+- **실제 입력과 출력 보기**에서 영어 원문과 응답 기록, 불량 사진의 BBox 좌표와 GT 포함 픽셀 수를 확인할 수 있습니다. **자동 시연**은 7초마다 다음 Task로 넘어갑니다.
 
-`--heatmaps`를 쓰면 B300에서 선택한 문항만 Exp C의 `best_direct`로 다시 추론합니다. 기존 응답을 재현하고 유효한 값이 있을 때만 **출력**에 그림을 표시합니다. 입력 사진은 원본 그대로입니다.
+#### 시연 사례를 고르는 기준
 
-- **BBox**는 Spatial Head가 추정한 불량 후보 영역입니다. AD·DL·DC·DD·DA의 불량 사진 중 focus gate가 0.5 이상이고 좌표가 유효할 때만 노란 테두리를 표시합니다. 이 기준은 화면에 표시할 후보를 고르는 데만 사용합니다. 객관식 정답 여부와 박스 경계의 정확도는 별개입니다.
-- **Heatmap**의 색은 FlowReg의 Layer 0 비교 모듈이 계산한 Query patch별 특징 차이입니다. 사진마다 최솟값과 최댓값으로 색 범위를 정하므로 불량 확률이나 정확한 경계를 뜻하지 않습니다.
-- 둘 다 있으면 BBox가 먼저 표시됩니다. 같은 사진 두 장을 사용한 위치(DL) 또는 유형(DC) 문항에서 모델이 답을 맞혔을 때만 그 답을 보충 설명으로 붙입니다.
+`runs/flowreg-v3/shared-evidence/<ID>/mmad/C-direct/`의 평가 기록과 `C/checkpoint_provenance.json`을 대조합니다. Step 0에서 평가했거나 checkpoint가 일치하지 않는 실행은 제외합니다. 공식 정답과 저장된 응답이 일치한 VisA 문항을 같은 checkpoint로 다시 추론해 같은 응답과 Heatmap을 얻은 경우만 사용합니다.
 
-터미널의 `Verified focus boxes`와 `Verified Query maps`에서 표시 가능한 개수를 확인하세요. GPU가 없거나 재실행을 생략할 때는 `--heatmaps`를 빼면 됩니다. 이때는 원본 사진과 저장된 텍스트 결과만 담깁니다.
+AD·DL·DC·DD·DA의 불량 사진은 아래 세 조건을 모두 충족해야 합니다.
 
-스크립트는 `runs/flowreg-v3/shared-evidence/<ID>/mmad/C-direct/`의 평가 기록과 `C/checkpoint_provenance.json`을 대조합니다. Step 0, 모델 불일치, 일부 Task의 정답 누락 시 생성을 중단합니다. 유효한 실행이 여러 개면 마지막 명령에 `--run <ID>`를 추가하세요. ID는 Stage 1 가중치 SHA-256의 첫 12자리입니다.
+1. Spatial Head의 focus gate가 0.5 이상이고, 예측 BBox와 GT Mask의 모든 불량 픽셀을 감싼 최소 사각형의 IoU가 0.50 이상입니다.
+2. 예측 BBox 안에 GT Mask 불량 픽셀의 80% 이상이 들어갑니다. 불량 영역이 여러 개면 모두 합쳐 계산합니다.
+3. 화면 표시용으로 값을 반올림하기 전 Heatmap 최고점 패치의 중심이 GT Mask의 불량 픽셀과 예측 BBox 안에 모두 있습니다. Heatmap 전체의 Segmentation 정확도를 측정하는 기준은 아닙니다.
+
+GT Mask는 시연 사례를 고르고 결과를 비교하는 데만 씁니다. 모델 입력이나 BBox 보정에는 쓰지 않습니다. Training Protocol, Evaluation Protocol, 39,670문항의 공식 점수는 그대로 유지합니다. 선별한 사례로 전체 정확도를 추정할 수 없습니다.
+
+Task마다 최대 두 문항을 고릅니다. 서로 다른 제품을 우선 배정하고 양품과 검사품 사진을 재사용하지 않습니다. 탈락한 문항이 많으면 GPU 실행 시간이 길어질 수 있습니다. 7개 Task 중 하나라도 조건을 만족하는 사례가 없으면 기준을 유지하고 새 HTML을 저장하지 않습니다.
+
+- `--check-masks`로 GPU 추론 전에 GT Mask 경로만 확인할 수 있습니다. 기본 경로는 `data/mmad/images/VisA/<제품>/ground_truth/bad/<번호>.png`입니다.
+- 원본 VisA를 따로 보관한다면 `--gt-root /path/to/VisA`를 붙입니다. 그 아래 `<제품>/Data/Masks/Anomaly/<번호>.png`에서도 찾습니다. 실제 선별 시 해상도가 다르거나 비어 있는 Mask는 제외합니다.
+- 유효한 실행이 여러 개면 `--run <ID>`를 붙이세요. ID는 Stage 1 가중치 SHA-256의 첫 12자리입니다. `--per-task 1`은 Task별로 한 문항씩만 찾습니다.
 
 ### B300에서 Exp C와 Exp D를 연속 실행하기
 

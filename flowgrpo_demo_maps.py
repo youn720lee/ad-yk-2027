@@ -1,4 +1,4 @@
-"""Optional read-only Exp C replay for the offline MMAD demo.
+"""Read-only Exp C replay for the offline MMAD demo.
 
 The Query side of FlowReg's L0 comparison has a per-image display scale.
 SpatialApertureHead predicts an internal zoom region, not a detector box.
@@ -9,7 +9,10 @@ import math
 from pathlib import Path
 import sqlite3
 
-from build_flowgrpo_demo import DIGEST, check_run, read, require
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
 class _Capture:
@@ -38,13 +41,18 @@ def _query_map(ctx):
     # insert_register_tokens resolves (height, width) from the actual merged
     # image_grid_thw. Visual token packing preserves row-major patch order.
     h, w = map(int, grids[0]["qry"])
-    x = sal[0, (roles[0] == 2) & mask[0].bool()].detach().float().cpu()
+    x = sal[0, (roles[0] == 2) & mask[0].bool()].detach().cpu()
     require(h > 0 and w > 0 and h * w == x.numel(), "Query patch count differs from grid")
     require(torch.isfinite(x).all().item(), "non-finite Query saliency")
+    # argmax returns the first exact maximum. A weaker patch may also round
+    # to 255, so never recover the peak from the display bytes.
+    peak_index = int(x.argmax().item())
+    x = x.double()
     low, high = torch.aminmax(x)
     require((high - low).item() > 1e-6, "flat Query saliency")
     values = ((x - low) / (high - low) * 255).round().to(torch.uint8).tolist()
-    return dict(h=h, w=w, values=values, kind="flowreg_query_saliency")
+    require(values[peak_index] == 255, "Query peak inconsistent with display scale")
+    return dict(h=h, w=w, values=values, peak_index=peak_index, kind="flowreg_query_saliency")
 
 
 def _focus_box(ctx):
@@ -66,6 +74,7 @@ def _focus_box(ctx):
 
 
 def _checkpoint(run_dir, images_root):
+    from build_flowgrpo_demo import DIGEST, check_run, read
     from evaluate_adapter import file_hash
 
     out, tag = check_run(run_dir)
@@ -128,12 +137,17 @@ def _load(run_dir, images_root, ev):
 def _replay(ev, loaded, item, entry, images_root):
     model, processor, pad = loaded
     key, idx = item["image"], item["idx"]
-    require(entry["conversation"][idx]["Question"] == item["q"], "different question")
-    # Use the evaluator's full processor path, with no prefix caching.
-    qa = ev.preprocess_image_questions(processor, images_root, key, entry,
-                                       allow_prefix_cache=False, thinking=False, template="random")[idx]
+    require(type(idx) is int and 0 <= idx < len(entry["conversation"]), "invalid question index")
+    question = entry["conversation"][idx]
+    require(question["Question"] == item["q"], "different question")
+    # MMAD builds a separate one-turn prompt for each question. Run the full
+    # processor for this one only, then restore the original DB index.
+    prompt_entry = dict(entry, conversation=[question])
+    prompt_entry.pop("mask_path", None)
+    qa, = ev.preprocess_image_questions(processor, images_root, key, prompt_entry,
+                                        allow_prefix_cache=False, thinking=False, template="random")
+    qa["idx"] = idx
     require(qa["ref"] == item["ref"] and qa["options"] == item["en"], "different reference/options")
-    model.snapshot = None
     row, = ev.generate_batch_with_oom_fallback(model, processor, [qa], pad, max_new_tokens=16)
     require(row[:5] == (key, idx, item["ref"], item["task"], item["gold"]), "different replay row")
     require(row[5] and row[5] == item["pred"], f"Direct prediction mismatch ({row[5]!r})")
@@ -148,8 +162,34 @@ def _attach(item, ctx):
     for name, extract in outputs:
         try:
             item[name] = extract(ctx)
-        except (ValueError, TypeError, IndexError, AttributeError, RuntimeError) as exc:
+        except (ValueError, TypeError, IndexError, AttributeError) as exc:
             print("SKIP", name, item["image"], item["idx"], exc)
+
+
+def make_replayer(run_dir, annotation, images_root):
+    """Load once. True means Direct matched. The map and box are independent."""
+    import flowreg_eval_fast as ev
+
+    images_root = Path(images_root)
+    loaded = _load(Path(run_dir), images_root, ev)
+    model = loaded[0]
+
+    def replay(item):
+        item.pop("map", None)
+        item.pop("bbox", None)
+        model.snapshot = None
+        try:
+            ctx = _replay(ev, loaded, item, annotation[item["image"]], images_root)
+            _attach(item, ctx)
+            return True
+        except (ValueError, TypeError, IndexError, KeyError, OSError) as exc:
+            print("SKIP replay", item.get("image"), item.get("idx"), type(exc).__name__, exc)
+            return False
+        finally:
+            # No CUDA tensors should persist between independently selected rows.
+            model.snapshot = None
+
+    return replay
 
 
 def add_maps(items, run_dir, annotation, images_root):
@@ -162,17 +202,9 @@ def add_maps(items, run_dir, annotation, images_root):
         print("Verified focus boxes: 0 / 0")
         return
     try:
-        import flowreg_eval_fast as ev
-        images_root = Path(images_root)
-        loaded = _load(Path(run_dir), images_root, ev)
+        replay = make_replayer(run_dir, annotation, images_root)
         for item in items:
-            try:
-                ctx = _replay(ev, loaded, item, annotation[item["image"]], images_root)
-                _attach(item, ctx)
-            except ev.torch.cuda.OutOfMemoryError:
-                raise
-            except Exception as exc:
-                print("SKIP replay", item["image"], item["idx"], type(exc).__name__, exc)
+            replay(item)
     except Exception as exc:
         print("SKIP remaining replays:", type(exc).__name__, exc)
     print("Verified Query maps:", sum("map" in item for item in items), "/", len(items))
