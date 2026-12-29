@@ -18,7 +18,7 @@ ROOT = Path("runs/flowreg-v3/shared-evidence")
 ANNOTATION = Path("data/mmad/official-20261022/mmad.json")
 IMAGES = Path("data/mmad/images")
 TEMPLATE = Path(__file__).with_name("flowgrpo_demo_template.html")
-OUTPUT = Path("Cascaded-FlowGRPO_ExpC_Demo.html")
+OUTPUT = Path("Cascaded-FlowGRPO_ExpC_Visual.html")
 DIGEST = "c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143"
 TASKS = {
     "AD": "Anomaly Detection", "DL": "Defect Localization",
@@ -28,7 +28,7 @@ TASKS = {
 CODES = {v: k for k, v in TASKS.items()}
 CODES.update({"Object Details": "OA", "Object Structure": "OA"})
 # Prefer concise questions with Korean translations in the UI. No predicted answers here.
-PREFERRED = {1: [0, 1, 2, 4, 5, 6], 4: [0, 1, 4, 5, 8], 2: [1, 3, 5], 3: [0, 1, 6]}
+PREFERRED = {1: [50, 54, 0, 1, 2, 4, 5, 6], 4: [0, 1, 4, 5, 8], 2: [1, 3, 5], 3: [0, 1, 6]}
 ANSWER = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-E])(?:\s*$|[.):])")
 
 
@@ -143,14 +143,16 @@ def choose(pool):
     coverage = defaultdict(set)
     for code, rows in pool.items():
         for row in rows:
-            coverage[row["image"]].add(code)
+            coverage[row["image"], row["ref"]].add(code)
 
     def rank(a):
         key = a["image"]
         number = int(Path(key).stem)
         order = [11, 13] if "/good/" in key else PREFERRED[int(key.split("/")[1][-1])]
-        return (number not in order, -len(coverage[key]),
-                order.index(number) if number in order else 100, len(str(a["en"])), key, a["idx"])
+        # Rank image pairs identically across tasks. Never use another image's
+        # localization to illustrate a classification or an appearance answer.
+        return (-len(coverage[key, a["ref"]]), order.index(number) if number in order else 100,
+                key, a["ref"], a["idx"])
 
     items = []
     for code in TASKS:

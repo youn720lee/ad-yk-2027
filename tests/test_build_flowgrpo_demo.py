@@ -64,6 +64,14 @@ class DemoTests(unittest.TestCase):
             self.assertNotIn("</script>", output)
             self.assertEqual("</script>", json.loads(output)["meta"]["run"])
 
+    def test_prefers_shared_image_pair_for_related_answers(self):
+        complete = "VisA/pcb1/test/bad/001.JPG"
+        partial = "VisA/pcb1/test/bad/050.JPG"
+        pool = {t: [dict(t=t, image=complete, ref="same", idx=0),
+                    dict(t=t, image=partial, ref=t, idx=0)] for t in demo.TASKS}
+        rows = demo.choose(pool)
+        self.assertEqual([r["image"] for r in rows[::2]], [complete] * 7)
+
     def test_repeat_export_preserves_older_html(self):
         target = self.root / "demo.html"
         target.write_text("older")

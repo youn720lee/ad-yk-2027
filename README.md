@@ -107,7 +107,11 @@ git -C scripts/ad-yk-2027 pull --ff-only origin main && \
 .venv/bin/python -B scripts/ad-yk-2027/build_flowgrpo_demo.py
 ```
 
-마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_Demo.html`입니다. 이 파일은 모델이 맞힌 VisA PCB 사례를 7개 Task별로 최대 2개씩 담습니다. 사진, 질문, 모델 응답을 오프라인에서 재생합니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
+마지막 줄의 `HTML:` 뒤에 표시된 파일 하나를 사내 PC로 옮겨 브라우저에서 여세요. 기본 파일명은 `Cascaded-FlowGRPO_ExpC_Visual.html`입니다. 모델이 맞힌 VisA PCB 사례를 7개 Task별로 최대 2개씩 담습니다. 선별한 사례로 전체 정확도를 추정할 수는 없습니다.
+
+파일을 열면 양품과 검사품 사진, 입력 질문, 모델의 응답 문자와 그 뜻이 바로 보입니다. **자동 시연**을 누르면 7초마다 다음 Task로 넘어갑니다. **원문 입력·출력**에서 평가할 때 쓴 영어 문항과 모델의 원본 출력을 확인할 수 있습니다.
+
+같은 Query Image와 Reference Image를 사용한 문항만 한 화면에 묶습니다. 두 사진의 확대 영역은 DL 또는 OA가 답한 위치 표현을 바탕으로 정한 대략적인 구역입니다. 모델이 직접 출력한 좌표는 없습니다. 위치를 특정할 수 없으면 사진 중앙을 확대합니다.
 
 스크립트는 `runs/flowreg-v3/shared-evidence/<ID>/mmad/C-direct/`의 평가 기록과 `C/checkpoint_provenance.json`을 대조합니다. Step 0, 모델 불일치, 일부 Task의 정답 누락 시 생성을 중단합니다. 유효한 실행이 여러 개면 마지막 명령에 `--run <ID>`를 추가하세요. ID는 Stage 1 가중치 SHA-256의 첫 12자리입니다.
 
