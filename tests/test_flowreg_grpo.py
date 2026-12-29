@@ -165,7 +165,11 @@ class FlowRegGRPOTests(unittest.TestCase):
     def test_shared_evidence_direct_and_think_pathwise_update(self):
         self._check_coupled_update(shared=True)
 
-    def _check_coupled_update(self, shared):
+    def test_patch_contribution_direct_and_think_pathwise_update(self):
+        self._check_coupled_update(shared=False, patch_mode=True)
+
+    def _check_coupled_update(self, shared, patch_mode=False):
+        platonic = shared or patch_mode
         torch.manual_seed(99)
         base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
         for p in base.parameters():
@@ -177,13 +181,14 @@ class FlowRegGRPOTests(unittest.TestCase):
 
         mod = FlowRegModule(
             hidden_size=24,
-            num_registers=24 if shared else 4,
+            num_registers=24 if platonic else 4,
             layer_idx=2,
             mode="flow",
             flow_dim=16,
-            num_blocks=4 if shared else 2,
-            platonic_subspaces=shared,
+            num_blocks=4 if platonic else 2,
+            platonic_subspaces=platonic,
             shared_defect_evidence=shared,
+            patch_contribution=patch_mode,
             num_heads=4,
             ode_steps=4,
             condition_on_question=True,
@@ -268,7 +273,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             beta_flow=0.04,
             beta_tok=0.02,
             token_micro_batch=8,
-            pathwise_flow=shared,
+            pathwise_flow=platonic,
         )
         upd = fg.update_bilevel_policy(
             wrapper=wrapper,

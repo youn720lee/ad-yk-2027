@@ -41,6 +41,14 @@ def test_rejects_wrong_or_missing_evidence(bbox, patch, msg):
         validate_location(defect(), bbox, patch)
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_patch_map_uses_the_same_gt_screen(fallback):
+    kwargs = dict(kind="patch_contribution", fallback=fallback)
+    assert validate_location(defect(), box(), dict(heat(), **kwargs))["peak_hit"]
+    with pytest.raises(Reject, match="off defect"):
+        validate_location(defect(), box(), dict(heat(11), **kwargs))
+
+
 def test_peak_must_land_on_an_actual_defect_pixel_inside_the_prediction():
     m = defect()
     m[3, 3] = False

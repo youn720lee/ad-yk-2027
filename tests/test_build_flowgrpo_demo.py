@@ -9,6 +9,16 @@ import build_flowgrpo_demo as demo
 
 
 class DemoTests(unittest.TestCase):
+    def test_patch_run_requires_explicit_switch_and_ignores_legacy_env(self):
+        with patch.dict("os.environ", FLOW_RUN="123456789abc"), \
+                patch.object(demo, "check_run", side_effect=ValueError("stop before loading")) as check:
+            for flags, expected in [([], demo.ROOT / "123456789abc"), (["--patch-contribution"], demo.PATCH_ROOT)]:
+                with patch("sys.argv", ["demo", *flags]), self.assertRaisesRegex(ValueError, "stop before"):
+                    demo.main()
+                check.assert_called_with(expected)
+            with self.assertRaisesRegex(ValueError, "12-character"):
+                demo.select_run("patch-contribution")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

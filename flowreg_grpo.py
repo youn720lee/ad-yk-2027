@@ -2324,11 +2324,15 @@ def options():
     if not (args.init_ckpt / "flowreg_weights.pt").is_file():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     config_path = args.init_ckpt / "flowreg_config.json"
+    args.patch_contribution = False
     if args.shared_defect_evidence and not config_path.is_file():
         p.error(f"Missing FlowReg config: {config_path}")
     if config_path.is_file():
         init_config = json.loads(config_path.read_text(encoding="utf-8"))
+        args.patch_contribution = bool(init_config.get("patch_contribution"))
         args.shared_defect_evidence = args.shared_defect_evidence or bool(init_config.get("shared_defect_evidence"))
+        if args.patch_contribution and args.shared_defect_evidence:
+            p.error("Do not enable Shared Defect Evidence on a patch contribution checkpoint")
         if args.shared_defect_evidence:
             try:
                 validate_shared_defect_evidence(**init_config)
@@ -2954,7 +2958,7 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     mods = [FlowRegModule.from_pretrained(d, map_location="cpu") for d in dirs]
     ref_cfg = mods[0].config
     for m in mods[1:]:
-        for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence"):
+        for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence", "patch_contribution"):
             if m.config.get(k_chk) != ref_cfg.get(k_chk):
                 raise ValueError(f"Incompatible FlowReg config key {k_chk}: {m.config.get(k_chk)} vs {ref_cfg.get(k_chk)}")
 
@@ -3045,13 +3049,15 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     return {"out_dir": str(out_p), "num_ckpts": len(dirs), "lora_pairs_merged": lora_merged_count}
 
 
-def _load_grpo_policy(directory, device, *, shared_defect_evidence, initial=False):
+def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contribution=False, initial=False):
     """Only Stage 1 inputs may opt in. Resumed policies and anchors must match."""
     policy = FlowRegModule.from_pretrained(
         directory, map_location=device, enable_shared_defect_evidence=initial and shared_defect_evidence
     )
     if policy.config.get("shared_defect_evidence", False) != shared_defect_evidence:
         raise ValueError(f"Shared Defect Evidence mismatch in {directory}. Use a fresh --out directory.")
+    if policy.config.get("patch_contribution", False) != patch_contribution:
+        raise ValueError(f"Patch contribution mismatch in {directory}. Use a fresh --out directory.")
     return policy.to(device)
 
 
@@ -3092,11 +3098,16 @@ def run(args):
     run_file = args.out / "run.json"
     prev = json.loads(run_file.read_text(encoding="utf-8")) if run_file.is_file() else None
     shared = args.shared_defect_evidence
+    operators = dict(shared_defect_evidence=shared, patch_contribution=args.patch_contribution)
+    if prev is not None and prev.get("args", {}).get("patch_contribution", False) != args.patch_contribution:
+        raise ValueError(f"Patch contribution changed. Use a fresh --out directory: {args.out}")
     if prev is not None and prev.get("args", {}).get("shared_defect_evidence", False) != shared:
         raise ValueError(f"Shared Defect Evidence changed. Use a fresh --out directory: {args.out}")
     final_dir = args.out / "final"
     if (final_dir / "flowreg_weights.pt").is_file():
         final_cfg = json.loads((final_dir / "flowreg_config.json").read_text(encoding="utf-8"))
+        if final_cfg.get("patch_contribution", False) != args.patch_contribution:
+            raise ValueError(f"Patch contribution mismatch in {final_dir}. Use a fresh --out directory.")
         if final_cfg.get("shared_defect_evidence", False) != shared:
             raise ValueError(f"Shared Defect Evidence mismatch in {final_dir}. Use a fresh --out directory.")
         print(f"Already complete: {final_dir}", flush=True)
@@ -3186,8 +3197,8 @@ def run(args):
 
     device = next(base_model.parameters()).device
     # Both policies start with the same operator, including Step 0 and KL replay.
-    flowreg = _load_grpo_policy(active_load_dir, device, shared_defect_evidence=shared, initial=last_ckpt is None)
-    flowreg_ref = _load_grpo_policy(args.init_ckpt, device, shared_defect_evidence=shared, initial=True).eval()
+    flowreg = _load_grpo_policy(active_load_dir, device, initial=last_ckpt is None, **operators)
+    flowreg_ref = _load_grpo_policy(args.init_ckpt, device, initial=True, **operators).eval()
     for p in flowreg_ref.parameters():
         p.requires_grad_(False)
 
@@ -3323,7 +3334,7 @@ def run(args):
             if int(nxt_stage["stage_idx"]) > 0:
                 anch_dir = args.out / f"stage_{int(nxt_stage['stage_idx'])}_anchor"
                 if (anch_dir / "flowreg_weights.pt").is_file():
-                    flowreg_ref = _load_grpo_policy(anch_dir, device, shared_defect_evidence=shared).eval()
+                    flowreg_ref = _load_grpo_policy(anch_dir, device, **operators).eval()
                     for p in flowreg_ref.parameters():
                         p.requires_grad_(False)
                     if train_lora and (anch_dir / "lora_adapter").is_dir():

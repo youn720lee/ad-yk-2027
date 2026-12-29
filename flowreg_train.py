@@ -52,6 +52,7 @@ from flowreg_eval_fast import (
 )
 from flowreg_model import (
     FlowRegModule,
+    validate_patch_contribution,
     FlowRegWrapper,
     PlatonicAlignmentBank,
     RegisterDispersionBank,
@@ -1095,7 +1096,7 @@ def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, 
     return "\n".join(lines)
 
 
-def options():
+def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("static", "mse", "flow"))
     parser.add_argument("--base", type=Path, default=Path("models/Qwen3-VL-8B-Instruct"))
@@ -1133,6 +1134,8 @@ def options():
     parser.add_argument("--platonic-subspaces", dest="platonic_subspaces", action="store_true", default=False,
                         help="Partition K registers into (R_eq, R_sp, R_mo) with mid-depth SpatialApertureHead progressive zoom")
     parser.add_argument("--no-platonic-subspaces", dest="platonic_subspaces", action="store_false")
+    parser.add_argument("--patch-contribution", action="store_true",
+                        help="Use a shared patch contribution map for the spatial box and morphology read.")
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
     parser.add_argument("--robust-snr-l0", dest="robust_snr_l0", action="store_true", default=True,
@@ -1257,7 +1260,7 @@ def options():
     parser.add_argument("--eval-every", type=int, default=150, help="Optimizer steps between val evals")
     parser.add_argument("--val-max-images", type=int, default=300)
     parser.add_argument("--seed", type=int, default=17)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.v1_compat:
         args.noise_sigma = 0.05
@@ -1371,7 +1374,7 @@ def options():
     elif args.grounded_flow or args.platonic_flow:
         # Confound-Free Unified 4-Pillar Platonic Multi-Scale Spatial-Zoom FlowReg:
         # DeepStack Multi-Scale L0 + Self-Context & Spatial-Mass + Mid-ODE SpatialApertureHead + Platonic 3-Subspace Alignment
-        explicit_cli = {tok.split("=")[0] for tok in sys.argv[1:] if tok.startswith("--")}
+        explicit_cli = {tok.split("=")[0] for tok in (sys.argv[1:] if argv is None else argv) if tok.startswith("--")}
         args.grounded_flow = True
         args.use_l0_comparison = True
         args.robust_snr_l0 = True
@@ -1416,6 +1419,11 @@ def options():
     if args.prompt_cross_attn:
         args.condition_on_question = True
 
+    if args.patch_contribution:
+        try:
+            validate_patch_contribution(**vars(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.out is None:
         tag = f"{args.mode}-L{args.layer_idx}-K{args.num_registers}"
         if args.use_l0_comparison:
@@ -1459,7 +1467,7 @@ def options():
             tag += f"-S{args.num_slots}G"
         if args.lora_r > 0:
             tag += f"-LoRA{args.lora_r}"
-        args.out = args.data_dir.parent / tag
+        args.out = args.data_dir.parent / (tag + "-patch" if args.patch_contribution else tag)
     if args.mode == "static":
         args.lambda_align = 0.0
     if (
@@ -2629,6 +2637,7 @@ def run(args):
             self_context_l0=args.self_context_l0,
             spatial_mass_l0=args.spatial_mass_l0,
             platonic_subspaces=args.platonic_subspaces,
+            patch_contribution=args.patch_contribution,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -2720,7 +2729,7 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, patch={args.patch_contribution}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
         f"L0_CrossAttn={args.use_l0_comparison} (ds={args.deepstack_l0}, self={args.self_context_l0}, sp_mass={args.spatial_mass_l0}, snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
         f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
         f"ref_jit={getattr(args, 'intra_cat_ref_prob', 0.0):.2f} | lat_logical={args.latent_logical_prob:.2f} | "
@@ -2777,6 +2786,8 @@ def run(args):
         target_d = args.out / subdir_name
         tmp_d = Path(tempfile.mkdtemp(prefix=f".{subdir_name}-", dir=args.out))
         flowreg.save_pretrained(tmp_d)
+        if args.patch_contribution:
+            write_json(tmp_d / "selection.json", dict(tag=subdir_name, step=int(step)))
         if hasattr(base_model, "peft_config"):
             base_model.save_pretrained(tmp_d / "lora_adapter")
         if target_d.exists():

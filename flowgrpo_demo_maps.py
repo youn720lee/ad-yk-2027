@@ -1,6 +1,7 @@
 """Read-only Exp C replay for the offline MMAD demo.
 
-The Query side of FlowReg's L0 comparison has a per-image display scale.
+Query maps use a per-image display scale. Patch runs expose the actual
+spatial readout, including its fallback, instead of the L0 comparison.
 SpatialApertureHead predicts an internal zoom region, not a detector box.
 """
 from contextlib import closing, contextmanager
@@ -33,8 +34,18 @@ def _query_map(ctx):
     import torch
 
     require(ctx, "no prefill captured")
-    sal, roles, mask = (ctx.get(k) for k in ("vis_saliency", "vis_roles_compact", "vis_mask_compact"))
-    require(torch.is_tensor(sal) and sal.ndim == 2 and sal.shape[0] == 1, "no single-image L0 saliency")
+    roles, mask = ctx.get("vis_roles_compact"), ctx.get("vis_mask_compact")
+    spatial = ctx.get("spatial_pred") or {}
+    if "patch_map" in spatial:
+        sal = spatial["patch_map"]
+        fallback = spatial.get("patch_fallback")
+        require(torch.is_tensor(fallback) and fallback.dtype == torch.bool and fallback.shape == (1,),
+                "missing or invalid patch fallback flag")
+        source = dict(kind="patch_contribution", fallback=fallback.item())
+    else:
+        sal = ctx.get("vis_saliency")
+        source = dict(kind="flowreg_query_saliency")
+    require(torch.is_tensor(sal) and sal.ndim == 2 and sal.shape[0] == 1, "no single-image Query map")
     require(all(torch.is_tensor(t) and t.shape == sal.shape for t in (roles, mask)), "missing visual roles/mask")
     grids = ctx.get("span_grids")
     require(grids and len(grids) == 1 and grids[0].get("qry"), "missing Query grid")
@@ -52,7 +63,7 @@ def _query_map(ctx):
     require((high - low).item() > 1e-6, "flat Query saliency")
     values = ((x - low) / (high - low) * 255).round().to(torch.uint8).tolist()
     require(values[peak_index] == 255, "Query peak inconsistent with display scale")
-    return dict(h=h, w=w, values=values, peak_index=peak_index, kind="flowreg_query_saliency")
+    return dict(h=h, w=w, values=values, peak_index=peak_index, **source)
 
 
 def _focus_box(ctx):
@@ -74,7 +85,7 @@ def _focus_box(ctx):
 
 
 def _checkpoint(run_dir, images_root):
-    from build_flowgrpo_demo import DIGEST, check_run, read
+    from build_flowgrpo_demo import DIGEST, PATCH_ROOT, check_run, read
     from evaluate_adapter import file_hash
 
     out, tag = check_run(run_dir)
@@ -82,7 +93,12 @@ def _checkpoint(run_dir, images_root):
     require(file_hash(ckpt / "flowreg_weights.pt") == tag["flowreg_weights_sha256"],
             "on-disk Exp C weights differ from the selected checkpoint")
     config = read(ckpt / "flowreg_config.json")
-    require(config.get("shared_defect_evidence"), "expected Exp C with Shared Defect Evidence")
+    if run_dir.name == PATCH_ROOT.name:
+        require(config.get("patch_contribution") and not config.get("shared_defect_evidence"),
+                "expected Exp C with Patch Contribution")
+    else:
+        require(config.get("shared_defect_evidence") and not config.get("patch_contribution"),
+                "expected Exp C with Shared Defect Evidence")
     require((ckpt / "lora_adapter/adapter_config.json").is_file(), "missing Exp C LoRA")
     # flowreg_cd.py uses the evaluator defaults below. Refuse a different
     # recorded model or decoding protocol instead of silently approximating it.
@@ -169,6 +185,7 @@ def _attach(item, ctx):
 def make_replayer(run_dir, annotation, images_root):
     """Load once. True means Direct matched. The map and box are independent."""
     import flowreg_eval_fast as ev
+    from build_flowgrpo_demo import PATCH_ROOT
 
     images_root = Path(images_root)
     loaded = _load(Path(run_dir), images_root, ev)
@@ -180,6 +197,8 @@ def make_replayer(run_dir, annotation, images_root):
         model.snapshot = None
         try:
             ctx = _replay(ev, loaded, item, annotation[item["image"]], images_root)
+            if Path(run_dir).name == PATCH_ROOT.name:
+                require(ctx and "patch_map" in (ctx.get("spatial_pred") or {}), "missing Patch Contribution map")
             _attach(item, ctx)
             return True
         except (ValueError, TypeError, IndexError, KeyError, OSError) as exc:

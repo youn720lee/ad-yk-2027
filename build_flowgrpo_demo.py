@@ -16,6 +16,7 @@ import sqlite3
 from contextlib import closing
 
 ROOT = Path("runs/flowreg-v3/shared-evidence")
+PATCH_ROOT = ROOT.parent / "patch-contribution"
 ANNOTATION = Path("data/mmad/official-20261022/mmad.json")
 IMAGES = Path("data/mmad/images")
 TEMPLATE = Path(__file__).with_name("flowgrpo_demo_template.html")
@@ -51,7 +52,7 @@ def read(path):
 
 
 def check_run(folder):
-    require(re.fullmatch("[a-f0-9]{12}", folder.name), "invalid run ID")
+    require(folder.name == PATCH_ROOT.name or re.fullmatch("[a-f0-9]{12}", folder.name), "invalid run ID")
     tag = read(folder / "C/checkpoint_provenance.json")["tags"]["best_direct"]
     require(type(tag["step"]) is int and tag["step"] > 0, "Step 0 is pre-GRPO or step is invalid")
     weights = tag["flowreg_weights_sha256"]
@@ -279,15 +280,17 @@ def save(dst, body, run_id, step):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", default=os.getenv("FLOW_RUN"), help="12-character Stage 1 run ID")
-    parser.add_argument("--out", type=Path, default=OUTPUT, help="Standalone HTML path")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--run", default=os.getenv("FLOW_RUN"), help="12-character Stage 1 run ID")
+    source.add_argument("--patch-contribution", action="store_true", help=f"Use Exp C from {PATCH_ROOT}")
+    parser.add_argument("--out", type=Path, help="Standalone HTML path")
     parser.add_argument("--heatmaps", action="store_true", help=argparse.SUPPRESS)  # compatibility
     parser.add_argument("--gt-root", type=Path, default=os.getenv("VISA_GT_ROOT"),
                         help="Optional VisA root (MMAD or original Data/Masks/Anomaly layout)")
     parser.add_argument("--per-task", type=int, choices=(1, 2), default=2, help="Max verified cases per task")
     parser.add_argument("--check-masks", action="store_true", help="Check local mask paths without GPU replay")
     args = parser.parse_args()
-    out, tag = select_run(args.run)
+    out, tag = check_run(PATCH_ROOT) if args.patch_contribution else select_run(args.run)
     run_id = out.parents[1].name
     print("Exp C", run_id, "best_direct Step", tag["step"])
     ann = ANNOTATION.read_bytes()
@@ -314,7 +317,8 @@ def main():
             print(f"PASS {a['t']} {a['image']} BBox IoU {g['box_iou']:.3f} "
                   f"GT coverage {g['coverage']:.1%} peak in GT")
     print("GT-screened defects:", sum("gt" in a for a in items), "| Heatmaps:", len(items))
-    path = save(args.out, render(items, run_id, tag), run_id, tag["step"])
+    default = OUTPUT.with_stem(OUTPUT.stem + "_patch-contribution") if args.patch_contribution else OUTPUT
+    path = save(args.out or default, render(items, run_id, tag), run_id, tag["step"])
     print("HTML:", path.resolve(), len(items), "verified answers from all seven tasks")
 
 

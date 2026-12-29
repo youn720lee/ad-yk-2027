@@ -82,10 +82,10 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 <label><input type="checkbox" id="heatMode" checked>Heatmap</label>
 <label id="gtSwitch"><input type="checkbox" id="gtMode">GT Mask</label></div></div>
 <figure id="mapFigure" hidden>
-<button class="shot" id="mapZoom" aria-label="검사품 Heatmap 확대"><canvas id="heatmap" aria-label="검사품의 Layer 0 특징 차이"></canvas></button>
+<button class="shot" id="mapZoom" aria-label="검사품 Heatmap 확대"><canvas id="heatmap" aria-label="검사품 Heatmap"></canvas></button>
 <figcaption class="layerKeys">
 <span id="boxKey" hidden><i></i>모델 BBox</span>
-<span id="mapKey" hidden>특징 차이 <i></i></span>
+<span id="mapKey" hidden><span id="mapLabel">특징 차이</span> <i></i></span>
 <span id="gtKey" hidden><i></i>실제 불량</span>
 <span id="plainKey" hidden>검사품 원본</span></figcaption>
 </figure>
@@ -110,7 +110,7 @@ dialog{color:#111;width:min(660px,94vw);max-height:92dvh;border:1px solid #c4c7c
 <p>노란 BBox는 모델의 Spatial Head가 자세히 살펴보도록 선택한 범위입니다. GT Mask는 사람이 표시한 실제 불량 픽셀입니다. 모델에는 GT Mask를 입력하지 않습니다. 세 가지 표시를 각각 켜거나 겹쳐 볼 수 있습니다.</p>
 <p>모델 BBox와 GT Mask 전체를 감싼 사각형의 IoU가 0.50 이상이고, 예측 BBox가 실제 불량 픽셀의 80% 이상을 포함한 사례만 담았습니다. Heatmap 최고점 패치의 중심도 GT Mask와 예측 BBox 안에 있어야 합니다. 정상 제품에는 불량 BBox와 GT Mask가 없습니다.</p></div>
 <div id="mapHelp" hidden><h3>Heatmap은 무엇을 보여 주나요?</h3>
-<p>같은 가중치와 입력으로 다시 실행해 응답이 일치한 경우에만 표시합니다. 색은 Layer 0에서 두 이미지의 시각 특징이 얼마나 다르게 나타났는지 보여 줍니다. 각 검사품 안에서 차이가 작은 곳부터 큰 곳까지 상대적으로 표시했습니다. 불량 확률이나 정확한 불량 경계는 알 수 없습니다.</p></div>
+<p>같은 가중치와 입력으로 다시 실행해 응답이 일치한 경우에만 표시합니다. <span id="mapMeaning">색은 Layer 0에서 두 이미지의 시각 특징이 얼마나 다르게 나타났는지 보여 줍니다. 각 검사품 안에서 차이가 작은 곳부터 큰 곳까지 상대적으로 표시했습니다.</span> 불량 확률이나 정확한 불량 경계는 알 수 없습니다.</p></div>
 <h3>시연 방법</h3><p>자동 시연은 7초마다 다음 Task로 넘어갑니다. 좌우 방향키로 Task를 넘기고, 위아래 방향키로 예시를 바꿀 수 있습니다.</p>
 <h3>평가 정보</h3><p id="provenance" class="minor"></p>
 <h3>자료 출처</h3><p class="source">MMAD · <a href="https://github.com/jam-cc/MMAD" target="_blank" rel="noopener noreferrer">문항과 정답</a><br>VisA · Zou et al., 2022 · Amazon · <a href="https://github.com/amazon-science/spot-diff" target="_blank" rel="noopener noreferrer">VisA 원본 사진</a><a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a><br>위치나 유형을 추가로 보여 줄 때는 같은 사진 두 장을 사용한 별도 문항에서 모델이 맞힌 답만 씁니다. 한국어는 시연용 번역입니다. 번역이 없는 항목은 영어로 표시합니다.</p></div></dialog>
@@ -124,7 +124,8 @@ const $=s=>document.getElementById(s);
 function validate(x){
  const fail=msg=>{throw new Error(msg)};
  const m=x?.meta;
- if(!m||m.mode!=='C-direct'||m.template!=='random'||!Number.isInteger(m.step)||m.step<=0||m.n!==39670||!/^[a-f0-9]{12}$/.test(m.run)||!/^[a-f0-9]{64}$/.test(m.weights)||m.annotation!=='c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143')fail('Exp C 평가 기록과 Step을 확인하세요.');
+ const patch=m?.run==='patch-contribution';
+ if(!m||m.mode!=='C-direct'||m.template!=='random'||!Number.isInteger(m.step)||m.step<=0||m.n!==39670||(!patch&&!/^[a-f0-9]{12}$/.test(m.run))||!/^[a-f0-9]{64}$/.test(m.weights)||m.annotation!=='c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143')fail('Exp C 평가 기록과 Step을 확인하세요.');
  if(m.screen!=='visa-gt-v1')fail('이전 시연본에는 GT 검증 정보가 없습니다. B300에서 새로 생성하세요.');
  const types={AD:'Anomaly Detection',DL:'Defect Localization',DC:'Defect Classification',DD:'Defect Description',DA:'Defect Analysis',OC:'Object Classification',OA:'Object Details'};
  const seen=new Set(),used=new Set();
@@ -156,7 +157,8 @@ function validate(x){
   }
   if(a.map!==undefined){
    const {w,h,kind,values,peak_index}=a.map;
-   if(!Number.isInteger(peak_index)||kind!=='flowreg_query_saliency'||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w*h>65536||
+   if(kind!==(patch?'patch_contribution':'flowreg_query_saliency')||patch&&typeof a.map.fallback!=='boolean')fail('Heatmap과 모델 설정이 일치하지 않습니다.');
+   if(!Number.isInteger(peak_index)||!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w*h>65536||
      !Array.isArray(values)||values.length!==w*h||!values.every(v=>Number.isInteger(v)&&v>=0&&v<=255)||values[peak_index]!==255||!values.includes(0))
     fail('Heatmap의 실제 격자와 값이 일치하지 않습니다.');
   }
@@ -350,7 +352,9 @@ function drawMap(a){
  $('plainKey').hidden=useBox||useMap||useGT;
  $('boxSwitch').hidden=$('gtSwitch').hidden=!a.gt;
  $('modes').hidden=false;$('direct').hidden=true;
- const name=[useBox?'예측 BBox':'',useMap?'Heatmap':'',useGT?'GT Mask':''].filter(Boolean).join(' + ')||'검사품 원본';
+ const label=a.map.kind==='patch_contribution'?(a.map.fallback?'Spatial Attention (Fallback)':'Patch Contribution'):'특징 차이';
+ put('mapLabel',label);
+ const name=[useBox?'예측 BBox':'',useMap?label+' Heatmap':'',useGT?'GT Mask':''].filter(Boolean).join(' + ')||'검사품 원본';
  canvas.setAttribute('aria-label',name);$('mapZoom').setAttribute('aria-label',name+' 확대');
  $('mapFigure').hidden=false;$('main').classList.add('has-map');
 }
@@ -418,6 +422,7 @@ for(const id of ['bboxMode','heatMode','gtMode']){
  $(id).onchange=()=>{stop();drawMap(active())};
 }
 $('mapHelp').hidden=!cases.some(a=>a.map);
+if(meta.run==='patch-contribution')put('mapMeaning','Patch Contribution은 각 patch의 기여분을 뺐을 때 검사품과 양품의 특징 차이가 얼마나 줄어드는지 나타냅니다. 감소폭이 클수록 붉게 표시합니다. 기여도를 계산할 근거가 부족하면 모델이 BBox를 계산할 때 대신 쓴 Spatial Attention을 Fallback으로 표시합니다. 색상 범위는 검사품마다 다릅니다.');
 $('mapZoom').onclick=()=>{
  $('large').src=$('heatmap').toDataURL('image/jpeg',.95);$('large').alt=$('heatmap').getAttribute('aria-label');
  $('large').parentElement.classList.remove('detail');put('lightTitle',$('large').alt);

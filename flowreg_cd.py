@@ -1,4 +1,4 @@
-"""Train Exp C and D from one FlowReg checkpoint, then run paired MMAD Random 1-Shot."""
+"""Optionally retrain FlowReg, train Exp C and D, then run paired MMAD Random 1-Shot."""
 import argparse
 from contextlib import redirect_stdout
 from io import StringIO
@@ -10,7 +10,7 @@ import sys
 from evaluate_adapter import file_hash
 from flowreg_diagnose_mmad import load_answers, load_db_settings, print_paired_block
 from flowreg_eval_fast import OFFICIAL_MMAD_SHA256
-from flowreg_model import validate_shared_defect_evidence
+from flowreg_model import validate_patch_contribution, validate_shared_defect_evidence
 
 CODE = Path(__file__).resolve().parent
 ROOT = Path("runs/flowreg-v3")
@@ -22,7 +22,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def find_stage1(explicit, hashes):
+def find_stage1(explicit, hashes, *, patch_contribution=False):
     candidates = [explicit] if explicit else sorted(ROOT.glob("*/best_direct"))
     matches = []
     for ckpt in candidates:
@@ -30,13 +30,16 @@ def find_stage1(explicit, hashes):
             cfg = read(ckpt / "flowreg_config.json")
             if cfg.get("shared_defect_evidence") or (ckpt.parent / "checkpoint_provenance.json").exists():
                 raise ValueError("not an original Stage 1 checkpoint")
-            validate_shared_defect_evidence(**cfg)
+            if cfg.get("patch_contribution", False) != patch_contribution:
+                raise ValueError("wrong Stage 1 patch_contribution setting")
+            validate = validate_patch_contribution if patch_contribution else validate_shared_defect_evidence
+            validate(**cfg)
             if cfg.get("layer_idx") != 4 or not (ckpt / "flowreg_weights.pt").is_file():
                 raise ValueError("expected Layer 4 FlowReg weights")
             if not (ckpt / "lora_adapter" / "adapter_config.json").is_file():
                 raise ValueError("missing Stage 1 LoRA adapter")
             run = ckpt.parent / "run.json"
-            if not explicit or run.is_file():
+            if patch_contribution or not explicit or run.is_file():
                 meta = read(run)
                 if meta.get("stage") or any(meta.get(f"{k}_sha256") != hashes[k] for k in ("train", "val")):
                     raise ValueError("Stage 2 run or different training/validation data")
@@ -46,6 +49,8 @@ def find_stage1(explicit, hashes):
         except (OSError, ValueError) as exc:
             print(f"Skip {ckpt}: {exc}", flush=True)
     if len(matches) != 1:
+        if patch_contribution:
+            raise SystemExit(f"Expected a complete Patch Contribution Stage 1 checkpoint at {explicit}")
         raise SystemExit(f"Expected one compatible Stage 1 checkpoint. Found: {[str(p) for p in matches]}. "
                          "Specify --stage1 PATH_TO_STAGE1/best_direct. Stage 1 will not be retrained.")
     return matches[0].resolve()
@@ -57,7 +62,58 @@ def run(script, *args):
     subprocess.run(cmd, check=True)
 
 
-def evaluate(root, exp, mode):
+def retrain_stage1(source, out, data, hashes):
+    """Replay the recorded v5 configuration from the base model, never its weights."""
+    from flowreg_train import options
+
+    if not source.is_file():
+        raise SystemExit(f"Missing Stage 1 run.json: {source}. Specify --stage1-run PATH_TO_RUN_JSON")
+    meta = read(source)
+    old = meta["args"]
+    if (meta.get("stage") or old.get("patch_contribution") or old.get("shared_defect_evidence")
+            or old.get("layer_idx") != 4 or Path(old["data_dir"]).resolve() != data.resolve()
+            or any(meta.get(f"{k}_sha256") != hashes[k] for k in ("train", "val"))):
+        raise SystemExit(f"Expected the original Stage 1 run with matching train and val manifests: {source}")
+    validate_patch_contribution(**old)
+    argv = ["flow", "--out", str(out), "--data-dir", str(data)]
+    for name in ("grounded_flow", "platonic_flow"):
+        if old.get(name):
+            argv.append("--" + name.replace("_", "-"))
+
+    # Match flowreg_train.run's recorded keys. Throughput/logging flags are not in v5 run.json.
+    def resolved():
+        transient = {"log_every", "workers", "prefetch", "micro_batch_images", "max_micro_tokens"}
+        return {k: str(v) if isinstance(v, Path) else v for k, v in vars(options(argv)).items()
+                if not k.startswith("_") and k not in transient}
+
+    defaults = resolved()
+    expected = dict(old, out=str(out), data_dir=str(data), patch_contribution=True)
+    for key, value in expected.items():
+        if key not in defaults:
+            raise SystemExit(f"Unknown Stage 1 argument: {key}")
+        if defaults[key] == value:
+            continue
+        flag = key.replace("_", "-")
+        if isinstance(value, bool):
+            argv.append("--" + flag if value else "--no-" + flag.removeprefix("use-"))
+        else:
+            argv.extend(("--" + flag, str(value)))
+    actual = resolved()
+    changed = [k for k, v in actual.items() if k not in expected or expected[k] != v]
+    if changed:
+        raise SystemExit(f"Stage 1 argument mismatch: {changed}")
+    run("flowreg_train.py", *argv)
+    if read(out / "run.json")["args"] != expected:
+        raise SystemExit(f"Stage 1 training configuration changed in {out}")
+    stage1 = find_stage1(out / "best_direct", hashes, patch_contribution=True)
+    step = read(stage1 / "selection.json")["step"]
+    print(f"Stage 1 / best_direct selected validation step {step}", flush=True)
+    if step == 0:
+        print("WARNING: Stage 1 validation selected the initial weights before any FlowReg update.", flush=True)
+    return stage1
+
+
+def evaluate(root, exp, mode, *, patch_contribution=False):
     train = root / exp
     tag = "best_think" if mode == "thinking" else "best_direct"
     ckpt = train / tag
@@ -65,8 +121,10 @@ def evaluate(root, exp, mode):
     print(f"Exp {exp} / {tag} selected validation step {selection['step']}", flush=True)
     if selection["step"] == 0:
         print("WARNING: Step 0 is the pre-GRPO policy. No RL updates in this checkpoint.", flush=True)
-    if not read(ckpt / "flowreg_config.json").get("shared_defect_evidence"):
-        raise SystemExit(f"Shared Defect Evidence missing: {ckpt}")
+    cfg = read(ckpt / "flowreg_config.json")
+    if (cfg.get("patch_contribution", False) != patch_contribution
+            or cfg.get("shared_defect_evidence", False) != (not patch_contribution)):
+        raise SystemExit(f"Wrong evidence configuration: {ckpt}")
     out = root / "mmad" / f"{exp}-{mode}"
     flags = ["--thinking"] if mode == "thinking" else []
     run("flowreg_eval_fast.py", "--flowreg", ckpt, "--out", out, "--template", "random",
@@ -98,25 +156,47 @@ def compare(root, mode, db_c, db_d):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage1", type=Path, help="Existing Stage 1 best_direct directory (auto if unique)")
+    parser.add_argument("--retrain-patch", action="store_true",
+                        help="Retrain Stage 1 with Patch Contribution, then use its best_direct for C and D")
+    parser.add_argument("--stage1-run", type=Path, help="Original Stage 1 run.json for --retrain-patch")
     parser.add_argument("--decode", choices=("direct", "thinking", "both"), default="direct")
     args = parser.parse_args()
+    if (args.retrain_patch and args.stage1) or (args.stage1_run and not args.retrain_patch):
+        parser.error("Choose --stage1 or --retrain-patch [--stage1-run PATH_TO_RUN_JSON]")
     data = ROOT / "data"
     counts = read(data / "counts.json")
     if counts["train_images"] != 5180 or file_hash(MMAD) != OFFICIAL_MMAD_SHA256:
         raise SystemExit("Expected the 5,180-image cohort and the official MMAD annotation")
-    stage1 = find_stage1(args.stage1, counts["manifest_sha256"])
+    hashes = counts["manifest_sha256"]
+    if args.retrain_patch:
+        root = ROOT / "patch-contribution"
+        source = args.stage1_run or ROOT / "flow-L4-K24-FlowReg-Platonic-v5" / "run.json"
+        stage1 = retrain_stage1(source, root / "A", data, hashes)
+    else:
+        stage1 = find_stage1(args.stage1, hashes)
     digest = file_hash(stage1 / "flowreg_weights.pt")
-    root = ROOT / "shared-evidence" / digest[:12]
+    if not args.retrain_patch:
+        root = ROOT / "shared-evidence" / digest[:12]
     print(f"Stage 1: {stage1}\nOutputs: {root}", flush=True)
     for exp, preset in EXPERIMENTS.items():
         out = root / exp
-        run("flowreg_grpo.py", preset, "--shared-defect-evidence", "--init-ckpt", stage1,
+        flags = [] if args.retrain_patch else ["--shared-defect-evidence"]
+        run("flowreg_grpo.py", preset, *flags, "--init-ckpt", stage1,
             "--data-dir", data, "--out", out)
         saved = read(out / "run.json")
         if saved["init_weights_sha256"] != digest or Path(saved["args"]["init_ckpt"]) != stage1:
             raise SystemExit(f"Stage 1 mismatch in {out}")
+        if args.retrain_patch:
+            expected = dict(cascade_rl=exp == "C", mixed_rl=exp == "D",
+                            patch_contribution=True, shared_defect_evidence=False,
+                            max_unseen_images=0, steps=180, direct_prompts_per_step=4, think_prompts_per_step=4)
+            if (any(saved["args"].get(k) != v for k, v in expected.items())
+                    or read(out / "checkpoint_provenance.json")["init_weights_sha256"] != digest
+                    or any(saved.get(f"{k}_sha256") != hashes[k] for k in ("train", "val"))):
+                raise SystemExit(f"Stage 2 protocol mismatch in {out}")
     for mode in (("direct", "thinking") if args.decode == "both" else (args.decode,)):
-        compare(root, mode, evaluate(root, "C", mode), evaluate(root, "D", mode))
+        dbs = [evaluate(root, exp, mode, patch_contribution=args.retrain_patch) for exp in EXPERIMENTS]
+        compare(root, mode, *dbs)
 
 
 if __name__ == "__main__":

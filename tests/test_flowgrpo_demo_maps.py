@@ -12,6 +12,25 @@ from tests.test_flowreg_eval_fast import _MaskAwareMockQwen3VL
 
 
 class MapTests(unittest.TestCase):
+    def test_patch_map_overrides_l0_and_retains_fallback_status(self):
+        ctx = dict(vis_saliency=torch.tensor([[0., 0., 1., 2., 0.]]),
+                   vis_roles_compact=torch.tensor([[1, 2, 2, 2, 2]]),
+                   vis_mask_compact=torch.tensor([[1, 1, 1, 1, 0]]), span_grids=[{"qry": (1, 3)}])
+        spatial = dict(patch_map=torch.tensor([[9., .75, .25, 0., 9.]]))
+        for flag in (False, True):
+            pred = dict(spatial, patch_fallback=torch.tensor([flag]))
+            self.assertEqual(maps._query_map(dict(ctx, spatial_pred=pred)),
+                             dict(kind="patch_contribution", fallback=flag, h=1, w=3,
+                                  values=[255, 85, 0], peak_index=0))
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            maps._query_map(dict(ctx, spatial_pred=spatial))
+        with patch.object(maps, "_load", return_value=(Mock(), None, 0)), \
+                patch.object(maps, "_replay", return_value=ctx):
+            replay = maps.make_replayer("patch-contribution", {"query": {}}, ".")
+            item = dict(image="query", idx=0)
+            self.assertFalse(replay(item))
+            self.assertNotIn("map", item)
+
     def test_independent_map_and_focus_box_only_for_defect_tasks(self):
         item = dict(image="VisA/pcb1/test/bad/000.JPG", idx=0)
         spatial = dict(focus_gate=torch.tensor([0.5]), box_xyxy=torch.tensor([[0., 0.25, 0.75, 1.]]))
@@ -127,14 +146,21 @@ class MapTests(unittest.TestCase):
             self.assertIsNone(model.snapshot)
 
     def test_capture_preserves_generation_and_reads_real_flowreg_grid(self):
+        self._check_capture(patch_mode=False)
+
+    def test_capture_reads_actual_patch_map_from_prefill(self):
+        self._check_capture(patch_mode=True)
+
+    def _check_capture(self, patch_mode):
         class Replay(maps._Capture, ev.FlowRegWrapper):
             pass
 
         torch.manual_seed(42)
         base = _MaskAwareMockQwen3VL().eval()
-        mod = ev.FlowRegModule(hidden_size=32, num_registers=8, layer_idx=2, mode="flow",
+        mod = ev.FlowRegModule(hidden_size=32, num_registers=24 if patch_mode else 8, layer_idx=2, mode="flow",
                                flow_dim=32, num_blocks=2, num_heads=4, ode_steps=2,
-                               use_l0_comparison=True, platonic_subspaces=True, placeholder_token_id=5).eval()
+                               use_l0_comparison=True, platonic_subspaces=True, placeholder_token_id=5,
+                               patch_contribution=patch_mode).eval()
         # The tiny backbone embeds all image placeholders identically. Vary
         # the input embeddings by position so L0 comparison has distinct patches.
         def distinct(_module, _args, out):
@@ -149,6 +175,12 @@ class MapTests(unittest.TestCase):
         self.assertTrue(torch.equal(original, replay.generate(**inputs)))
         grid = maps._query_map(replay.snapshot)
         self.assertEqual((grid["h"], grid["w"], len(grid["values"])), (2, 3, 6))
+        if patch_mode:
+            pred = replay.snapshot["spatial_pred"]
+            self.assertEqual(grid["kind"], "patch_contribution")
+            self.assertEqual(grid["fallback"], pred["patch_fallback"].item())
+            query = replay.snapshot["vis_roles_compact"] == 2
+            self.assertEqual(grid["peak_index"], pred["patch_map"][query].argmax().item())
         self.assertEqual(replay.snapshot["spatial_pred"]["box_xyxy"].shape, (1, 4))
         self.assertIsNone(replay._active_ctx)
 

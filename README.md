@@ -96,6 +96,32 @@ bash scripts/ad-yk-2027/experiment.sh status
 
 두 GRPO 실험은 문항 순서와 난수 시드가 같고 각각 응답 2,048개로 학습합니다. 응답당 보상은 정답 여부(0.9)와 형식 준수 여부(0.1)로 계산합니다. Evidence-Aware GRPO에서는 고정된 Qwen3-VL-8B-Instruct가 모델이 그린 박스와 주변 이미지를 보고 결함이 있는지 판정합니다. 검증기가 결함을 확인한 박스에는 음의 학습 신호를 차단하고 결함이 없다고 판정한 박스에는 양의 신호를 차단합니다. 나머지 토큰에는 응답 전체의 상대 점수를 그대로 적용합니다.
 
+## Cascaded-FlowGRPO의 Patch Contribution
+
+Query Image의 각 patch에서 Normal Reference Image와 대응하는 특징을 뺍니다. 이 차이에 Zoom 직전 Spatial Register의 attention을 곱한 값을 `z_i`라고 하면 전체 차이는 `d = sum(z_i)`입니다. 각 patch를 계산에서 하나씩 뺐을 때 `d`의 제곱 길이가 얼마나 줄어드는지 구합니다.
+
+```text
+score_i = max(0, ||d||² − ||d − z_i||²) = max(0, z_i · (2d − z_i))
+```
+
+양수인 점수를 정규화한 Heatmap으로 Box의 중심과 폭을 구합니다. 첫 Zoom block에서는 같은 분포로 Morphology Register가 읽을 Query 특징을 조절합니다. 이때 기존 focus gate를 쓰고 Reference Image에 준 가중치는 유지합니다. 양수인 점수가 없으면 Spatial Attention으로 Box를 구하고 Morphology 가중치는 그대로 둡니다. Heatmap은 국소 특징 차이에 대한 기여도를 보여 줍니다. 최종 답에 미친 인과 효과나 GT Mask와의 일치율은 별도로 검증해야 합니다.
+
+### B300에서 Stage 1 재학습부터 MMAD 평가까지
+
+```bash
+cd /group-volume/sdp-ai-vision/younkwan/sdp-ai-vision/emnlp2027 && \
+source .venv/bin/activate && \
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+python -u scripts/ad-yk-2027/flowreg_cd.py --retrain-patch --decode both
+```
+
+1. 기존 `runs/flowreg-v3/flow-L4-K24-FlowReg-Platonic-v5/run.json`에서 학습 설정을 읽고 train·validation 파일의 hash를 확인합니다. 새 Stage 1은 Base Model부터 시작합니다. v5 기록에 없는 `workers`, `prefetch`, `micro_batch_images`, `max_micro_tokens`, `log_every`에는 기존 trainer 기본값을 씁니다. 원본 기록을 옮겼으면 `--stage1-run 경로/run.json`으로 지정합니다.
+2. 새 결과는 `runs/flowreg-v3/patch-contribution/` 아래에 저장합니다. Exp C와 D 모두 새 `A/best_direct`의 FlowReg와 LoRA를 불러옵니다. C는 Cascaded-FlowGRPO로 50 + 50 + 80 Step, D는 Mixed GRPO로 180 Step 학습합니다. 기존 5,180장만 사용합니다. 두 실험 모두 Patch Contribution을 사용하며 이전 Shared Defect Evidence는 끕니다.
+3. MMAD Random 1-Shot에서 각 실험의 `best_direct`와 `best_think`를 8,366장, 39,670문항씩 평가합니다. 기존 validation 기준에 따라 Step 0도 선택될 수 있습니다. Stage 1의 Step 0은 FlowReg 학습 전이고, C나 D의 Step 0은 Stage 1에서 선택한 가중치에 GRPO를 적용하기 전입니다.
+4. `mmad/{C,D}-{direct,thinking}/scores.csv`에 점수를 저장합니다. 같은 문항과 정답인지 확인한 뒤 3,000회 paired bootstrap 결과를 `mmad/paired-direct.txt`와 `mmad/paired-thinking.txt`에 기록합니다. MMAD의 DL 점수는 위치를 묻는 객관식 문항의 정답률입니다.
+
+평가가 끝나면 `python -u scripts/ad-yk-2027/build_flowgrpo_demo.py --patch-contribution`으로 Exp C Direct의 Box와 Heatmap을 확인할 수 있습니다. 데모는 Step 0을 제외하고 기존 GT 조건을 통과한 예시만 보여 줍니다. 전체 평가의 localization 성능을 대표하지 않습니다.
+
 ## Cascaded-FlowGRPO의 Shared Defect Evidence
 
 ### B300에서 Exp C의 응답과 불량 위치를 검증하고 시연용 HTML 만들기

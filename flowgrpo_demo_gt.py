@@ -57,7 +57,10 @@ def read_mask(mask_path, image_path):
 def metrics(mask, bbox, heat):
     """Use half-open pixel boxes, all positive pixels and the raw maximum patch."""
     check(isinstance(bbox, dict) and bbox.get("kind") == "spatial_aperture", "missing predicted BBox")
-    check(isinstance(heat, dict) and heat.get("kind") == "flowreg_query_saliency", "missing Heatmap")
+    check(isinstance(heat, dict) and heat.get("kind") in ("flowreg_query_saliency", "patch_contribution"),
+          "missing Heatmap")
+    if heat["kind"] == "patch_contribution":
+        check(isinstance(heat.get("fallback"), bool), "invalid Heatmap fallback flag")
     check(.5 <= bbox.get("gate", -1) <= 1, "weak focus gate")
     x1, y1, x2, y2 = bbox["xyxy"]
     check(0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1, "invalid BBox")

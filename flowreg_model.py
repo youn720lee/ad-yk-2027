@@ -109,6 +109,56 @@ def validate_shared_defect_evidence(*, mode="flow", num_registers=24, num_blocks
         raise ValueError("Shared Defect Evidence requires mode='flow', platonic_subspaces=True, K=24 and num_blocks >= 2")
 
 
+def validate_patch_contribution(*, mode, platonic_subspaces, use_l0_comparison, num_registers, num_blocks,
+                                shared_defect_evidence=False, **_):
+    if shared_defect_evidence:
+        raise ValueError("Patch contribution and Shared Defect Evidence are mutually exclusive")
+    if mode != "flow" or not platonic_subspaces or not use_l0_comparison or num_registers != 24 or num_blocks < 2:
+        raise ValueError("Patch contribution requires flow, Platonic subspaces, L0 comparison, K=24 and >=2 blocks")
+
+
+def _patch_contribution(attention, residual, coords, query_mask):
+    """Leave one aligned Query residual out of the fixed-attention local comparison.
+
+    Returns the normalized map, a fallback flag and the moment-matched box (cx, cy, w, h).
+    Neither the matching nor the attention is recomputed for individual deletions.
+    """
+    a = attention.float() * query_mask
+    mass = a.sum(-1, keepdim=True)
+    supported = mass > 1e-12
+    a = torch.where(supported, a / mass.clamp_min(1e-12), 0.)
+    z = a.unsqueeze(-1) * residual.float()
+    # ||d||² - ||d - z_i||² for all patches, d = sum(z_i).
+    scores = (z * (2 * z.sum(1, keepdim=True) - z)).sum(-1).relu()
+    total = scores.sum(-1, keepdim=True)
+    fallback = total <= 1e-12
+    p = torch.where(fallback, a, scores / total.clamp_min(1e-12))
+
+    # Query coordinates are cell centers. Use the full grid, even under Top-K.
+    cell = 2 * coords.masked_fill(~query_mask.unsqueeze(-1), 1.0).amin(1)
+    center = (p.unsqueeze(-1) * coords).sum(1)
+    variance = (p.unsqueeze(-1) * (coords - center[:, None]).square()).sum(1)
+    extent = (12 * variance + cell.square()).clamp_min(1e-12).sqrt().clamp_max(1.)
+    box = torch.cat((center, extent), -1)
+    box = torch.where(supported, box, box.new_tensor([0.5, 0.5, 1., 1.]))
+    return p, fallback.squeeze(-1), box
+
+
+def _read_morphology(probs, query_mask, focus_gate, patch_map):
+    """Mix only the visible Query mass of Morphology rows with the box's patch distribution."""
+    start = 2 * probs.size(-2) // 3
+    if query_mask.size(-2) > 1:
+        query_mask = query_mask[..., start:, :]
+    rows = probs[..., start:, :]
+    query = rows * query_mask
+    weights = patch_map[:, None, None, :] * query_mask
+    mass = weights.sum(-1, keepdim=True)
+    weights = weights / mass.clamp_min(1e-12)
+    gate = focus_gate[:, None, None, None] * (mass > 1e-12)
+    updated = rows + gate * (query.sum(-1, keepdim=True) * weights - query)
+    return torch.cat((probs[..., :start, :], updated.to(probs.dtype)), dim=-2)
+
+
 def _shared_defect_evidence(logits, probs, query_mask, focus_gate):
     """Redistribute post-zoom Query mass using agreement measured BEFORE zoom.
 
@@ -187,7 +237,7 @@ class AdaLNFlowBlock(nn.Module):
             for gate_slot in gate_slots:
                 self.ada[1].bias[gate_slot * dim : (gate_slot + 1) * dim].fill_(0.1)
 
-    def _mha(self, q, k, v, key_mask=None, evidence=None):
+    def _mha(self, q, k, v, key_mask=None, evidence=None, return_spatial=False):
         bsz, nq, _ = q.shape
         nk = k.shape[1]
         q = q.view(bsz, nq, self.num_heads, self.head_dim).transpose(1, 2)
@@ -203,20 +253,34 @@ class AdaLNFlowBlock(nn.Module):
                 attn_mask = key_mask
             else:
                 raise ValueError(f"Unsupported key_mask ndim={key_mask.ndim}")
-            if torch.is_floating_point(attn_mask):
-                # Pure cuBLAS GEMM path for [B, H, K=24, V] float additive zoom bias:
-                # avoids Blackwell SM100/SM103 CUTLASS FMHA float32 non-aligned masked kernel hangs.
-                scale = 1.0 / math.sqrt(float(self.head_dim))
-                logits = torch.matmul(q, k.transpose(-2, -1)) * scale
+        additive = attn_mask is not None and torch.is_floating_point(attn_mask)
+        if additive or return_spatial:
+            # Use the same probabilities for the visual read and the pre-zoom Spatial map.
+            # cuBLAS also avoids Blackwell CUTLASS FMHA hangs on float additive zoom masks.
+            logits = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(float(self.head_dim)))
+            if additive:
                 probs = torch.softmax(logits + attn_mask.to(dtype=q.dtype), dim=-1)
-                if evidence is not None:
-                    probs = _shared_defect_evidence(logits, probs, *evidence)
-                out = torch.matmul(probs, v)
-                return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            elif attn_mask is not None:
+                masked = logits.float().masked_fill(~attn_mask, torch.finfo(torch.float32).min)
+                probs = masked.softmax(-1) * attn_mask
+            else:
+                probs = logits.float().softmax(-1)
+            if evidence is not None:
+                visible, gate, patch_map = evidence
+                if patch_map is not None:
+                    probs = _read_morphology(probs, visible, gate, patch_map)
+                else:
+                    probs = _shared_defect_evidence(logits, probs, visible, gate)
+            out = torch.matmul(probs.to(v.dtype), v)
+            if return_spatial:
+                _, (start, end), _ = subspace_slices(nq)
+                return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim), probs[:, :, start:end].mean((1, 2))
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
 
-    def forward(self, x, cond, vis_kv, vis_mask=None, prompt_kv=None, prompt_mask=None, evidence=None):
+    def forward(self, x, cond, vis_kv, vis_mask=None, prompt_kv=None, prompt_mask=None, evidence=None,
+                return_spatial=False):
         if self.use_prompt_attn:
             s1, sc1, g1, sp, scp, gp, s2, sc2, g2, s3, sc3, g3 = self.ada(cond).chunk(12, dim=-1)
         else:
@@ -241,18 +305,21 @@ class AdaLNFlowBlock(nn.Module):
                 x = x + (gp * has_p.float().unsqueeze(-1)).unsqueeze(1) * p_delta
 
         # 2. Cross-attention from K registers to visual tokens [H_ref, H_query] (optionally Dual-Focus Global + Top-K)
+        attention = None
         if vis_kv is not None and vis_kv.shape[1] > 0:
             h = _modulate(self.norm2(x), s2, sc2)
             q = self.cross_q(h)
             kv = self.cross_kv(self.norm_vis(vis_kv))
             k, v = kv.chunk(2, dim=-1)
-            visual = self._mha(q, k, v, key_mask=vis_mask, evidence=evidence)
+            visual = self._mha(q, k, v, key_mask=vis_mask, evidence=evidence, return_spatial=return_spatial)
+            if return_spatial:
+                visual, attention = visual
             x = x + g2.unsqueeze(1) * self.cross_out(visual)
 
         # 3. Feed-forward network
         h = _modulate(self.norm3(x), s3, sc3)
         x = x + g3.unsqueeze(1) * self.ffn(h)
-        return x
+        return (x, attention) if return_spatial else x
 
 
 def _pool_role_visual_summary(vis_encoded, vis_roles=None, vis_mask=None):
@@ -663,7 +730,7 @@ class CrossImageComparisonBlock(nn.Module):
         feat_self = self.self_fuse(torch.cat([diff_self, diff_self.abs()], dim=-1))
         return feat_self, sal_self
 
-    def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None):
+    def forward_with_saliency(self, h_vis_l0, vis_roles=None, vis_mask=None, span_grids=None, residual_out=None):
         bsz, max_v, _ = h_vis_l0.shape
         device = h_vis_l0.device
         out = torch.zeros((bsz, max_v, self.out_proj.out_features), device=device, dtype=torch.float32)
@@ -707,6 +774,8 @@ class CrossImageComparisonBlock(nn.Module):
 
                 vq_2d = self.v_proj(hq)
                 raw_diff_q = vq_2d - matched_r
+                if residual_out is not None:
+                    residual_out[b, q_idx] = raw_diff_q.float()
                 if self.robust_snr:
                     diff_q = raw_diff_q - raw_diff_q.mean(dim=0, keepdim=True)
                     mags_q = diff_q.detach().norm(dim=-1)
@@ -838,6 +907,8 @@ class CrossImageComparisonBlock(nn.Module):
             matched_pr = out_qr[0, :, :, self.app_head_dim :]  # [N_q, H, 2]
 
             raw_diff_q = vq_2d - matched_r
+            if residual_out is not None:
+                residual_out[b, q_idx] = raw_diff_q.float()
             diff_q = raw_diff_q - raw_diff_q.mean(dim=0, keepdim=True)
             raw_disp_q = (pq.unsqueeze(1) - matched_pr).reshape(nq, 2 * self.num_heads)
             disp_q = raw_disp_q - raw_disp_q.mean(dim=0, keepdim=True)
@@ -978,7 +1049,7 @@ class SpatialApertureHead(nn.Module):
     while leaving `R_eq` and Reference tokens at `0.0` (100% uniform global context preserved).
     """
 
-    def __init__(self, flow_dim):
+    def __init__(self, flow_dim, patch_contribution=False):
         super().__init__()
         hid = max(64, int(flow_dim) // 2)
         self.norm = RMSNorm(flow_dim)
@@ -987,28 +1058,32 @@ class SpatialApertureHead(nn.Module):
             nn.SiLU(),
         )
         self.anom_head = nn.Linear(hid, 1)
-        self.box_head = nn.Linear(hid, 4)
+        self.box_head = None if patch_contribution else nn.Linear(hid, 4)
         self.grid_head = nn.Linear(hid, len(REGIONS_9))
         # Initialize focus gate calm (~0.27) and initial aperture broad-centered (cx=0.5, cy=0.5, w=h~0.62)
         nn.init.normal_(self.anom_head.weight, mean=0.0, std=0.02)
         nn.init.constant_(self.anom_head.bias, -1.0)
-        nn.init.normal_(self.box_head.weight, mean=0.0, std=0.02)
-        with torch.no_grad():
-            self.box_head.bias.copy_(torch.tensor([0.0, 0.0, 0.40, 0.40], dtype=torch.float32))
+        if self.box_head is not None:
+            nn.init.normal_(self.box_head.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.box_head.bias.copy_(torch.tensor([0.0, 0.0, 0.40, 0.40], dtype=torch.float32))
         nn.init.normal_(self.grid_head.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.grid_head.bias)
         # Learnable zoom gain (`softplus(1.95) ~ 2.08`)
         self.log_zoom_gain = nn.Parameter(torch.tensor(1.95, dtype=torch.float32))
 
-    def forward(self, h_sp):
+    def forward(self, h_sp, patch_box=None):
         pooled = self.norm(h_sp.float()).mean(dim=1)  # [B, flow_dim]
         feat = self.mlp(pooled)
         anom_logit = self.anom_head(feat).squeeze(-1)  # [B]
-        raw_box = self.box_head(feat)  # [B, 4]
-        cx = torch.sigmoid(raw_box[:, 0])
-        cy = torch.sigmoid(raw_box[:, 1])
-        bw = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 2])
-        bh = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 3])
+        if self.box_head is None:
+            cx, cy, bw, bh = patch_box.unbind(-1)
+        else:
+            raw_box = self.box_head(feat)  # [B, 4]
+            cx = torch.sigmoid(raw_box[:, 0])
+            cy = torch.sigmoid(raw_box[:, 1])
+            bw = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 2])
+            bh = 0.06 + 0.94 * torch.sigmoid(raw_box[:, 3])
         x1 = (cx - 0.5 * bw).clamp(0.0, 1.0)
         y1 = (cy - 0.5 * bh).clamp(0.0, 1.0)
         x2 = (cx + 0.5 * bw).clamp(0.0, 1.0)
@@ -1093,6 +1168,7 @@ class RegisterVelocityNet(nn.Module):
         spatial_mass_l0=False,
         platonic_subspaces=False,
         shared_defect_evidence=False,
+        patch_contribution=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -1117,6 +1193,11 @@ class RegisterVelocityNet(nn.Module):
         self.spatial_mass_l0 = bool(spatial_mass_l0)
         self.platonic_subspaces = bool(platonic_subspaces) and (self.num_registers >= 3)
         self.shared_defect_evidence = bool(shared_defect_evidence)
+        self.patch_contribution = bool(patch_contribution)
+        if self.patch_contribution:
+            validate_patch_contribution(mode="flow", platonic_subspaces=platonic_subspaces,
+                                        use_l0_comparison=use_l0_comparison, num_registers=num_registers,
+                                        num_blocks=num_blocks, shared_defect_evidence=shared_defect_evidence)
         if self.num_slots < 1 or self.num_registers % self.num_slots != 0:
             raise ValueError(
                 f"num_registers ({self.num_registers}) must be divisible by num_slots ({self.num_slots})"
@@ -1162,7 +1243,7 @@ class RegisterVelocityNet(nn.Module):
             sub_ids[s_sp:e_sp] = 1
             sub_ids[s_mo:e_mo] = 2
             self.register_buffer("subspace_ids", sub_ids, persistent=False)
-            self.spatial_head = SpatialApertureHead(flow_dim)
+            self.spatial_head = SpatialApertureHead(flow_dim, patch_contribution=self.patch_contribution)
         else:
             self.subspace_emb = None
             self.register_buffer("subspace_ids", torch.zeros(num_registers, dtype=torch.long), persistent=False)
@@ -1291,6 +1372,7 @@ class RegisterVelocityNet(nn.Module):
                 pos_rows.append(row_pos)
             v = v + torch.stack(pos_rows, dim=0)
         sal = None
+        residual = v.new_zeros((*v.shape[:2], self.l0_compare.app_dim)) if self.patch_contribution else None
         if self.use_l0_comparison and self.l0_compare is not None and h_vis_l0 is not None:
             if has_ds and self.ds_l0_norm is not None and self.ds_norms is not None:
                 n_ds = min(len(self.ds_norms), int(h_vis_deepstack.shape[1]))
@@ -1301,9 +1383,13 @@ class RegisterVelocityNet(nn.Module):
             else:
                 h_cmp_in = h_vis_l0
             delta_l0, sal = self.l0_compare.forward_with_saliency(
-                h_cmp_in, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids
+                h_cmp_in, vis_roles=vis_roles, vis_mask=vis_mask, span_grids=span_grids, residual_out=residual
             )
             v = v + delta_l0
+        # Keep residuals in this example's encoded context through ODE, group expansion
+        # and GRPO replay. Only the patch operator reads the suffix, never the VLM.
+        if residual is not None:
+            v = torch.cat((v, residual), dim=-1)
         return v, sal
 
     def encode_visual(
@@ -1335,7 +1421,7 @@ class RegisterVelocityNet(nn.Module):
         if self.gate_net is None:
             return None
         if vis_encoded is not None:
-            q_mean, vis_diff = _pool_role_visual_summary(vis_encoded, vis_roles=vis_roles, vis_mask=vis_mask)
+            q_mean, vis_diff = _pool_role_visual_summary(vis_encoded[..., :self.flow_dim], vis_roles=vis_roles, vis_mask=vis_mask)
             bsz = vis_encoded.shape[0]
             device = vis_encoded.device
         elif q_summary is not None:
@@ -1412,20 +1498,37 @@ class RegisterVelocityNet(nn.Module):
         )
         spatial_pred = None
         use_zoom = self.platonic_subspaces and (self.spatial_head is not None) and (k_len >= 3) and (len(self.blocks) >= 1)
+        residual = None
+        if self.patch_contribution and vis_encoded is not None:
+            vis_encoded, residual = vis_encoded.split((self.flow_dim, self.l0_compare.app_dim), dim=-1)
         if use_zoom:
             mid_idx = max(0, (len(self.blocks) // 2) - 1)
+            read_patches = (self.patch_contribution and residual is not None and residual.size(1) > 0
+                            and qry_coords_01 is not None and qry_valid_mask is not None)
             for b_i in range(mid_idx + 1):
+                capture = read_patches and b_i == mid_idx
                 x = self.blocks[b_i](
-                    x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask
+                    x, cond, vis_encoded, vis_mask=eff_vis_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask,
+                    return_spatial=capture,
                 )
+                if capture:
+                    x, attention = x
             (_, _), (s_sp, e_sp), (_, _) = subspace_slices(k_len)
-            spatial_pred = self.spatial_head(x[:, s_sp:e_sp, :])
+            patch_box = None
+            if read_patches:
+                patch_map, fallback, patch_box = _patch_contribution(attention, residual, qry_coords_01, qry_valid_mask)
+            elif self.patch_contribution:
+                # A text-only input has no image coordinates.
+                patch_box = x.new_tensor([0.5, 0.5, 1., 1.]).expand(x.size(0), -1)
+            spatial_pred = self.spatial_head(x[:, s_sp:e_sp, :], patch_box)
+            if read_patches:
+                spatial_pred.update(patch_map=patch_map, patch_fallback=fallback)
             zoom_mask = self.spatial_head.build_zoom_attn_mask(
                 spatial_pred, k_len, eff_vis_mask, qry_coords_01, qry_valid_mask
             )
             evidence = None
             if (
-                self.shared_defect_evidence and k_len == 24
+                (self.shared_defect_evidence or read_patches) and k_len == 24
                 and qry_coords_01 is not None and qry_valid_mask is not None
                 and (eff_vis_mask is None or not torch.is_floating_point(eff_vis_mask))
             ):
@@ -1434,7 +1537,10 @@ class RegisterVelocityNet(nn.Module):
                 if eff_vis_mask is not None:
                     base = eff_vis_mask[:, None, :] if eff_vis_mask.ndim == 2 else eff_vis_mask
                     visible = visible & base.bool()
-                evidence = (visible[:, None], spatial_pred["focus_gate"])
+                focus = spatial_pred["focus_gate"]
+                if read_patches:
+                    focus = focus * ~fallback
+                evidence = (visible[:, None], focus, spatial_pred.get("patch_map"))
             for b_i in range(mid_idx + 1, len(self.blocks)):
                 x = self.blocks[b_i](
                     x, cond, vis_encoded, vis_mask=zoom_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask,
@@ -2220,7 +2326,7 @@ class LatentQueryReadout(nn.Module):
                 safe_v_mask = vis_mask.clone() if vis_mask is not None else None
                 if safe_v_mask is not None and (~has_v).any():
                     safe_v_mask[~has_v, 0] = True
-                kv, vv = self.rv_kv(self.norm_vis_kv(vis_encoded.float())).chunk(2, dim=-1)
+                kv, vv = self.rv_kv(self.norm_vis_kv(vis_encoded[..., :self.flow_dim].float())).chunk(2, dim=-1)
                 v_delta = self.rv_out(self._mha(self.rv_q(self.norm_rv(r)), kv, vv, key_mask=safe_v_mask))
                 r = r + has_v.float()[:, None, None] * v_delta
 
@@ -2838,6 +2944,7 @@ class FlowRegModule(nn.Module):
         placeholder_token_id=0,
         init_register_embeds=None,
         shared_defect_evidence=False,
+        patch_contribution=False,
     ):
         super().__init__()
         if mode not in MODES:
@@ -2881,6 +2988,9 @@ class FlowRegModule(nn.Module):
         if shared_defect_evidence:
             validate_shared_defect_evidence(**self.config)
             self.config["shared_defect_evidence"] = True
+        if patch_contribution:
+            validate_patch_contribution(**self.config)
+            self.config["patch_contribution"] = True
         if init_register_embeds is not None:
             init = init_register_embeds.detach().float().clone()
             if init.shape != (num_registers, hidden_size):
@@ -2913,6 +3023,7 @@ class FlowRegModule(nn.Module):
                 spatial_mass_l0=spatial_mass_l0,
                 platonic_subspaces=platonic_subspaces,
                 shared_defect_evidence=shared_defect_evidence,
+                patch_contribution=patch_contribution,
             )
         )
         self.query_readout = (
