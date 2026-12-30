@@ -86,10 +86,7 @@ DEFAULT_MMAD_JSON = Path("data/mmad/mmad.json")
 DEFAULT_AUTO_SAVE_DIR = Path("runs/demo_out")
 
 DEFAULT_OPEN_QUESTION = "참조 이미지와 비교하여 검사 이미지의 상태를 상세히 설명해 주세요."
-DEFAULT_FILL_QUESTION = (
-    "Estimate the liquid fill level percentage inside the circular sight-glass "
-    "(dark liquid fills from the bottom up; top foam or empty dark headspace is not liquid volume)."
-)
+DEFAULT_FILL_QUESTION = "Estimate the liquid fill percentage inside the circular flowmeter sight-glass."
 
 DEFAULT_AD_QUESTION = "Is there any defect in the object?"
 DEFAULT_AD_OPTIONS = {"A": "No.", "B": "Yes."}
@@ -894,8 +891,24 @@ def _sync_and_read_cuda_vram_gb(device) -> dict:
     return {"vram_alloc_gb": 0.0, "vram_peak_gb": 0.0, "vram_reserved_gb": 0.0}
 
 
+def resolve_dated_run_dir(base_dir=DEFAULT_AUTO_SAVE_DIR, run_tag=None, min_index=2, now_dt=None) -> Path:
+    """Resolve `runs/demo_out/YYMMDD_0xx` run folder (e.g. `261230_002`, auto-incrementing when `'auto'`)."""
+    root = Path(base_dir) if base_dir is not None else Path(DEFAULT_AUTO_SAVE_DIR)
+    dt = now_dt if isinstance(now_dt, datetime) else datetime.now()
+    yymmdd = dt.strftime("%y%m%d")
+    if run_tag and str(run_tag).strip().lower() not in ("auto", "next", "new"):
+        tag_s = str(run_tag).strip()
+        if re.fullmatch(r"\d{1,4}", tag_s):
+            return root / f"{yymmdd}_{int(tag_s):03d}"
+        return root / tag_s
+    idx = max(1, int(min_index))
+    while (root / f"{yymmdd}_{idx:03d}").exists():
+        idx += 1
+    return root / f"{yymmdd}_{idx:03d}"
+
+
 def build_timestamped_vis_path(save_target=DEFAULT_AUTO_SAVE_DIR, prefix="demo", now_dt=None) -> Path:
-    """Build a unique timestamped `.png` path (`YYYYMMDD_HHMMSS_mmm.png`) that never overwrites earlier runs."""
+    """Build a `.png` output path (`YYMMDD_0xx/<name>.png` or timestamped `<stem>_YYYYMMDD_HHMMSS_mmm.png`)."""
     dt = now_dt if isinstance(now_dt, datetime) else datetime.now()
     ts = f"{dt.strftime('%Y%m%d_%H%M%S')}_{dt.microsecond // 1000:03d}"
 
@@ -904,14 +917,18 @@ def build_timestamped_vis_path(save_target=DEFAULT_AUTO_SAVE_DIR, prefix="demo",
         base_dir = target.parent
         stem = target.stem
         ext = target.suffix
+        base_dir.mkdir(parents=True, exist_ok=True)
+        # Keep clean exact filename inside numbered run folders (`261230_002/oneshot_10pct_ref100_q050.png`) unless it already exists
+        if re.fullmatch(r"\d{6}_\d{3,4}", base_dir.name) and not target.exists():
+            return target
         cand = base_dir / f"{stem}_{ts}{ext}"
     else:
         base_dir = target
         stem = str(prefix or "demo").strip() or "demo"
         ext = ".png"
+        base_dir.mkdir(parents=True, exist_ok=True)
         cand = base_dir / f"{stem}_{ts}{ext}"
 
-    base_dir.mkdir(parents=True, exist_ok=True)
     if not cand.exists():
         return cand
     idx = 2
@@ -1321,9 +1338,23 @@ class FlowRegDemoEngine:
         include_baseline=None,
         gt=None,
         mcq_thinking=None,
+        ref_note=None,
     ):
         """Run end-to-end demo across active slots (`FlowReg`, `Cascaded-FlowGRPO`, optional `Baseline`)."""
         has_ref = bool(ref_path) if isinstance(ref_path, (list, tuple)) else (ref_path is not None)
+        note_clean = str(ref_note).strip() if (ref_note is not None and str(ref_note).strip()) else ""
+        display_ref_labels = list(ref_labels) if isinstance(ref_labels, (list, tuple)) else ([str(ref_labels)] if ref_labels else None)
+        prompt_ref_labels = display_ref_labels
+        if has_ref and note_clean:
+            n_refs = len(ref_path) if isinstance(ref_path, (list, tuple)) else 1
+            base_lbls = list(display_ref_labels) if display_ref_labels else [""] * n_refs
+            while len(base_lbls) < n_refs:
+                base_lbls.append("")
+            prompt_ref_labels = [
+                (f"{lb}; {note_clean}" if lb else note_clean)
+                for lb in base_lbls
+            ]
+
         pct_anchors = parse_option_pct_anchors(options) if options is not None else None
         is_pct_mcq = pct_anchors is not None
         run_mcq_think = bool(mcq_thinking) if mcq_thinking is not None else (not is_pct_mcq)
@@ -1337,20 +1368,27 @@ class FlowRegDemoEngine:
             ]
         elif options is not None:
             mode = "custom_mcq"
-            q_str = str(question or DEFAULT_AD_QUESTION).strip()
+            q_base = str(question or DEFAULT_AD_QUESTION).strip()
+            q_str = f"Domain rule: {note_clean}\n{q_base}" if note_clean else q_base
             specs = [{"tag": "mcq_direct", "question": q_str, "options": options, "thinking": False}]
             if run_mcq_think:
                 specs.append({"tag": "mcq_think", "question": q_str, "options": options, "thinking": True})
         else:
             mode = "custom_open"
+            q_base = str(question).strip()
+            q_str = f"Domain rule: {note_clean}\n{q_base}" if note_clean else q_base
             specs = [
-                {"tag": "open_custom", "question": str(question).strip(), "options": None, "thinking": False},
+                {"tag": "open_custom", "question": q_str, "options": None, "thinking": False},
             ]
 
         t_prep0 = time.perf_counter()
         bundle = prepare_image_prompt_bundle(
-            self.processor, query_path, ref_path, specs, ref_labels=ref_labels
+            self.processor, query_path, ref_path, specs, ref_labels=prompt_ref_labels
         )
+        if display_ref_labels is not None:
+            bundle["ref_labels"] = [str(x) for x in display_ref_labels]
+        elif has_ref and note_clean:
+            bundle["ref_labels"] = [_truncate_display(note_clean, 44)] * len(bundle["ref_paths"])
         prep_ms = (time.perf_counter() - t_prep0) * 1000.0
         q_size = bundle["query_size"]
         inp_list = bundle["inputs_list"]
@@ -1510,6 +1548,7 @@ class FlowRegDemoEngine:
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "prep_latency_ms": round(prep_ms, 1),
             "gt_pct": gt_pct,
+            "ref_note": note_clean or None,
             "query_path": bundle["query_path"],
             "ref_path": bundle["ref_path"],
             "ref_paths": bundle["ref_paths"],
@@ -1834,7 +1873,8 @@ def format_final_summary_box(report: dict, use_color: bool = False) -> list:
             ref_paths = report.get("ref_paths") or []
             ref_labels = report.get("ref_labels") or []
             if report.get("has_reference") and ref_paths:
-                r_tag = ref_labels[0] if (ref_labels and ref_labels[0]) else Path(ref_paths[0]).name
+                raw_rt = ref_labels[0] if (ref_labels and ref_labels[0]) else Path(ref_paths[0]).name
+                r_tag = _truncate_display(raw_rt, 42)
             else:
                 r_tag = "Zero-Shot (None)"
             gt_hdr_tag = _format_pct_val(gt_pct)
@@ -2870,6 +2910,7 @@ def run_interactive_loop(engine: FlowRegDemoEngine, args, input_fn=input, run_wi
                 ref_labels=r_labels,
                 include_baseline=state.include_baseline,
                 gt=getattr(args, "gt", None),
+                ref_note=getattr(args, "ref_note", None),
             )
             use_concise = bool(getattr(args, "concise", False) or getattr(args, "fill_step", None) is not None) and not bool(getattr(args, "verbose", False))
             print(format_demo_report(rep, use_color=(input_fn is input and _stdout_supports_color()), concise=use_concise), flush=True)
@@ -2890,7 +2931,11 @@ def build_arg_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--image", type=str, default=None, help="검사할 제품 이미지 경로 (파일 경로 또는 data/mmad 상대 경로)")
     p.add_argument("--ref", nargs="+", default=None,
-                   help="선택 사항: 1~N개 참조 이미지 경로 (단독 경로 또는 '상태설명=파일경로' 형식 지원, 생략 시 단일 이미지 모드)")
+                   help="선택 사항: 1~N개 참조 이미지 경로 (단독 경로 또는 '영문상태설명=파일경로' 형식 지원, 생략 시 제로샷)")
+    p.add_argument("--ref-note", type=str, default=None,
+                   help="선택 사항: 참조 이미지 및 도메인 물리 규칙 영문 부연 설명 (예: 'In this flowmeter, the bright region indicates filled liquid.')")
+    p.add_argument("--run-tag", type=str, default=None,
+                   help="저장 하위 폴더 태그 (예: '261230_002' 또는 'auto' 지정 시 runs/demo_out/YYMMDD_0xx 폴더에 저장)")
     p.add_argument("--auto-mmad-ref", action="store_true", default=False,
                    help="--ref 미지정 시 MMAD 소속 이미지면 mmad.json의 similar 정상 참조를 자동 매칭")
     p.add_argument("--interactive", action="store_true", default=False,
@@ -2965,6 +3010,12 @@ def main(argv=None):
         strict_ckpts=args.strict_ckpts,
     )
 
+    if args.run_tag:
+        run_sub = resolve_dated_run_dir(args.save_dir, run_tag=args.run_tag, min_index=2)
+        args.save_dir = run_sub
+        if args.save_vis is not None and not args.save_vis.is_absolute() and len(args.save_vis.parts) == 1:
+            args.save_vis = run_sub / args.save_vis
+
     if args.interactive and not args.image:
         run_interactive_loop(engine, args)
         return 0
@@ -3000,6 +3051,7 @@ def main(argv=None):
         ref_labels=r_labels,
         include_baseline=args.include_baseline,
         gt=args.gt,
+        ref_note=args.ref_note,
     )
     use_concise = bool(args.concise or args.fill_step is not None) and (not bool(args.verbose))
     print(format_demo_report(report, use_color=_stdout_supports_color(), concise=use_concise), flush=True)

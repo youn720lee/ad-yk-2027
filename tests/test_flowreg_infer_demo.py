@@ -438,6 +438,20 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertEqual(fid.resolve_ground_truth_pct(None, "./data/gtr_demo/100_circle.jpg", is_pct_task=True), 100.0)
             self.assertEqual(fid.resolve_ground_truth_pct("42.5%", "./data/gtr_demo/035_circle.jpg", is_pct_task=True), 42.5)
 
+            # Verify --ref-note English domain explanation + YYMMDD_0xx exact run folder naming
+            note_en = "In this circular flowmeter, the brighter region indicates filled liquid, while the dark region is empty space."
+            rep_note = engine.inspect_image(
+                img_35, ref_path=[img_100], ref_labels=["100% completely full"],
+                question=fid.DEFAULT_FILL_QUESTION, options=grid_10, include_baseline=True,
+                ref_note=note_en,
+            )
+            self.assertEqual(rep_note["ref_note"], note_en)
+            self.assertIn("Domain rule:", rep_note["question"])
+            run_d = fid.resolve_dated_run_dir(root, run_tag="261230_002")
+            self.assertEqual(run_d.name, "261230_002")
+            exact_p = fid.build_timestamped_vis_path(run_d / "oneshot_10pct_ref100_q035.png")
+            self.assertEqual(exact_p.name, "oneshot_10pct_ref100_q035.png")
+
             self.assertIn("Continuous Estimate :", txt_on)
             self.assertIn("FINAL RESULT SUMMARY", txt_on)
             self.assertIn("Qwen (Baseline)", txt_on)
