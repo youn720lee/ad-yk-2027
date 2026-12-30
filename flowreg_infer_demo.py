@@ -86,7 +86,19 @@ DEFAULT_MMAD_JSON = Path("data/mmad/mmad.json")
 DEFAULT_AUTO_SAVE_DIR = Path("runs/demo_out")
 
 DEFAULT_OPEN_QUESTION = "참조 이미지와 비교하여 검사 이미지의 상태를 상세히 설명해 주세요."
-DEFAULT_FILL_QUESTION = "Estimate the liquid fill percentage inside the circular flowmeter sight-glass."
+DEFAULT_FILL_QUESTION = (
+    "What is the vertical liquid fill height percentage (from 0% at the bottom inner glass rim "
+    "to 100% at the top inner glass rim) inside the circular flowmeter sight-glass?"
+)
+DEFAULT_FLOWMETER_NOTE = (
+    "Measurement rule: Measure the VERTICAL HEIGHT percentage along a linear 0%-to-100% vertical ruler "
+    "spanning the inner circular glass window (0% = bottom inner glass rim, 100% = top inner glass rim; "
+    "ignore the outer metallic bezel). "
+    "Liquid fills from the bottom (0%) upward, and ONLY the pale greenish (olive-green) region is filled liquid "
+    "(if the liquid meniscus is slightly tilted, read its midpoint vertical height). "
+    "Exclude any white foam or bubbles floating on top—measure strictly at the top boundary of the pale green liquid below the foam. "
+    "Any dark navy-tinted region darker than the pale green liquid is empty unfilled space, not liquid."
+)
 
 DEFAULT_AD_QUESTION = "Is there any defect in the object?"
 DEFAULT_AD_OPTIONS = {"A": "No.", "B": "Yes."}
@@ -2579,6 +2591,408 @@ def _setup_terminal_readline():
         pass
 
 
+_BENCH_MODEL_TITLES = {
+    "baseline": "Qwen3-VL-8B (Baseline)",
+    "flowreg": "FlowReg (Stage 1)",
+    "cascaded": "Cascaded-FlowGRPO (Stage 2)",
+}
+
+
+def _default_ref_label_for_gt(gt_val: float) -> str:
+    g = int(round(float(gt_val)))
+    if g >= 99:
+        return (
+            "100% vertical fill height: pale greenish liquid fills the entire inner glass height from 0% bottom rim "
+            "to 100% top rim, with no white foam and no dark navy empty space"
+        )
+    if g == 35:
+        return (
+            "35% vertical fill height: pale greenish liquid fills from 0% bottom inner rim up to 35% vertical height, "
+            "while the upper 65% dark navy region is empty space"
+        )
+    if 50 <= g <= 53:
+        return (
+            f"{g}% vertical fill height: pale greenish liquid fills from 0% bottom inner rim up to {g}% vertical height, "
+            f"while the bright white foam above {g}% is excluded"
+        )
+    return (
+        f"{g}% vertical fill height: pale greenish liquid fills from 0% bottom inner rim up to {g}% vertical height "
+        f"(top white foam excluded, darker navy region is empty space)"
+    )
+
+
+def _format_sec_ko(total_ms: float) -> str:
+    sec = max(0.001, float(total_ms) / 1000.0)
+    return f"{sec:.1f}초" if sec >= 1.0 else f"{sec:.2f}초"
+
+
+def format_benchmark_dual_tables(bench_result: dict) -> str:
+    """Format BOTH (1) Continuous Interpolated % and (2) Discrete Option % 3-window summary tables."""
+    step_pct = bench_result["step_pct"]
+    win_gts = bench_result["window_gts"]
+    pass_mae = bench_result["pass_mae"]
+    n_win = len(win_gts)
+
+    win_hdrs = [f"창 {i + 1} ({g:g}%)" for i, g in enumerate(win_gts)]
+    w_cond = 10
+    w_mod = 28
+    w_win = 11
+    w_mae = 10
+    w_sec = 9
+    w_vram = 10
+    w_pass = 6
+
+    def _render_one_table(title_ko: str, rows_key: str) -> list:
+        total_w = (
+            w_cond + w_mod + n_win * w_win + w_mae + w_sec + w_vram + w_pass
+            + 3 * (6 + n_win) + 1
+        )
+        rule = "-" * total_w
+        drule = "=" * total_w
+        hdr_cells = [
+            _pad_display("조건", w_cond),
+            _pad_display("모델", w_mod),
+            *[_pad_display(wh, w_win, "right") for wh in win_hdrs],
+            _pad_display("평균 오차", w_mae, "right"),
+            _pad_display("시간", w_sec, "right"),
+            _pad_display("VRAM", w_vram, "right"),
+            _pad_display("판정", w_pass, "center"),
+        ]
+        lines = [
+            drule,
+            f" [{step_pct}% 단위] {title_ko}   (판정 기준: 평균 오차 <= {pass_mae:.1f}%p -> O)",
+            rule,
+            " " + " | ".join(hdr_cells),
+            rule,
+        ]
+        rows = bench_result[rows_key]
+        prev_cond = None
+        for r in rows:
+            if prev_cond is not None and r["condition"] != prev_cond:
+                lines.append(rule)
+            prev_cond = r["condition"]
+            w_Txts = [_pad_display(f"{v:.1f}%", w_win, "right") for v in r["preds"]]
+            vram_txt = f"{r['vram_gb']:.2f} GB" if r["vram_gb"] > 0.0 else "CPU"
+            row_cells = [
+                _pad_display(r["condition"], w_cond),
+                _pad_display(r["model"], w_mod),
+                *w_Txts,
+                _pad_display(f"{r['mae']:.1f}%p", w_mae, "right"),
+                _pad_display(_format_sec_ko(r["total_ms"]), w_sec, "right"),
+                _pad_display(vram_txt, w_vram, "right"),
+                _pad_display(r["verdict"], w_pass, "center"),
+            ]
+            lines.append(" " + " | ".join(row_cells))
+        lines.append(drule)
+        return lines
+
+    out_lines = []
+    out_lines.extend(_render_one_table("1) 보간 수치 기준 (Soft-Bin 연속 보간 %)", "interp_rows"))
+    out_lines.append("")
+    out_lines.extend(_render_one_table("2) 보기 수치 기준 (객관식 선정 구간 %)", "discrete_rows"))
+    return "\n".join(out_lines)
+
+
+def build_benchmark_tsv(bench_result: dict) -> str:
+    """Build Excel / Confluence copy-pasteable TSV containing both Interpolated and Discrete tables."""
+    win_gts = bench_result["window_gts"]
+    win_cols = [f"창 {i + 1} (GT {int(round(g))}%)" for i, g in enumerate(win_gts)]
+    hdr = "\t".join(["기준", "조건", "모델", *win_cols, "평균 오차", "시간", "VRAM", "판정"])
+    lines = [hdr]
+    for kind_lbl, key in (("보간 수치", "interp_rows"), ("보기 수치", "discrete_rows")):
+        for r in bench_result[key]:
+            vram_s = f"{r['vram_gb']:.2f} GB" if r["vram_gb"] > 0.0 else "CPU"
+            p_cols = [f"{v:.1f}%" for v in r["preds"]]
+            lines.append("\t".join([
+                kind_lbl,
+                r["condition"],
+                r["model"],
+                *p_cols,
+                f"{r['mae']:.1f}%p",
+                _format_sec_ko(r["total_ms"]),
+                vram_s,
+                r["verdict"],
+            ]))
+    return "\n".join(lines) + "\n"
+
+
+def render_benchmark_summary_image(bench_result: dict, out_path: Path) -> Path:
+    """Render a clean pure-white engineering report PNG showing the 3 windows and both summary tables."""
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    font_title, uni_ok = _get_card_font(17, bold=True)
+    font_sec, _ = _get_card_font(14, bold=True)
+    font_th, _ = _get_card_font(13, bold=True)
+    font_td_b, _ = _get_card_font(13, bold=True)
+    font_td, _ = _get_card_font(13, bold=False)
+    font_cap, _ = _get_card_font(12, bold=False)
+
+    bg_white = (255, 255, 255)
+    bg_hdr = (243, 244, 246)
+    bg_zebra = (250, 251, 252)
+    ink_main = (17, 24, 39)
+    ink_sub = (75, 85, 99)
+    ink_pass = (15, 118, 110)
+    ink_fail = (185, 28, 28)
+    border_mid = (156, 163, 175)
+    border_light = (218, 222, 228)
+
+    win_paths = [Path(p) for p in bench_result["window_paths"]]
+    win_gts = bench_result["window_gts"]
+    n_win = len(win_paths)
+
+    thumb_h = 190
+    thumbs = []
+    for wp in win_paths:
+        with Image.open(wp) as im_w:
+            tp, _ = _fit_panel(im_w.convert("RGB"), target_h=thumb_h)
+        thumbs.append(tp)
+
+    pad = 26
+    canvas_w = max(1080, sum(t.size[0] for t in thumbs) + 24 * max(0, n_win - 1) + pad * 2)
+    n_rows_each = len(bench_result["interp_rows"])
+    row_h = 31
+    hdr_h = 33
+    single_tbl_h = 28 + hdr_h + n_rows_each * row_h + 10
+    canvas_h = pad + 42 + 24 + thumb_h + 24 + single_tbl_h * 2 + 20 + pad
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), bg_white)
+    cd = ImageDraw.Draw(canvas)
+
+    y = pad
+    step_pct = bench_result["step_pct"]
+    pass_mae = bench_result["pass_mae"]
+    title_s = f"Flowmeter Fill-Level Inspection Summary ({step_pct}% Step Grid, Pass Criterion: Mean Error <= {pass_mae:.1f}%p)"
+    cd.text((pad, y), _sanitize_card_text(title_s, uni_ok), fill=ink_main, font=font_title)
+    cd.line([(pad, y + 28), (canvas_w - pad, y + 28)], fill=border_mid, width=1)
+    y += 42
+
+    # Top row: Window 1, Window 2, Window 3 thumbnails on white
+    img_gap = 28
+    tot_tw = sum(t.size[0] for t in thumbs) + img_gap * max(0, n_win - 1)
+    ix = max(pad, (canvas_w - tot_tw) // 2)
+    for idx_w, (tp, gt_w) in enumerate(zip(thumbs, win_gts)):
+        cap_w = f"창 {idx_w + 1}: {win_paths[idx_w].name}  (GT {int(round(gt_w))}%)"
+        cd.text((ix, y), _sanitize_card_text(cap_w, uni_ok), fill=ink_main, font=font_cap)
+        canvas.paste(tp, (ix, y + 22))
+        cd.rectangle([ix - 1, y + 21, ix + tp.size[0], y + 22 + thumb_h], outline=border_light, width=1)
+        ix += tp.size[0] + img_gap
+    y += 22 + thumb_h + 24
+
+    win_hdrs = [f"창 {i + 1} ({g:g}%)" for i, g in enumerate(win_gts)]
+    win_frac = 0.30 / float(max(1, n_win))
+    col_specs = [
+        ("조건", 0.11),
+        ("모델", 0.27),
+        *[(wh, win_frac) for wh in win_hdrs],
+        ("평균 오차", 0.10),
+        ("시간", 0.08),
+        ("VRAM", 0.08),
+        ("판정", 0.06),
+    ]
+
+    def _draw_table(y_top: int, sec_title: str, rows: list) -> int:
+        cd.text((pad, y_top), _sanitize_card_text(sec_title, uni_ok), fill=ink_main, font=font_sec)
+        yt = y_top + 26
+        tx0, tx1 = pad, canvas_w - pad
+        tw = tx1 - tx0
+        cd.rectangle([tx0, yt, tx1, yt + hdr_h], fill=bg_hdr)
+        cd.line([(tx0, yt), (tx1, yt)], fill=border_mid, width=1)
+        cd.line([(tx0, yt + hdr_h), (tx1, yt + hdr_h)], fill=border_mid, width=1)
+
+        c_xs = []
+        ax = tx0 + 10
+        for cname, cfrac in col_specs:
+            c_xs.append(int(round(ax)))
+            cd.text((int(round(ax)), yt + 8), _sanitize_card_text(cname, uni_ok), fill=ink_sub, font=font_th)
+            ax += (tw - 20) * cfrac
+
+        ry_cur = yt + hdr_h
+        for r_idx, r in enumerate(rows):
+            if r_idx % 2 == 1:
+                cd.rectangle([tx0, ry_cur + 1, tx1, ry_cur + row_h], fill=bg_zebra)
+            vram_s = f"{r['vram_gb']:.2f} GB" if r["vram_gb"] > 0.0 else "CPU"
+            cells = [
+                r["condition"],
+                r["model"],
+                *[f"{v:.1f}%" for v in r["preds"]],
+                f"{r['mae']:.1f}%p",
+                _format_sec_ko(r["total_ms"]),
+                vram_s,
+                r["verdict"],
+            ]
+            for ci, c_val in enumerate(cells):
+                is_verdict = (ci == len(cells) - 1)
+                f_cell = font_td_b if (ci in (0, 1, len(cells) - 4) or is_verdict) else font_td
+                col_ink = (ink_pass if c_val == "O" else ink_fail) if is_verdict else ink_main
+                cd.text((c_xs[ci], ry_cur + 7), _sanitize_card_text(c_val, uni_ok), fill=col_ink, font=f_cell)
+            ry_cur += row_h
+            is_group_end = (r_idx + 1 == len(rows)) or (rows[r_idx + 1]["condition"] != r["condition"])
+            cd.line([(tx0, ry_cur), (tx1, ry_cur)], fill=border_mid if is_group_end else border_light, width=1)
+        return ry_cur + 18
+
+    y = _draw_table(y, f"1. 보간 수치 기준 (Soft-Bin Continuous Interpolation, {step_pct}% Grid)", bench_result["interp_rows"])
+    _ = _draw_table(y, f"2. 보기 수치 기준 (Selected Discrete Option, {step_pct}% Grid)", bench_result["discrete_rows"])
+
+    canvas.save(out_p)
+    return out_p
+
+
+def run_fill_benchmark(
+    engine: FlowRegDemoEngine,
+    window_specs: list,
+    step_pct: int,
+    out_dir: Path,
+    include_baseline: bool = True,
+    ref_note: str = DEFAULT_FLOWMETER_NOTE,
+    all_refs: bool = False,
+    pass_mae: float = 10.0,
+    save_cards: bool = True,
+) -> dict:
+    """Run multi-window Zero-Shot + 1-Shot (including Ref==Query 100%->100%) benchmark in one GPU load."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    options = build_fill_step_options(step_pct)
+    question = DEFAULT_FILL_QUESTION
+
+    windows = []
+    for ws in window_specs:
+        s = str(ws).strip()
+        if "=" in s and not Path(s).is_file():
+            g_str, p_str = s.split("=", 1)
+            w_path = resolve_image_path(p_str)
+            g_val = resolve_ground_truth_pct(g_str, w_path, is_pct_task=True)
+        else:
+            w_path = resolve_image_path(s)
+            g_val = resolve_ground_truth_pct(None, w_path, is_pct_task=True)
+        if g_val is None:
+            raise ValueError(f"Cannot infer GT % from '{ws}'; pass as 'GT=path' (e.g. '100=./path/img.jpg').")
+        windows.append({"path": w_path, "gt": float(g_val)})
+
+    # Build reference conditions: always '참조 없음' + '100% 참조' (or highest-GT window), plus others if all_refs=True
+    conditions = [{"name": "참조 없음", "tag": "zeroshot", "ref_path": None, "ref_labels": None}]
+    sorted_by_gt = sorted(windows, key=lambda x: (abs(x["gt"] - 100.0), -x["gt"]))
+    ref_candidates = windows if all_refs else [sorted_by_gt[0]]
+    seen_ref_paths = set()
+    for rc in ref_candidates:
+        rp_str = str(rc["path"])
+        if rp_str in seen_ref_paths:
+            continue
+        seen_ref_paths.add(rp_str)
+        g_int = int(round(rc["gt"]))
+        conditions.append({
+            "name": f"{g_int}% 참조",
+            "tag": f"oneshot_ref{g_int:03d}",
+            "ref_path": [rc["path"]],
+            "ref_labels": [_default_ref_label_for_gt(rc["gt"])],
+        })
+
+    # 1-pass silent CUDA kernel warm-up so Stage 1 & Stage 2 have fair steady-state timings
+    _ = engine.inspect_image(
+        query_path=windows[0]["path"],
+        ref_path=conditions[-1]["ref_path"],
+        question=question,
+        options=options,
+        ref_labels=conditions[-1]["ref_labels"],
+        include_baseline=include_baseline,
+        gt=windows[0]["gt"],
+        ref_note=ref_note,
+    )
+
+    active_slots = engine.get_active_slots(include_baseline=include_baseline)
+    interp_rows = []
+    discrete_rows = []
+
+    for cond in conditions:
+        per_window_reports = []
+        for w_idx, w_item in enumerate(windows):
+            rep = engine.inspect_image(
+                query_path=w_item["path"],
+                ref_path=cond["ref_path"],
+                question=question,
+                options=options,
+                ref_labels=cond["ref_labels"],
+                include_baseline=include_baseline,
+                gt=w_item["gt"],
+                ref_note=ref_note,
+            )
+            per_window_reports.append((w_item, rep))
+            if save_cards:
+                q_int = int(round(w_item["gt"]))
+                card_name = f"{cond['tag']}_{step_pct}pct_w{w_idx + 1}_gt{q_int:03d}.png"
+                render_demo_card_image(rep, out_dir / card_name)
+
+        for slot in active_slots:
+            m_title = _BENCH_MODEL_TITLES.get(slot.key, slot.label)
+            interp_preds = []
+            disc_preds = []
+            interp_errs = []
+            disc_errs = []
+            total_ms = 0.0
+            max_vram = 0.0
+
+            for w_item, rep in per_window_reports:
+                m_res = rep["models"][slot.key]
+                c_est = m_res.get("continuous_estimate") or {}
+                p_disc = round(float(m_res.get("pred_pct") or 0.0), 1)
+                p_int = round(float(c_est.get("expected_pct", p_disc)), 1)
+                gt_v = float(w_item["gt"])
+
+                interp_preds.append(p_int)
+                disc_preds.append(p_disc)
+                interp_errs.append(abs(p_int - gt_v))
+                disc_errs.append(abs(p_disc - gt_v))
+
+                telem = m_res.get("telemetry") or {}
+                total_ms += float(telem.get("e2e_latency_ms", telem.get("latency_ms", 0.0)))
+                max_vram = max(max_vram, float(telem.get("vram_peak_gb", 0.0)))
+
+            mae_int = round(sum(interp_errs) / float(max(1, len(interp_errs))), 1)
+            mae_disc = round(sum(disc_errs) / float(max(1, len(disc_errs))), 1)
+
+            interp_rows.append({
+                "condition": cond["name"],
+                "model": m_title,
+                "preds": interp_preds,
+                "mae": mae_int,
+                "total_ms": round(total_ms, 1),
+                "vram_gb": round(max_vram, 2),
+                "verdict": "O" if mae_int <= float(pass_mae) else "X",
+            })
+            discrete_rows.append({
+                "condition": cond["name"],
+                "model": m_title,
+                "preds": disc_preds,
+                "mae": mae_disc,
+                "total_ms": round(total_ms, 1),
+                "vram_gb": round(max_vram, 2),
+                "verdict": "O" if mae_disc <= float(pass_mae) else "X",
+            })
+
+    result = {
+        "step_pct": int(step_pct),
+        "pass_mae": float(pass_mae),
+        "ref_note": ref_note,
+        "window_paths": [str(w["path"]) for w in windows],
+        "window_gts": [w["gt"] for w in windows],
+        "interp_rows": interp_rows,
+        "discrete_rows": discrete_rows,
+    }
+    tsv_path = out_dir / f"summary_table_{step_pct}pct.tsv"
+    json_path = out_dir / f"summary_table_{step_pct}pct.json"
+    png_path = out_dir / f"summary_table_{step_pct}pct.png"
+    tsv_path.write_text(build_benchmark_tsv(result), encoding="utf-8")
+    json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    render_benchmark_summary_image(result, png_path)
+    result["saved_files"] = {
+        "tsv": str(tsv_path),
+        "json": str(json_path),
+        "png": str(png_path),
+    }
+    return result
+
+
 class InteractiveSessionState:
     """Sticky session configuration persisted across consecutive GPU inference runs."""
 
@@ -2951,6 +3365,16 @@ def build_arg_parser():
                    help="선택 사항: 객관식 보기 (최대 A~Z 26개 지원; 예: --options 'A:0%%' 'B:5%%' ... 'U:100%%')")
     p.add_argument("--fill-step", type=int, default=None,
                    help="유량/충전율 0%%~100%% 등간격 객관식 보기 자동 생성 (예: --fill-step 5 또는 --fill-step 10)")
+    p.add_argument("--bench-windows", nargs="+", default=None,
+                   help="다중 창 일괄 비교표 모드 (예: --bench-windows ./data/gtr_demo/100_circle.jpg ./data/gtr_demo/035_circle.jpg ./data/gtr_demo/050_circle.jpg)")
+    p.add_argument("--bench-steps", nargs="+", type=int, default=None,
+                   help="--bench-windows 실행 시 테스트할 %% 간격 목록 (예: --bench-steps 5 10)")
+    p.add_argument("--bench-all-refs", action="store_true", default=False,
+                   help="--bench-windows 실행 시 참조 없음 + 100%% 참조 외에 35%% 참조, 50%% 참조 조건까지 모두 표에 포함")
+    p.add_argument("--pass-mae", type=float, default=10.0,
+                   help="--bench-windows 판정(O/X) 평균 오차 기준 %%p (기본값: 10.0%%p 이하 시 O)")
+    p.add_argument("--no-ref-note", action="store_true", default=False,
+                   help="--bench-windows 실행 시 기본 영문 유량계 도메인 설명 주입 비활성화")
     p.add_argument("--gt", type=str, default=None,
                    help="선택 사항: 실제 정답 수위/GT %% (예: --gt 35; 미지정 시 035_circle.jpg 같은 파일명에서 자동 추출)")
     p.add_argument("--concise", action="store_true", default=False,
@@ -2990,8 +3414,47 @@ def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if not args.interactive and not args.image:
-        parser.error("Provide --image <query_image_path> (with optional --ref <normal_image_path>), or pass --interactive.")
+    if not args.interactive and not args.image and not args.bench_windows:
+        parser.error("Provide --image <query_image_path>, --bench-windows <w1 w2 w3>, or --interactive.")
+
+    if args.bench_windows:
+        if not args.include_baseline:
+            args.include_baseline = True
+        engine = FlowRegDemoEngine.from_checkpoints(
+            base_dir=args.base,
+            flowreg_ckpt=args.flowreg,
+            cascaded_ckpt=args.cascaded,
+            include_baseline=args.include_baseline,
+            max_pixels=args.max_pixels,
+            attn_impl=args.attn_impl,
+            strict_ckpts=args.strict_ckpts,
+        )
+        run_out_dir = resolve_dated_run_dir(
+            args.save_dir,
+            run_tag=args.run_tag if args.run_tag else "auto",
+            min_index=2,
+        )
+        steps_list = list(args.bench_steps) if args.bench_steps else ([int(args.fill_step)] if args.fill_step else [5, 10])
+        eff_note = "" if args.no_ref_note else (args.ref_note if args.ref_note is not None else DEFAULT_FLOWMETER_NOTE)
+        print(f"  [Unified Output Folder] -> {run_out_dir}", flush=True)
+        for st_pct in steps_list:
+            bres = run_fill_benchmark(
+                engine=engine,
+                window_specs=args.bench_windows,
+                step_pct=int(st_pct),
+                out_dir=run_out_dir,
+                include_baseline=args.include_baseline,
+                ref_note=eff_note,
+                all_refs=bool(args.bench_all_refs),
+                pass_mae=float(args.pass_mae),
+                save_cards=(not args.no_auto_save),
+            )
+            print("\n" + format_benchmark_dual_tables(bres), flush=True)
+            print(
+                f"  [Saved {st_pct}% Summary Sheet] PNG: {bres['saved_files']['png']}  |  TSV: {bres['saved_files']['tsv']}",
+                flush=True,
+            )
+        return 0
 
     if args.fill_step is not None and not args.options:
         cli_options = build_fill_step_options(args.fill_step)

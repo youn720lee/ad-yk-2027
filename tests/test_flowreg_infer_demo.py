@@ -452,6 +452,37 @@ class FlowRegInferDemoTests(unittest.TestCase):
             exact_p = fid.build_timestamped_vis_path(run_d / "oneshot_10pct_ref100_q035.png")
             self.assertEqual(exact_p.name, "oneshot_10pct_ref100_q035.png")
 
+            # Verify 3-window Zero-Shot + 100%-Ref (including Ref=100%, Query=100%) dual summary tables
+            w1_100 = root / "100_circle.jpg"
+            w2_035 = root / "035_circle.jpg"
+            w3_050 = root / "050_circle.jpg"
+            Image.new("RGB", (320, 320), (80, 95, 78)).save(w1_100)
+            Image.new("RGB", (320, 320), (35, 42, 45)).save(w2_035)
+            Image.new("RGB", (320, 320), (110, 118, 110)).save(w3_050)
+            bench_dir = fid.resolve_dated_run_dir(root, run_tag="auto", min_index=2)
+            bres_5 = fid.run_fill_benchmark(
+                engine=engine,
+                window_specs=[f"100={w1_100}", f"35={w2_035}", f"52={w3_050}"],
+                step_pct=5,
+                out_dir=bench_dir,
+                include_baseline=True,
+            )
+            self.assertEqual(len(bres_5["interp_rows"]), 6)
+            self.assertEqual(len(bres_5["discrete_rows"]), 6)
+            self.assertEqual(bres_5["window_gts"], [100.0, 35.0, 52.0])
+            self.assertEqual(bres_5["interp_rows"][0]["condition"], "참조 없음")
+            self.assertEqual(bres_5["interp_rows"][3]["condition"], "100% 참조")
+            dual_txt = fid.format_benchmark_dual_tables(bres_5)
+            self.assertIn("1) 보간 수치 기준", dual_txt)
+            self.assertIn("2) 보기 수치 기준", dual_txt)
+            self.assertIn("창 1 (100%)", dual_txt)
+            self.assertIn("창 2 (35%)", dual_txt)
+            self.assertIn("창 3 (52%)", dual_txt)
+            self.assertTrue(Path(bres_5["saved_files"]["png"]).is_file())
+            self.assertTrue(Path(bres_5["saved_files"]["tsv"]).is_file())
+            self.assertTrue((bench_dir / "oneshot_ref100_5pct_w1_gt100.png").is_file())
+            self.assertTrue((bench_dir / "oneshot_ref100_5pct_w3_gt052.png").is_file())
+
             self.assertIn("Continuous Estimate :", txt_on)
             self.assertIn("FINAL RESULT SUMMARY", txt_on)
             self.assertIn("Qwen (Baseline)", txt_on)
