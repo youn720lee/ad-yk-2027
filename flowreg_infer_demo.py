@@ -76,13 +76,20 @@ from flowreg_model import (
 
 DEFAULT_BASE_MODEL = Path("models/Qwen3-VL-8B-Instruct")
 DEFAULT_FLOWREG_CKPT = Path("runs/flowreg-v3/flow-L4-K24-GroundedFlow-LoRA16/best_direct")
+PLATONIC_FLOWREG_CKPT = Path("runs/flowreg-v3/flow-L4-K24-FlowReg-Platonic-v5/best_direct")
 DEFAULT_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-v2/best_direct")
+PLATONIC_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-Platonic-v5-expC/best_rl_direct")
+EXPC_5180_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO-5180-expC/best_rl_direct")
 LEGACY_CASCADED_CKPT = Path("runs/flowreg-v3/flow-L4-K24-Cascaded-FlowGRPO/best_direct")
 DEFAULT_MMAD_IMAGES = Path("data/mmad")
 DEFAULT_MMAD_JSON = Path("data/mmad/mmad.json")
 DEFAULT_AUTO_SAVE_DIR = Path("runs/demo_out")
 
 DEFAULT_OPEN_QUESTION = "참조 이미지와 비교하여 검사 이미지의 상태를 상세히 설명해 주세요."
+DEFAULT_FILL_QUESTION = (
+    "Estimate the liquid fill level percentage inside the circular sight-glass "
+    "(dark liquid fills from the bottom up; top foam or empty dark headspace is not liquid volume)."
+)
 
 DEFAULT_AD_QUESTION = "Is there any defect in the object?"
 DEFAULT_AD_OPTIONS = {"A": "No.", "B": "Yes."}
@@ -156,12 +163,35 @@ def build_grounded_diagnosis_prompt(
 _BOX_COORD_RE = re.compile(
     r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
 )
-DEMO_OPTION_LETTERS = "ABCDEFGHIJK"
-_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Ka-k])\)?\s*[:.\-)]\s*(.+?)\s*$")
-_DEMO_THINK_ANS_RE = re.compile(r"(?i)answer\s*[:\-]\s*\(?([A-K])\)?(?:\b|$|[.)])")
-_DEMO_DIRECT_ANS_RE = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-K])(?:\s*$|[.):])")
+DEMO_OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_OPT_PREFIX_RE = re.compile(r"^\s*\(?([A-Za-z])\)?\s*[:.\-)]\s*(.+?)\s*$")
+_DEMO_THINK_ANS_RE = re.compile(r"(?i)answer\s*[:\-]\s*\(?([A-Z])\)?(?:\b|$|[.)])")
+_DEMO_DIRECT_ANS_RE = re.compile(r"^(?:(?i:answer)\s*:\s*)?\(?([A-Z])(?:\s*$|[.):])")
 _PCT_RANGE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%?\s*(?:~|-|–|to)\s*(-?\d+(?:\.\d+)?)\s*%", re.IGNORECASE)
 _PCT_SINGLE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
+_STEP_GRID_SHORTCUT_RE = re.compile(r"^(?:grid|step)?\s*(\d+)\s*%?\s*(?:step|단위|간격)?$", re.IGNORECASE)
+
+
+def build_fill_step_options(step_pct: int = 5) -> dict:
+    """Build uniform `0% .. 100%` MCQ options at `step_pct` increments (e.g. `5%` -> 21 options `A..U`)."""
+    step = int(step_pct)
+    if step <= 0 or 100 % step != 0:
+        raise ValueError(f"fill-step must divide 100 evenly (e.g. 5, 10, 20, 25), got {step_pct}")
+    levels = list(range(0, 101, step))
+    if len(levels) > len(DEMO_OPTION_LETTERS):
+        raise ValueError(
+            f"fill-step={step}% requires {len(levels)} options, exceeding {len(DEMO_OPTION_LETTERS)} (A-Z; use step >= 4)"
+        )
+    out = {}
+    for idx, pct in enumerate(levels):
+        letter = DEMO_OPTION_LETTERS[idx]
+        if pct == 0:
+            out[letter] = "0% (empty)"
+        elif pct == 100:
+            out[letter] = "100% (completely full)"
+        else:
+            out[letter] = f"{pct}% filled"
+    return out
 
 
 def compute_numeric_option_expectation(options: dict, probs: dict):
@@ -227,14 +257,14 @@ def _parse_demo_thinking_prediction(raw_text: str, options: dict):
     if d_pred:
         return d_pred, cleaned
     last_line = after_think.splitlines()[-1].strip() if after_think else ""
-    m_end = re.search(r"\b([A-K])\.?$", last_line)
+    m_end = re.search(r"\b([A-Z])\.?$", last_line)
     if m_end and m_end.group(1) in options:
         return m_end.group(1), cleaned
     return "", cleaned
 
 
 def parse_cli_options(raw_options):
-    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}` (up to 11 choices A-K)."""
+    """Parse CLI `--options` list or JSON dict into ordered `{'A': ..., 'B': ...}` (up to 26 choices A-Z)."""
     if not raw_options:
         return None
     if isinstance(raw_options, dict):
@@ -256,7 +286,7 @@ def parse_cli_options(raw_options):
             out[m.group(1).upper()] = m.group(2).strip()
         else:
             if idx >= len(letters):
-                raise ValueError(f"At most {len(letters)} options (A-K) supported; got {len(items)}")
+                raise ValueError(f"At most {len(letters)} options (A-Z) supported; got {len(items)}")
             out[letters[idx]] = item
     if len(out) < 2:
         raise ValueError("Provide at least 2 MCQ options (e.g. --options 'A:No.' 'B:Yes.')")
@@ -411,7 +441,7 @@ def resolve_flowreg_checkpoint(ckpt_path):
 
     run_dir = p if p.is_dir() else p.parent
     if run_dir.is_dir():
-        for tag in ("best_direct", "best", "final", "best_think", "stage_3_end", "stage_2_end", "stage_1_end"):
+        for tag in ("best_rl_direct", "best_direct", "best_rl", "best", "final", "best_rl_think", "best_think", "stage_3_end", "stage_2_end", "stage_1_end"):
             cand = run_dir / tag
             if (cand / "flowreg_weights.pt").is_file():
                 note = "exact" if cand.resolve() == p.resolve() else f"fallback:{tag}"
@@ -909,17 +939,32 @@ class FlowRegDemoEngine:
         from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
         base_dir = Path(base_dir).resolve()
-        flow_dir, flow_note = resolve_flowreg_checkpoint(flowreg_ckpt)
-        casc_dir, casc_note = resolve_flowreg_checkpoint(cascaded_ckpt)
         if (
-            casc_dir is None
-            and not strict_ckpts
+            not strict_ckpts
+            and flowreg_ckpt is not None
+            and str(flowreg_ckpt) == str(DEFAULT_FLOWREG_CKPT)
+        ):
+            plat_f_dir, plat_f_note = resolve_flowreg_checkpoint(PLATONIC_FLOWREG_CKPT)
+            if plat_f_dir is not None:
+                flow_dir, flow_note = plat_f_dir, plat_f_note
+            else:
+                flow_dir, flow_note = resolve_flowreg_checkpoint(flowreg_ckpt)
+        else:
+            flow_dir, flow_note = resolve_flowreg_checkpoint(flowreg_ckpt)
+
+        if (
+            not strict_ckpts
             and cascaded_ckpt is not None
             and str(cascaded_ckpt) == str(DEFAULT_CASCADED_CKPT)
         ):
-            leg_dir, leg_note = resolve_flowreg_checkpoint(LEGACY_CASCADED_CKPT)
-            if leg_dir is not None:
-                casc_dir, casc_note = leg_dir, f"v1:{leg_note}"
+            casc_dir, casc_note = None, "missing"
+            for cand_c in (PLATONIC_CASCADED_CKPT, DEFAULT_CASCADED_CKPT, EXPC_5180_CASCADED_CKPT, LEGACY_CASCADED_CKPT):
+                c_d, c_n = resolve_flowreg_checkpoint(cand_c)
+                if c_d is not None:
+                    casc_dir, casc_note = c_d, c_n
+                    break
+        else:
+            casc_dir, casc_note = resolve_flowreg_checkpoint(cascaded_ckpt)
 
         if strict_ckpts:
             if flowreg_ckpt is not None and flow_dir is None:
@@ -1384,7 +1429,7 @@ DEFAULT_MCQ_OPTIONS = {
     "A": "Normal / 기준 상태와 동일",
     "B": "Abnormal / 기준 대비 변화 또는 불량 존재",
 }
-_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Ka-k]\)?\s*[:.\-)])")
+_INLINE_OPT_SPLIT_RE = re.compile(r"(?:^|\s+)(?=\(?[A-Za-z]\)?\s*[:.\-)])")
 
 
 def format_options_inline(options: dict) -> str:
@@ -1394,10 +1439,13 @@ def format_options_inline(options: dict) -> str:
 
 
 def parse_flexible_options_text(raw_text: str) -> dict:
-    """Terminal-friendly option parser supporting comma, pipe, semicolon, inline `A: ... B: ...`, shlex, or JSON."""
+    """Terminal-friendly option parser supporting `5%` step shortcut, comma, pipe, semicolon, inline `A: ... B: ...`, shlex, or JSON."""
     s = str(raw_text or "").strip()
     if not s:
         raise ValueError("Empty options input.")
+    m_step = _STEP_GRID_SHORTCUT_RE.match(s)
+    if m_step:
+        return build_fill_step_options(int(m_step.group(1)))
     if s.startswith("{"):
         return parse_cli_options([s])
 
@@ -2409,11 +2457,12 @@ def _edit_question_prompt(state: InteractiveSessionState, input_fn=input):
 
 
 def _edit_options_prompt(state: InteractiveSessionState, input_fn=input):
-    print("  [현재 등록된 전체 후보 Options (최대 A~K 11개 — 0%~100% 10% 간격 지원)]", flush=True)
+    print("  [현재 등록된 전체 후보 Options (최대 A~Z 26개 — 0%~100% 5% 단위 21개 A~U 완벽 지원)]", flush=True)
     for k_opt, v_opt in state.options.items():
         print(f"    [{k_opt}] {v_opt}", flush=True)
     print(
         "  [보기 입력 방법]\n"
+        "    - 5% 단위 자동생성: 5%  (0%, 5%, 10%, ..., 100% 총 21개 보기 A~U 즉시 생성; 10% 또는 20%도 가능)\n"
         "    - 전체 새로 입력 : 약 35% 채움, 약 50% 채움, 약 100% 가득 참  (또는 A:35%, B:50%, C:100%)\n"
         "    - 뒤에 보기 추가 : + 약 75% 채움  (여러 개 추가: + 약 75% 채움, 약 90% 채움)\n"
         "    - 특정 보기 수정 : B:약 55% 채움  |  특정 보기 삭제 : - C",
@@ -2694,7 +2743,9 @@ def build_arg_parser():
     p.add_argument("--question", type=str, default=None,
                    help="선택 사항: 직접 물어볼 질문 (미지정 시 모드별 기본 질문 또는 자동 진단 실행)")
     p.add_argument("--options", nargs="+", default=None,
-                   help="선택 사항: 객관식 보기 (예: --options 'A:약 35%% 채움' 'B:약 50%% 채움' 'C:약 100%% 가득 참')")
+                   help="선택 사항: 객관식 보기 (최대 A~Z 26개 지원; 예: --options 'A:0%%' 'B:5%%' ... 'U:100%%')")
+    p.add_argument("--fill-step", type=int, default=None,
+                   help="유량/충전율 0%%~100%% 등간격 객관식 보기 자동 생성 (예: --fill-step 5 -> 0%%, 5%%, ..., 100%% 21개 보기 A~U)")
     p.add_argument("--lang", choices=("en", "ko"), default="ko",
                    help="종합 자유 소견 출력 언어 (기본값 ko: 한국어 소견 출력; 객관식·<think>는 학습 규격 유지)")
 
@@ -2731,7 +2782,13 @@ def main(argv=None):
     if not args.interactive and not args.image:
         parser.error("Provide --image <query_image_path> (with optional --ref <normal_image_path>), or pass --interactive.")
 
-    cli_options = parse_cli_options(args.options) if args.options else None
+    if args.fill_step is not None and not args.options:
+        cli_options = build_fill_step_options(args.fill_step)
+        if not args.question:
+            args.question = DEFAULT_FILL_QUESTION
+        args.options = [f"{k}:{v}" for k, v in cli_options.items()]
+    else:
+        cli_options = parse_cli_options(args.options) if args.options else None
     engine = FlowRegDemoEngine.from_checkpoints(
         base_dir=args.base,
         flowreg_ckpt=args.flowreg,

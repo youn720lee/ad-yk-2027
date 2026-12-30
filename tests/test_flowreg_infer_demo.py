@@ -17,7 +17,7 @@ from flowreg_model import FlowRegModule
 class _AdapterAwareMockBackbone(nn.Module):
     """Lightweight mock Qwen3-VL supporting PEFT-style `set_adapter` and `disable_adapter()`."""
 
-    def __init__(self, vocab_size=64, hidden_size=24, num_layers=5):
+    def __init__(self, vocab_size=96, hidden_size=24, num_layers=5):
         super().__init__()
         self.config = SimpleNamespace(
             image_token_id=10,
@@ -85,16 +85,18 @@ class _MockDemoTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         s = str(text)
-        if len(s) == 1 and s in "ABCDEFGHIJK":
-            return [20 + "ABCDEFGHIJK".index(s)]
-        if len(s) == 2 and s[0] == " " and s[1] in "ABCDEFGHIJK":
-            return [40 + "ABCDEFGHIJK".index(s.strip())]
+        alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        if len(s) == 1 and s in alpha:
+            return [20 + alpha.index(s)]
+        if len(s) == 2 and s[0] == " " and s[1] in alpha:
+            return [50 + alpha.index(s.strip())]
         return [15 + (ord(ch) % 5) for ch in s[:12]] or [15]
 
     def decode(self, ids, skip_special_tokens=True):
         toks = [int(x) for x in ids]
-        if len(toks) == 1 and 20 <= toks[0] <= 30:
-            return "ABCDEFGHIJK"[toks[0] - 20]
+        alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        if len(toks) == 1 and 20 <= toks[0] < 20 + len(alpha):
+            return alpha[toks[0] - 20]
         if 59 in toks and 21 in toks:
             return "<think>Box: [200, 300, 600, 700]; localized crack on center surface.</think>\nAnswer: B"
         return "Defective capsule with a localized center crack."
@@ -403,6 +405,26 @@ class FlowRegInferDemoTests(unittest.TestCase):
             grid_10 = fid.parse_flexible_options_text("0%, 10%, 20%, 30%, 40%, 50%, 60%, 70%, 80%, 90%, 100%")
             self.assertEqual(len(grid_10), 11)
             self.assertEqual(grid_10["K"], "100%")
+
+            # Verify 5%-increment 21-option (A..U: 0%, 5%, 10%, ..., 100%) zero-shot & 1-shot support
+            grid_5 = fid.build_fill_step_options(5)
+            self.assertEqual(len(grid_5), 21)
+            self.assertEqual(grid_5["A"], "0% (empty)")
+            self.assertEqual(grid_5["H"], "35% filled")
+            self.assertEqual(grid_5["K"], "50% filled")
+            self.assertEqual(grid_5["U"], "100% (completely full)")
+            self.assertEqual(fid.parse_flexible_options_text("5%"), grid_5)
+            rep_5pct_zs = engine.inspect_image(
+                img_35, ref_path=None, question=fid.DEFAULT_FILL_QUESTION, options=grid_5, include_baseline=True
+            )
+            self.assertEqual(len(rep_5pct_zs["options"]), 21)
+            self.assertIsNotNone(rep_5pct_zs["models"]["cascaded"]["continuous_estimate"])
+            rep_5pct_1s = engine.inspect_image(
+                img_35, ref_path=[img_100], ref_labels=["100% full"],
+                question=fid.DEFAULT_FILL_QUESTION, options=grid_5, include_baseline=True,
+            )
+            vis_5pct = fid.render_demo_card_image(rep_5pct_1s, root / "card_5pct_21bins.png")
+            self.assertTrue(vis_5pct.is_file())
 
             self.assertIn("Continuous Estimate :", txt_on)
             self.assertIn("FINAL RESULT SUMMARY", txt_on)
