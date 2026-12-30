@@ -423,8 +423,20 @@ class FlowRegInferDemoTests(unittest.TestCase):
                 img_35, ref_path=[img_100], ref_labels=["100% full"],
                 question=fid.DEFAULT_FILL_QUESTION, options=grid_5, include_baseline=True,
             )
+            self.assertEqual(rep_5pct_1s["gt_pct"], 35.0)
+            self.assertIsNotNone(rep_5pct_1s["models"]["cascaded"]["gt_metrics"])
+            concise_txt = fid.format_demo_report(rep_5pct_1s, concise=True)
+            self.assertIn("Error (|PRED-GT|)", concise_txt)
+            self.assertIn("35%", concise_txt)
             vis_5pct = fid.render_demo_card_image(rep_5pct_1s, root / "card_5pct_21bins.png")
             self.assertTrue(vis_5pct.is_file())
+            with Image.open(vis_5pct) as card_im:
+                self.assertEqual(card_im.getpixel((2, 2)), (255, 255, 255))
+
+            self.assertEqual(fid.resolve_ground_truth_pct(None, "./data/gtr_demo/035_circle.jpg", is_pct_task=True), 35.0)
+            self.assertEqual(fid.resolve_ground_truth_pct(None, "./data/gtr_demo/050_circle.jpg", is_pct_task=True), 50.0)
+            self.assertEqual(fid.resolve_ground_truth_pct(None, "./data/gtr_demo/100_circle.jpg", is_pct_task=True), 100.0)
+            self.assertEqual(fid.resolve_ground_truth_pct("42.5%", "./data/gtr_demo/035_circle.jpg", is_pct_task=True), 42.5)
 
             self.assertIn("Continuous Estimate :", txt_on)
             self.assertIn("FINAL RESULT SUMMARY", txt_on)
