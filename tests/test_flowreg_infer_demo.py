@@ -478,10 +478,12 @@ class FlowRegInferDemoTests(unittest.TestCase):
             self.assertIn("창 1 (100%)", dual_txt)
             self.assertIn("창 2 (35%)", dual_txt)
             self.assertIn("창 3 (52%)", dual_txt)
-            self.assertTrue(Path(bres_5["saved_files"]["png"]).is_file())
+            self.assertNotIn("png", bres_5["saved_files"])
+            self.assertFalse((bench_dir / "summary_table_5pct.png").exists())
             self.assertTrue(Path(bres_5["saved_files"]["tsv"]).is_file())
             self.assertTrue((bench_dir / "oneshot_ref100_5pct_w1_gt100.png").is_file())
             self.assertTrue((bench_dir / "oneshot_ref100_5pct_w3_gt052.png").is_file())
+            self.assertIn("Sent Query / VLM Input Prompt", fid.format_demo_report(rep_5pct_1s, concise=True))
 
             self.assertIn("Continuous Estimate :", txt_on)
             self.assertIn("FINAL RESULT SUMMARY", txt_on)

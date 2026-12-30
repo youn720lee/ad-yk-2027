@@ -559,7 +559,8 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs, ref_labe
     eff_ref_arg = ref_list if (len(ref_list) >= 2 or ref_labels) else (ref_list[0] if ref_list else None)
 
     prompt_strs = []
-    for sp in specs:
+    first_chat_content = None
+    for idx_sp, sp in enumerate(specs):
         chat = build_student_chat(
             query_path=query_path,
             ref_path=eff_ref_arg,
@@ -568,6 +569,8 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs, ref_labe
             thinking=bool(sp.get("thinking", False)),
             ref_labels=ref_labels,
         )
+        if idx_sp == 0 and chat and isinstance(chat[0], dict):
+            first_chat_content = list(chat[0].get("content") or [])
         prompt_strs.append(
             processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
         )
@@ -635,6 +638,14 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs, ref_labe
         p_str_f = processor.apply_chat_template(chat_f, tokenize=False, add_generation_prompt=True)
         return _encode_prompt_str(p_str_f)
 
+    sent_blocks = []
+    for blk in (first_chat_content or []):
+        if blk.get("type") == "image":
+            sent_blocks.append(f"<IMAGE: {Path(str(blk.get('image', ''))).name}>")
+        elif blk.get("type") == "text":
+            sent_blocks.append(str(blk.get("text", "")).strip())
+    sent_prompt_full = "\n".join(b for b in sent_blocks if b)
+
     lbl_out = [str(x) for x in (ref_labels or [])] if ref_list else []
     return {
         "query_path": str(query_path),
@@ -645,6 +656,8 @@ def prepare_image_prompt_bundle(processor, query_path, ref_path, specs, ref_labe
         "query_size": query_size,
         "ref_size": ref_size,
         "ref_sizes": [list(sz) for sz in ref_sizes],
+        "sent_prompt_blocks": sent_blocks,
+        "sent_prompt_text": sent_prompt_full,
         "inputs_list": encoded_list,
         "encode_followup": _encode_followup_question,
     }
@@ -1561,6 +1574,8 @@ class FlowRegDemoEngine:
             "prep_latency_ms": round(prep_ms, 1),
             "gt_pct": gt_pct,
             "ref_note": note_clean or None,
+            "sent_prompt_blocks": bundle.get("sent_prompt_blocks") or [],
+            "sent_prompt_text": bundle.get("sent_prompt_text") or "",
             "query_path": bundle["query_path"],
             "ref_path": bundle["ref_path"],
             "ref_paths": bundle["ref_paths"],
@@ -1867,13 +1882,38 @@ def _format_pct_val(val) -> str:
     return f"{int(round(f))}%" if abs(f - round(f)) < 1e-4 else f"{f:.1f}%"
 
 
-def format_final_summary_box(report: dict, use_color: bool = False) -> list:
-    """Build a concise comparison table showing PRED, GT, Error, Inference Time, and VRAM."""
+def format_compact_sent_prompt(report: dict) -> list:
+    """Format the exact verbatim VLM prompt (collapsing 10+ option lines into a readable range preview)."""
+    raw_txt = str(report.get("sent_prompt_text") or "").strip()
+    if not raw_txt:
+        return []
+    raw_lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+    opt_re = re.compile(r"^[A-Z]\.\s+.+$")
+    opt_lines = [ln for ln in raw_lines if opt_re.match(ln)]
+    out = []
+    emitted_opts = False
+    for ln in raw_lines:
+        if opt_re.match(ln):
+            if not emitted_opts:
+                if len(opt_lines) > 6:
+                    preview = f"{opt_lines[0]}  |  {opt_lines[1]}  |  ...  |  {opt_lines[-2]}  |  {opt_lines[-1]}  ({len(opt_lines)} options)"
+                else:
+                    preview = "  |  ".join(opt_lines)
+                out.append(f"   Options: {preview}")
+                emitted_opts = True
+        else:
+            out.append(f"   {ln}")
+    return out
+
+
+def format_final_summary_box(report: dict, use_color: bool = False, show_prompt: bool = False) -> list:
+    """Build a concise comparison table showing Sent Query, PRED, GT, Error, Inference Time, and VRAM."""
     mode = report.get("mode")
     models = report.get("models") or {}
     gt_pct = report.get("gt_pct")
     c_bold = _ANSI_BOLD if use_color else ""
     c_rst = _ANSI_RESET if use_color else ""
+    prompt_lines = format_compact_sent_prompt(report) if show_prompt else []
 
     if mode == "custom_mcq":
         has_cont = any(isinstance(m.get("continuous_estimate"), dict) for m in models.values())
@@ -1893,13 +1933,18 @@ def format_final_summary_box(report: dict, use_color: bool = False) -> list:
             out = [
                 rule,
                 f" FINAL RESULT SUMMARY  |  Query: {q_name}  |  Ref: {r_tag}  |  GT: {gt_hdr_tag}",
+            ]
+            if prompt_lines:
+                out.append(" [Sent Query / VLM Input Prompt]")
+                out.extend(prompt_lines)
+            out.extend([
                 rule,
                 f" {_pad_display('Model', w_m)} | {_pad_display('PRED', w_pred, 'right')} | "
                 f"{_pad_display('Interp', w_cont, 'right')} | {_pad_display('GT', w_gt, 'right')} | "
                 f"{_pad_display('Error (|PRED-GT|)', w_err, 'right')} | {_pad_display('Time', w_time, 'right')} | "
                 f"{_pad_display('VRAM', w_vram, 'right')}",
                 rule,
-            ]
+            ])
             for m_key, m_res in models.items():
                 st_name = _short_stage_title(m_key, m_res)
                 pred_s = _format_pct_val(m_res.get("pred_pct"))
@@ -2016,7 +2061,7 @@ def format_final_summary_box(report: dict, use_color: bool = False) -> list:
 def format_demo_report(report, use_color=False, concise=False):
     """Render a clean, SSH-terminal-friendly comparison report across loaded models."""
     if concise:
-        return "\n".join(format_final_summary_box(report, use_color=False))
+        return "\n".join(format_final_summary_box(report, use_color=False, show_prompt=True))
     lines = []
     sep = "=" * 116
     sub = "-" * 116
@@ -2050,7 +2095,11 @@ def format_demo_report(report, use_color=False, concise=False):
         f"  Inspection Mode : {mode_labels.get(report['mode'], report['mode'])}  "
         f"|  Include-Baseline: {'ON' if has_base else 'OFF'}"
     )
-    if report.get("question"):
+    if report.get("sent_prompt_text"):
+        lines.append("  Sent VLM Prompt :")
+        for p_ln in format_compact_sent_prompt(report):
+            lines.append(f"                 {p_ln}")
+    elif report.get("question"):
         lines.append(f"  Question        : {report['question']}")
     if report.get("options"):
         lines.append("  Candidate Pool  : (선정 여부와 무관한 전체 입력 보기 목록)")
@@ -2334,6 +2383,16 @@ def render_demo_card_image(report, out_path):
     )
     card_w = (canvas_w - pad * 2 - col_gap * (n_cols - 1)) // n_cols
 
+    # Sent Query / Prompt box lines for individual white report card
+    prompt_box_lines = []
+    wrap_p_w = max(84, (canvas_w - pad * 2 - 24) // 7)
+    for raw_pl in format_compact_sent_prompt(report):
+        clean_pl = _sanitize_card_text(raw_pl.strip(), uni_ok)
+        for w_pl in textwrap.wrap(clean_pl, width=wrap_p_w):
+            prompt_box_lines.append(w_pl)
+    prompt_box_lines = prompt_box_lines[:9]
+    prompt_box_h = (26 + len(prompt_box_lines) * 17 + 10) if prompt_box_lines else 0
+
     # Summary Table dimensions (booktabs-style clean white table)
     tbl_hdr_h = 32
     tbl_row_h = 32
@@ -2359,6 +2418,7 @@ def render_demo_card_image(report, out_path):
         + img_cap_h
         + panel_h
         + gap_sec
+        + (prompt_box_h + gap_sec if prompt_box_h > 0 else 0)
         + tbl_h
         + gap_sec
         + dist_h
@@ -2396,6 +2456,16 @@ def render_demo_card_image(report, out_path):
     cd.rectangle([ix0 - 1, y_img - 1, ix0 + r_panel.size[0], y_img + panel_h], outline=border_light, width=1)
     cd.rectangle([qx0 - 1, y_img - 1, qx0 + q_panel.size[0], y_img + panel_h], outline=border_mid, width=1)
     y_cur = y_img + panel_h + gap_sec
+
+    # 2b. Clean Verbatim Sent Query / Prompt Box on Individual Card
+    if prompt_box_h > 0:
+        cd.rectangle([pad, y_cur, canvas_w - pad, y_cur + prompt_box_h], fill=bg_subtle, outline=border_light, width=1)
+        cd.text((pad + 12, y_cur + 6), "Sent Query / VLM Input Prompt", fill=ink_main, font=font_hdr)
+        py = y_cur + 26
+        for pl_txt in prompt_box_lines:
+            cd.text((pad + 12, py), pl_txt, fill=ink_sub, font=font_small)
+            py += 17
+        y_cur += prompt_box_h + gap_sec
 
     # 3. Concise Engineering Summary Table (PRED, Interp, GT, Error, Time, VRAM)
     tx0, tx1 = pad, canvas_w - pad
@@ -2849,6 +2919,7 @@ def run_fill_benchmark(
     all_refs: bool = False,
     pass_mae: float = 10.0,
     save_cards: bool = True,
+    print_each: bool = False,
 ) -> dict:
     """Run multi-window Zero-Shot + 1-Shot (including Ref==Query 100%->100%) benchmark in one GPU load."""
     out_dir = Path(out_dir)
@@ -2918,10 +2989,15 @@ def run_fill_benchmark(
                 ref_note=ref_note,
             )
             per_window_reports.append((w_item, rep))
+            saved_card_p = None
             if save_cards:
                 q_int = int(round(w_item["gt"]))
                 card_name = f"{cond['tag']}_{step_pct}pct_w{w_idx + 1}_gt{q_int:03d}.png"
-                render_demo_card_image(rep, out_dir / card_name)
+                saved_card_p = render_demo_card_image(rep, out_dir / card_name)
+            if print_each:
+                print(format_demo_report(rep, concise=True), flush=True)
+                if saved_card_p is not None:
+                    print(f" [Saved Individual Demo Image] -> {saved_card_p}\n", flush=True)
 
         for slot in active_slots:
             m_title = _BENCH_MODEL_TITLES.get(slot.key, slot.label)
@@ -2981,14 +3057,11 @@ def run_fill_benchmark(
     }
     tsv_path = out_dir / f"summary_table_{step_pct}pct.tsv"
     json_path = out_dir / f"summary_table_{step_pct}pct.json"
-    png_path = out_dir / f"summary_table_{step_pct}pct.png"
     tsv_path.write_text(build_benchmark_tsv(result), encoding="utf-8")
     json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    render_benchmark_summary_image(result, png_path)
     result["saved_files"] = {
         "tsv": str(tsv_path),
         "json": str(json_path),
-        "png": str(png_path),
     }
     return result
 
@@ -3448,10 +3521,11 @@ def main(argv=None):
                 all_refs=bool(args.bench_all_refs),
                 pass_mae=float(args.pass_mae),
                 save_cards=(not args.no_auto_save),
+                print_each=True,
             )
             print("\n" + format_benchmark_dual_tables(bres), flush=True)
             print(
-                f"  [Saved {st_pct}% Summary Sheet] PNG: {bres['saved_files']['png']}  |  TSV: {bres['saved_files']['tsv']}",
+                f"  [Saved {st_pct}% Summary Text] TSV: {bres['saved_files']['tsv']}  |  JSON: {bres['saved_files']['json']}\n",
                 flush=True,
             )
         return 0
