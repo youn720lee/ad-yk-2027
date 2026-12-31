@@ -1136,6 +1136,8 @@ def options(argv=None):
     parser.add_argument("--no-platonic-subspaces", dest="platonic_subspaces", action="store_false")
     parser.add_argument("--patch-contribution", action="store_true",
                         help="Use a shared patch contribution map for the spatial box and morphology read.")
+    parser.add_argument("--paired-scatter", action="store_true",
+                        help="Use one scatter map per Spatial/Morphology pair and a pooled map for the box.")
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
     parser.add_argument("--no-l0-comparison", dest="use_l0_comparison", action="store_false")
     parser.add_argument("--robust-snr-l0", dest="robust_snr_l0", action="store_true", default=True,
@@ -1419,6 +1421,8 @@ def options(argv=None):
     if args.prompt_cross_attn:
         args.condition_on_question = True
 
+    if args.paired_scatter:
+        args.patch_contribution = True
     if args.patch_contribution:
         try:
             validate_patch_contribution(**vars(args))
@@ -1467,7 +1471,8 @@ def options(argv=None):
             tag += f"-S{args.num_slots}G"
         if args.lora_r > 0:
             tag += f"-LoRA{args.lora_r}"
-        args.out = args.data_dir.parent / (tag + "-patch" if args.patch_contribution else tag)
+        suffix = "-paired-scatter" if args.paired_scatter else "-patch" if args.patch_contribution else ""
+        args.out = args.data_dir.parent / (tag + suffix)
     if args.mode == "static":
         args.lambda_align = 0.0
     if (
@@ -2521,6 +2526,8 @@ def run(args):
                     and prev_settings.get("code", {}).get("flowreg_model.py") == settings["code"]["flowreg_model.py"]
                     and prev_args.get("layer_idx") == provenance_args.get("layer_idx")
                     and prev_args.get("num_registers") == provenance_args.get("num_registers")
+                    and prev_args.get("patch_contribution", False) == args.patch_contribution
+                    and prev_args.get("paired_scatter", False) == args.paired_scatter
                     and prev_args.get("val_max_images") == provenance_args.get("val_max_images")
                     and prev_args.get("val_think_images") == provenance_args.get("val_think_images")
                     and prev_args.get("seed") == provenance_args.get("seed")
@@ -2607,6 +2614,9 @@ def run(args):
 
     if last_ckpt is not None:
         flowreg = FlowRegModule.from_pretrained(last_ckpt, map_location=device).to(device)
+        for key in ("patch_contribution", "paired_scatter"):
+            if flowreg.config.get(key, False) != getattr(args, key):
+                raise ValueError(f"Stage 1 {key} mismatch in {last_ckpt}. Use a fresh --out directory.")
     else:
         flowreg = FlowRegModule(
             hidden_size=hidden_size,
@@ -2638,6 +2648,7 @@ def run(args):
             spatial_mass_l0=args.spatial_mass_l0,
             platonic_subspaces=args.platonic_subspaces,
             patch_contribution=args.patch_contribution,
+            paired_scatter=args.paired_scatter,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -2729,7 +2740,7 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, patch={args.patch_contribution}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, patch={args.patch_contribution}, paired_scatter={args.paired_scatter}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
         f"L0_CrossAttn={args.use_l0_comparison} (ds={args.deepstack_l0}, self={args.self_context_l0}, sp_mass={args.spatial_mass_l0}, snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
         f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
         f"ref_jit={getattr(args, 'intra_cat_ref_prob', 0.0):.2f} | lat_logical={args.latent_logical_prob:.2f} | "

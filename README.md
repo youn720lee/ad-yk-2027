@@ -96,7 +96,30 @@ bash scripts/ad-yk-2027/experiment.sh status
 
 두 GRPO 실험은 문항 순서와 난수 시드가 같고 각각 응답 2,048개로 학습합니다. 응답당 보상은 정답 여부(0.9)와 형식 준수 여부(0.1)로 계산합니다. Evidence-Aware GRPO에서는 고정된 Qwen3-VL-8B-Instruct가 모델이 그린 박스와 주변 이미지를 보고 결함이 있는지 판정합니다. 검증기가 결함을 확인한 박스에는 음의 학습 신호를 차단하고 결함이 없다고 판정한 박스에는 양의 신호를 차단합니다. 나머지 토큰에는 응답 전체의 상대 점수를 그대로 적용합니다.
 
-## Cascaded-FlowGRPO의 Patch Contribution
+## Cascaded-FlowGRPO에서 위치별로 불량 유형 읽기
+
+### B300에서 Stage 1 → Stage 2 → MMAD Direct·Thinking 실행
+
+```bash
+cd /group-volume/sdp-ai-vision/younkwan/sdp-ai-vision/emnlp2027 && \
+source .venv/bin/activate && \
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+python -u scripts/ad-yk-2027/flowreg_cd.py --retrain-paired --decode both
+```
+
+`--retrain-paired`는 위치와 외형을 읽는 Register를 한 쌍씩 연결한 모델을 학습합니다. 아래 순서로 한 모델만 학습하고 Exp D와 C–D 통계 비교는 건너뜁니다. 결과는 `runs/flowreg-v3/paired-scatter/`에 저장합니다.
+
+1. **Stage 1**은 `runs/flowreg-v3/flow-L4-K24-FlowReg-Platonic-v5/run.json`에서 기존 설정을 읽고 train·validation 파일의 hash를 확인합니다. 처음 실행하면 Base Model부터 기존 5,180장으로 Flow Matching을 학습합니다. v5에 기록되지 않은 `workers`, `prefetch`, `micro_batch_images`, `max_micro_tokens`, `log_every`는 기존 trainer 기본값을 유지합니다. 원본 설정 파일을 옮겼으면 `--stage1-run 경로/run.json`으로 지정합니다.
+2. **Stage 2**는 새 `A/best_direct`의 FlowReg와 LoRA에서 시작합니다. 기존 Cascaded GRPO의 C1 50, C2 50, C3 80 Step을 순차 학습하고 `C/`에 저장합니다. 같은 명령을 다시 실행하면 호환되는 실험의 체크포인트에서 재개하며 이미 끝난 학습은 건너뜁니다.
+3. **평가**는 기존 validation으로 선택한 `C/best_direct`와 `C/best_think`를 각각 사용합니다. 선택한 Step이 다를 수 있으며 Step 0이면 경고를 출력합니다. MMAD Random 1-Shot에서 8,366장, 39,670문항을 두 번 평가하고 문항 ID·정답·Reference Image가 일치하는지 검사합니다. 결과는 `mmad/C-direct/scores.csv`와 `mmad/C-thinking/scores.csv`에 남습니다.
+
+### 모델 변경 사항
+
+Zoom 직전의 Spatial Register 8개가 각각 다른 patch 분포를 유지합니다. 각 Query patch에 대해 Normal Reference Image의 대응 특징을 뺀 벡터를 `r_i`, 위치별 attention을 `a_ki`, 가중평균을 `μ_k`로 둡니다. patch 하나를 빼고 나머지 가중치는 그대로 둔 채 평균을 다시 계산할 때 줄어드는 weighted scatter는 `a_ki / (1 − a_ki) × ‖r_i − μ_k‖²`입니다.
+
+8개 행의 점수를 합쳐 하나의 Heatmap과 Box를 만듭니다. 각 행을 따로 정규화한 분포는 첫 Zoom block에서 같은 번호의 Morphology Register에 전달합니다. 유효한 점수가 없는 행에서는 기존 attention을 유지합니다. 이 연산은 Stage 1의 `--paired-scatter`로 켜며 GRPO와 평가에서는 checkpoint 설정을 따릅니다. 학습 데이터, loss, reward와 평가 방식은 그대로입니다.
+
+## 이전 실험 · Cascaded-FlowGRPO의 Patch Contribution
 
 Query Image의 각 patch에서 Normal Reference Image와 대응하는 특징을 뺍니다. 이 차이에 Zoom 직전 Spatial Register의 attention을 곱한 값을 `z_i`라고 하면 전체 차이는 `d = sum(z_i)`입니다. 각 patch를 계산에서 하나씩 뺐을 때 `d`의 제곱 길이가 얼마나 줄어드는지 구합니다.
 

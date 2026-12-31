@@ -1,4 +1,4 @@
-"""Optionally retrain FlowReg, train Exp C and D, then run paired MMAD Random 1-Shot."""
+"""Train FlowReg and Cascaded GRPO, then run MMAD Random 1-Shot. Legacy runs include Exp D."""
 import argparse
 from contextlib import redirect_stdout
 from io import StringIO
@@ -22,7 +22,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def find_stage1(explicit, hashes, *, patch_contribution=False):
+def find_stage1(explicit, hashes, *, patch_contribution=False, paired_scatter=False):
     candidates = [explicit] if explicit else sorted(ROOT.glob("*/best_direct"))
     matches = []
     for ckpt in candidates:
@@ -32,6 +32,8 @@ def find_stage1(explicit, hashes, *, patch_contribution=False):
                 raise ValueError("not an original Stage 1 checkpoint")
             if cfg.get("patch_contribution", False) != patch_contribution:
                 raise ValueError("wrong Stage 1 patch_contribution setting")
+            if cfg.get("paired_scatter", False) != paired_scatter:
+                raise ValueError("wrong Stage 1 paired_scatter setting")
             validate = validate_patch_contribution if patch_contribution else validate_shared_defect_evidence
             validate(**cfg)
             if cfg.get("layer_idx") != 4 or not (ckpt / "flowreg_weights.pt").is_file():
@@ -62,7 +64,7 @@ def run(script, *args):
     subprocess.run(cmd, check=True)
 
 
-def retrain_stage1(source, out, data, hashes):
+def retrain_stage1(source, out, data, hashes, *, paired_scatter=False):
     """Replay the recorded v5 configuration from the base model, never its weights."""
     from flowreg_train import options
 
@@ -70,7 +72,7 @@ def retrain_stage1(source, out, data, hashes):
         raise SystemExit(f"Missing Stage 1 run.json: {source}. Specify --stage1-run PATH_TO_RUN_JSON")
     meta = read(source)
     old = meta["args"]
-    if (meta.get("stage") or old.get("patch_contribution") or old.get("shared_defect_evidence")
+    if (meta.get("stage") or old.get("patch_contribution") or old.get("paired_scatter") or old.get("shared_defect_evidence")
             or old.get("layer_idx") != 4 or Path(old["data_dir"]).resolve() != data.resolve()
             or any(meta.get(f"{k}_sha256") != hashes[k] for k in ("train", "val"))):
         raise SystemExit(f"Expected the original Stage 1 run with matching train and val manifests: {source}")
@@ -87,11 +89,13 @@ def retrain_stage1(source, out, data, hashes):
                 if not k.startswith("_") and k not in transient}
 
     defaults = resolved()
-    expected = dict(old, out=str(out), data_dir=str(data), patch_contribution=True)
+    # Both architecture switches postdate the original v5 metadata.
+    expected = dict(old, out=str(out), data_dir=str(data), patch_contribution=True, paired_scatter=paired_scatter)
+    argv.append("--paired-scatter" if paired_scatter else "--patch-contribution")
     for key, value in expected.items():
         if key not in defaults:
             raise SystemExit(f"Unknown Stage 1 argument: {key}")
-        if defaults[key] == value:
+        if defaults[key] == value or key in ("patch_contribution", "paired_scatter"):
             continue
         flag = key.replace("_", "-")
         if isinstance(value, bool):
@@ -105,7 +109,7 @@ def retrain_stage1(source, out, data, hashes):
     run("flowreg_train.py", *argv)
     if read(out / "run.json")["args"] != expected:
         raise SystemExit(f"Stage 1 training configuration changed in {out}")
-    stage1 = find_stage1(out / "best_direct", hashes, patch_contribution=True)
+    stage1 = find_stage1(out / "best_direct", hashes, patch_contribution=True, paired_scatter=paired_scatter)
     step = read(stage1 / "selection.json")["step"]
     print(f"Stage 1 / best_direct selected validation step {step}", flush=True)
     if step == 0:
@@ -113,7 +117,7 @@ def retrain_stage1(source, out, data, hashes):
     return stage1
 
 
-def evaluate(root, exp, mode, *, patch_contribution=False):
+def evaluate(root, exp, mode, *, patch_contribution=False, paired_scatter=False):
     train = root / exp
     tag = "best_think" if mode == "thinking" else "best_direct"
     ckpt = train / tag
@@ -123,8 +127,11 @@ def evaluate(root, exp, mode, *, patch_contribution=False):
         print("WARNING: Step 0 is the pre-GRPO policy. No RL updates in this checkpoint.", flush=True)
     cfg = read(ckpt / "flowreg_config.json")
     if (cfg.get("patch_contribution", False) != patch_contribution
+            or cfg.get("paired_scatter", False) != paired_scatter
             or cfg.get("shared_defect_evidence", False) != (not patch_contribution)):
         raise SystemExit(f"Wrong evidence configuration: {ckpt}")
+    if paired_scatter and not (ckpt / "lora_adapter" / "adapter_config.json").is_file():
+        raise SystemExit(f"Missing Stage 2 LoRA adapter in {ckpt}")
     out = root / "mmad" / f"{exp}-{mode}"
     flags = ["--thinking"] if mode == "thinking" else []
     run("flowreg_eval_fast.py", "--flowreg", ckpt, "--out", out, "--template", "random",
@@ -133,9 +140,22 @@ def evaluate(root, exp, mode, *, patch_contribution=False):
     expected = dict(completed_images=8366, completed_qas=39670, template="random", max_pixels=1003520,
                     thinking=mode == "thinking", annotation_sha256=OFFICIAL_MMAD_SHA256,
                     flowreg_weights_sha256=selection["flowreg_weights_sha256"])
+    if paired_scatter:
+        expected.update(mode="flowreg", flowreg_path=str(ckpt.resolve()), adaptive_think_margin=0.0)
     if any(receipt.get(k) != v for k, v in expected.items()):
         raise SystemExit(f"Unexpected evaluation receipt in {out}")
     return out / "answers.sqlite"
+
+
+def verify_decoding_inputs(direct_db, thinking_db):
+    """Check evaluation inputs only. Direct and Thinking can select different checkpoints."""
+    def inputs(db):
+        return {k: (r["task"], r["gold"], r["ref"]) for k, r in load_answers(db).items()}
+
+    direct = inputs(direct_db)
+    if len(direct) != 39670 or not all(ref for _, _, ref in direct.values()) or direct != inputs(thinking_db):
+        raise SystemExit("Direct and Thinking must cover the same 39,670 questions, labels and reference images")
+    print("Direct and Thinking matched on 39,670 questions, labels and reference images.", flush=True)
 
 
 def compare(root, mode, db_c, db_d):
@@ -155,48 +175,61 @@ def compare(root, mode, db_c, db_d):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage1", type=Path, help="Existing Stage 1 best_direct directory (auto if unique)")
-    parser.add_argument("--retrain-patch", action="store_true",
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--stage1", type=Path, help="Existing Stage 1 best_direct directory (auto if unique)")
+    source.add_argument("--retrain-patch", action="store_true",
                         help="Retrain Stage 1 with Patch Contribution, then use its best_direct for C and D")
-    parser.add_argument("--stage1-run", type=Path, help="Original Stage 1 run.json for --retrain-patch")
-    parser.add_argument("--decode", choices=("direct", "thinking", "both"), default="direct")
+    source.add_argument("--retrain-paired", action="store_true",
+                        help="Retrain Stage 1 with paired scatter, train only Exp C and evaluate both modes by default")
+    parser.add_argument("--stage1-run", type=Path, help="Original Stage 1 run.json for either retraining mode")
+    parser.add_argument("--decode", choices=("direct", "thinking", "both"))
     args = parser.parse_args()
-    if (args.retrain_patch and args.stage1) or (args.stage1_run and not args.retrain_patch):
-        parser.error("Choose --stage1 or --retrain-patch [--stage1-run PATH_TO_RUN_JSON]")
+    paired = args.retrain_paired
+    retrain = args.retrain_patch or paired
+    if args.stage1_run and not retrain:
+        parser.error("--stage1-run requires --retrain-patch or --retrain-paired")
     data = ROOT / "data"
     counts = read(data / "counts.json")
     if counts["train_images"] != 5180 or file_hash(MMAD) != OFFICIAL_MMAD_SHA256:
         raise SystemExit("Expected the 5,180-image cohort and the official MMAD annotation")
     hashes = counts["manifest_sha256"]
-    if args.retrain_patch:
-        root = ROOT / "patch-contribution"
-        source = args.stage1_run or ROOT / "flow-L4-K24-FlowReg-Platonic-v5" / "run.json"
-        stage1 = retrain_stage1(source, root / "A", data, hashes)
+    if retrain:
+        root = ROOT / ("paired-scatter" if paired else "patch-contribution")
+        original = args.stage1_run or ROOT / "flow-L4-K24-FlowReg-Platonic-v5" / "run.json"
+        stage1 = retrain_stage1(original, root / "A", data, hashes, paired_scatter=paired)
     else:
         stage1 = find_stage1(args.stage1, hashes)
     digest = file_hash(stage1 / "flowreg_weights.pt")
-    if not args.retrain_patch:
+    if not retrain:
         root = ROOT / "shared-evidence" / digest[:12]
     print(f"Stage 1: {stage1}\nOutputs: {root}", flush=True)
-    for exp, preset in EXPERIMENTS.items():
+    experiments = ("C",) if paired else tuple(EXPERIMENTS)
+    for exp in experiments:
         out = root / exp
-        flags = [] if args.retrain_patch else ["--shared-defect-evidence"]
-        run("flowreg_grpo.py", preset, *flags, "--init-ckpt", stage1,
+        flags = [] if retrain else ["--shared-defect-evidence"]
+        run("flowreg_grpo.py", EXPERIMENTS[exp], *flags, "--init-ckpt", stage1,
             "--data-dir", data, "--out", out)
         saved = read(out / "run.json")
         if saved["init_weights_sha256"] != digest or Path(saved["args"]["init_ckpt"]) != stage1:
             raise SystemExit(f"Stage 1 mismatch in {out}")
-        if args.retrain_patch:
+        if retrain:
             expected = dict(cascade_rl=exp == "C", mixed_rl=exp == "D",
-                            patch_contribution=True, shared_defect_evidence=False,
+                            patch_contribution=True, paired_scatter=paired, shared_defect_evidence=False,
                             max_unseen_images=0, steps=180, direct_prompts_per_step=4, think_prompts_per_step=4)
             if (any(saved["args"].get(k) != v for k, v in expected.items())
                     or read(out / "checkpoint_provenance.json")["init_weights_sha256"] != digest
                     or any(saved.get(f"{k}_sha256") != hashes[k] for k in ("train", "val"))):
                 raise SystemExit(f"Stage 2 protocol mismatch in {out}")
-    for mode in (("direct", "thinking") if args.decode == "both" else (args.decode,)):
-        dbs = [evaluate(root, exp, mode, patch_contribution=args.retrain_patch) for exp in EXPERIMENTS]
-        compare(root, mode, *dbs)
+    decode = args.decode or ("both" if paired else "direct")
+    modes = ("direct", "thinking") if decode == "both" else (decode,)
+    if paired:
+        dbs = [evaluate(root, "C", mode, patch_contribution=True, paired_scatter=True) for mode in modes]
+        if decode == "both":
+            verify_decoding_inputs(*dbs)
+    else:
+        for mode in modes:
+            dbs = [evaluate(root, exp, mode, patch_contribution=retrain) for exp in experiments]
+            compare(root, mode, *dbs)
 
 
 if __name__ == "__main__":

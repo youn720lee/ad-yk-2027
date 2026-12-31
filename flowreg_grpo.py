@@ -2325,11 +2325,15 @@ def options():
         p.error(f"Missing flowreg_weights.pt in --init-ckpt: {args.init_ckpt}")
     config_path = args.init_ckpt / "flowreg_config.json"
     args.patch_contribution = False
+    args.paired_scatter = False
     if args.shared_defect_evidence and not config_path.is_file():
         p.error(f"Missing FlowReg config: {config_path}")
     if config_path.is_file():
         init_config = json.loads(config_path.read_text(encoding="utf-8"))
         args.patch_contribution = bool(init_config.get("patch_contribution"))
+        args.paired_scatter = bool(init_config.get("paired_scatter"))
+        if args.paired_scatter and not args.patch_contribution:
+            p.error("Paired scatter requires a Stage 1 checkpoint with patch_contribution enabled")
         args.shared_defect_evidence = args.shared_defect_evidence or bool(init_config.get("shared_defect_evidence"))
         if args.patch_contribution and args.shared_defect_evidence:
             p.error("Do not enable Shared Defect Evidence on a patch contribution checkpoint")
@@ -2958,7 +2962,8 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     mods = [FlowRegModule.from_pretrained(d, map_location="cpu") for d in dirs]
     ref_cfg = mods[0].config
     for m in mods[1:]:
-        for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence", "patch_contribution"):
+        for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence",
+                      "patch_contribution", "paired_scatter"):
             if m.config.get(k_chk) != ref_cfg.get(k_chk):
                 raise ValueError(f"Incompatible FlowReg config key {k_chk}: {m.config.get(k_chk)} vs {ref_cfg.get(k_chk)}")
 
@@ -3049,7 +3054,8 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     return {"out_dir": str(out_p), "num_ckpts": len(dirs), "lora_pairs_merged": lora_merged_count}
 
 
-def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contribution=False, initial=False):
+def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contribution=False,
+                      paired_scatter=False, initial=False):
     """Only Stage 1 inputs may opt in. Resumed policies and anchors must match."""
     policy = FlowRegModule.from_pretrained(
         directory, map_location=device, enable_shared_defect_evidence=initial and shared_defect_evidence
@@ -3058,6 +3064,8 @@ def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contri
         raise ValueError(f"Shared Defect Evidence mismatch in {directory}. Use a fresh --out directory.")
     if policy.config.get("patch_contribution", False) != patch_contribution:
         raise ValueError(f"Patch contribution mismatch in {directory}. Use a fresh --out directory.")
+    if policy.config.get("paired_scatter", False) != paired_scatter:
+        raise ValueError(f"Paired scatter mismatch in {directory}. Use a fresh --out directory.")
     return policy.to(device)
 
 
@@ -3098,18 +3106,18 @@ def run(args):
     run_file = args.out / "run.json"
     prev = json.loads(run_file.read_text(encoding="utf-8")) if run_file.is_file() else None
     shared = args.shared_defect_evidence
-    operators = dict(shared_defect_evidence=shared, patch_contribution=args.patch_contribution)
-    if prev is not None and prev.get("args", {}).get("patch_contribution", False) != args.patch_contribution:
-        raise ValueError(f"Patch contribution changed. Use a fresh --out directory: {args.out}")
-    if prev is not None and prev.get("args", {}).get("shared_defect_evidence", False) != shared:
-        raise ValueError(f"Shared Defect Evidence changed. Use a fresh --out directory: {args.out}")
+    operators = dict(shared_defect_evidence=shared, patch_contribution=args.patch_contribution,
+                     paired_scatter=args.paired_scatter)
+    if prev is not None:
+        for key, value in operators.items():
+            if prev.get("args", {}).get(key, False) != value:
+                raise ValueError(f"{key} changed. Use a fresh --out directory: {args.out}")
     final_dir = args.out / "final"
     if (final_dir / "flowreg_weights.pt").is_file():
         final_cfg = json.loads((final_dir / "flowreg_config.json").read_text(encoding="utf-8"))
-        if final_cfg.get("patch_contribution", False) != args.patch_contribution:
-            raise ValueError(f"Patch contribution mismatch in {final_dir}. Use a fresh --out directory.")
-        if final_cfg.get("shared_defect_evidence", False) != shared:
-            raise ValueError(f"Shared Defect Evidence mismatch in {final_dir}. Use a fresh --out directory.")
+        for key, value in operators.items():
+            if final_cfg.get(key, False) != value:
+                raise ValueError(f"{key} mismatch in {final_dir}. Use a fresh --out directory.")
         print(f"Already complete: {final_dir}", flush=True)
         return
 
@@ -3403,6 +3411,8 @@ def run(args):
     )
     if shared:
         print("  Shared Defect Evidence enabled on live and reference policies (first zoomed visual block)", flush=True)
+    if args.paired_scatter:
+        print("  Paired scatter enabled on live and reference policies (8 Spatial/Morphology pairs)", flush=True)
     pw_tag = "Pathwise+AllOptRB" if getattr(args, "pathwise_flow", False) else "ZeroOrder-SDE"
     print(
         f"  Policy : mode={pw_tag} | branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "

@@ -168,10 +168,22 @@ class FlowRegGRPOTests(unittest.TestCase):
     def test_patch_contribution_direct_and_think_pathwise_update(self):
         self._check_coupled_update(shared=False, patch_mode=True)
 
-    def _check_coupled_update(self, shared, patch_mode=False):
+    def test_paired_scatter_direct_and_think_pathwise_update(self):
+        self._check_coupled_update(shared=False, patch_mode=True, paired_scatter=True)
+
+    def _check_coupled_update(self, shared, patch_mode=False, paired_scatter=False):
         platonic = shared or patch_mode
         torch.manual_seed(99)
         base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
+        if paired_scatter:
+            # The mock otherwise repeats one identical image-token embedding,
+            # so all patch residuals would be constant and trigger fallback.
+            def distinct_patches(_, args, hidden):
+                visual = args[0] == base.config.image_token_id
+                idx = visual.cumsum(1).unsqueeze(-1)
+                return hidden + visual[..., None] * torch.sin(idx * torch.arange(hidden.size(-1)))
+
+            self.addCleanup(base.embed_tokens.register_forward_hook(distinct_patches).remove)
         for p in base.parameters():
             p.requires_grad_(False)
         # Simulate Upper-LoRA: only decoder layers >= 3 are trainable; layers 0..2 stay frozen!
@@ -189,6 +201,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             platonic_subspaces=platonic,
             shared_defect_evidence=shared,
             patch_contribution=patch_mode,
+            paired_scatter=paired_scatter,
             num_heads=4,
             ode_steps=4,
             condition_on_question=True,
@@ -220,8 +233,9 @@ class FlowRegGRPOTests(unittest.TestCase):
             "options": {"A": "Scratch", "B": "Missing wire", "C": "Dent", "D": "Stain"},
             "answer": "B",
         }
-        seq_dir = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31]])
-        seq_th = torch.tensor([[1, 11, 10, 10, 12, 5, 11, 10, 10, 12, 30, 31, 35, 36]])
+        query_ids = [10] * (4 if paired_scatter else 2)
+        seq_dir = torch.tensor([[1, 11, 10, 10, 12, 5, 11, *query_ids, 12, 30, 31]])
+        seq_th = torch.cat((seq_dir, torch.tensor([[35, 36]])), dim=1)
         dir_inp = {"input_ids": seq_dir, "attention_mask": torch.ones_like(seq_dir)}
         th_inp = {"input_ids": seq_th, "attention_mask": torch.ones_like(seq_th)}
 

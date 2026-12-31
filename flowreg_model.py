@@ -133,25 +133,79 @@ def _patch_contribution(attention, residual, coords, query_mask):
     total = scores.sum(-1, keepdim=True)
     fallback = total <= 1e-12
     p = torch.where(fallback, a, scores / total.clamp_min(1e-12))
+    return p, fallback.squeeze(-1), _patch_box(p, coords, query_mask, supported)
 
+
+def _patch_box(p, coords, query_mask, supported):
     # Query coordinates are cell centers. Use the full grid, even under Top-K.
     cell = 2 * coords.masked_fill(~query_mask.unsqueeze(-1), 1.0).amin(1)
     center = (p.unsqueeze(-1) * coords).sum(1)
     variance = (p.unsqueeze(-1) * (coords - center[:, None]).square()).sum(1)
     extent = (12 * variance + cell.square()).clamp_min(1e-12).sqrt().clamp_max(1.)
     box = torch.cat((center, extent), -1)
-    box = torch.where(supported, box, box.new_tensor([0.5, 0.5, 1., 1.]))
-    return p, fallback.squeeze(-1), box
+    return torch.where(supported, box, box.new_tensor([0.5, 0.5, 1., 1.]))
+
+
+def _scatter_scores(a, x):
+    """Leave-one-out drop in weighted scatter for each Spatial row.
+
+    a: [B,8,V] normalized on visible Query patches, x: [B,V,D] residuals.
+    Refit the mean after a deletion, retaining the other original weights.
+    Use batched products to avoid materializing [B,8,V,D].
+    """
+    mu = a @ x
+    dist2 = (x.square().sum(-1)[:, None] + mu.square().sum(-1, keepdim=True)
+             - 2 * (mu @ x.transpose(-1, -2))).clamp_min(0)
+    score = a * dist2 / (1 - a).clamp_min(1e-7)
+    # At the largest weight, subtracting nearly identical norms and dividing
+    # by 1-a can lose precision. Use the equivalent two-group scatter there.
+    idx = a.argmax(-1, keepdim=True)
+    rest = a.scatter(-1, idx, 0.)
+    mass = rest.sum(-1, keepdim=True)
+    xi = x.gather(1, idx.expand(-1, -1, x.size(-1)))
+    mean_rest = (rest @ x) / mass.clamp_min(1e-12)
+    top = a.gather(-1, idx) * mass * (xi - mean_rest).square().sum(-1, keepdim=True)
+    return torch.where(mass > 1e-12, score.scatter(-1, idx, top), 0.)
+
+
+def _paired_scatter(attention, residual, coords, query_mask):
+    """Pool unnormalized scores for one Box, retain one read per Morphology row."""
+    dtype = torch.float64 if residual.dtype == torch.float64 else torch.float32
+    with torch.autocast(device_type=residual.device.type, enabled=False):
+        weights = attention.to(dtype) * query_mask[:, None]
+        mass = weights.sum(-1, keepdim=True)
+        a = torch.where(mass > 1e-12, weights / mass.clamp_min(1e-12), 0.)
+        # Translate before computing squared distances for numerical stability.
+        # Subtract a valid patch first so a constant residual gives exact zeros.
+        x = residual.to(dtype)
+        first = query_mask.long().argmax(1)[:, None, None]
+        valid = query_mask.unsqueeze(-1)
+        x = (x - x.gather(1, first.expand(-1, 1, x.size(-1)))) * valid
+        x = (x - x.sum(1, keepdim=True) / valid.sum(1, keepdim=True).clamp_min(1)) * valid
+        scores = _scatter_scores(a, x)
+        row_mass = scores.sum(-1, keepdim=True)
+        paired = torch.where(row_mass > 1e-12, scores / row_mass.clamp_min(1e-12), 0.)
+        merged = scores.sum(1)
+        total = merged.sum(-1, keepdim=True)
+        fallback = total <= 1e-12
+        base = weights.mean(1)
+        base_mass = base.sum(-1, keepdim=True)
+        supported = base_mass > 1e-12
+        base = torch.where(supported, base / base_mass.clamp_min(1e-12), 0.)
+        p = torch.where(fallback, base, merged / total.clamp_min(1e-12))
+        box = _patch_box(p, coords, query_mask, supported | ~fallback)
+        return p, fallback.squeeze(-1), box, paired
 
 
 def _read_morphology(probs, query_mask, focus_gate, patch_map):
-    """Mix only the visible Query mass of Morphology rows with the box's patch distribution."""
+    """Mix visible Query mass with shared [B,V] or paired [B,8,V] maps."""
     start = 2 * probs.size(-2) // 3
     if query_mask.size(-2) > 1:
         query_mask = query_mask[..., start:, :]
     rows = probs[..., start:, :]
     query = rows * query_mask
-    weights = patch_map[:, None, None, :] * query_mask
+    maps = patch_map[:, None, :] if patch_map.ndim == 2 else patch_map
+    weights = maps[:, None] * query_mask
     mass = weights.sum(-1, keepdim=True)
     weights = weights / mass.clamp_min(1e-12)
     gate = focus_gate[:, None, None, None] * (mass > 1e-12)
@@ -274,7 +328,7 @@ class AdaLNFlowBlock(nn.Module):
             out = torch.matmul(probs.to(v.dtype), v)
             if return_spatial:
                 _, (start, end), _ = subspace_slices(nq)
-                return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim), probs[:, :, start:end].mean((1, 2))
+                return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim), probs[:, :, start:end]
         else:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return out.transpose(1, 2).contiguous().view(bsz, nq, self.dim)
@@ -1169,6 +1223,7 @@ class RegisterVelocityNet(nn.Module):
         platonic_subspaces=False,
         shared_defect_evidence=False,
         patch_contribution=False,
+        paired_scatter=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -1193,7 +1248,8 @@ class RegisterVelocityNet(nn.Module):
         self.spatial_mass_l0 = bool(spatial_mass_l0)
         self.platonic_subspaces = bool(platonic_subspaces) and (self.num_registers >= 3)
         self.shared_defect_evidence = bool(shared_defect_evidence)
-        self.patch_contribution = bool(patch_contribution)
+        self.paired_scatter = bool(paired_scatter)
+        self.patch_contribution = bool(patch_contribution or paired_scatter)
         if self.patch_contribution:
             validate_patch_contribution(mode="flow", platonic_subspaces=platonic_subspaces,
                                         use_l0_comparison=use_l0_comparison, num_registers=num_registers,
@@ -1515,14 +1571,25 @@ class RegisterVelocityNet(nn.Module):
                     x, attention = x
             (_, _), (s_sp, e_sp), (_, _) = subspace_slices(k_len)
             patch_box = None
-            if read_patches:
-                patch_map, fallback, patch_box = _patch_contribution(attention, residual, qry_coords_01, qry_valid_mask)
+            morphology_map = None
+            if read_patches and self.paired_scatter:
+                # Average heads only. Keep the Spatial row index until the paired visual read.
+                patch_map, fallback, patch_box, morphology_map = _paired_scatter(
+                    attention.mean(1), residual, qry_coords_01, qry_valid_mask
+                )
+            elif read_patches:
+                patch_map, fallback, patch_box = _patch_contribution(
+                    attention.mean((1, 2)), residual, qry_coords_01, qry_valid_mask
+                )
+                morphology_map = patch_map
             elif self.patch_contribution:
                 # A text-only input has no image coordinates.
                 patch_box = x.new_tensor([0.5, 0.5, 1., 1.]).expand(x.size(0), -1)
             spatial_pred = self.spatial_head(x[:, s_sp:e_sp, :], patch_box)
             if read_patches:
                 spatial_pred.update(patch_map=patch_map, patch_fallback=fallback)
+                if self.paired_scatter and return_spatial:
+                    spatial_pred["paired_patch_maps"] = morphology_map
             zoom_mask = self.spatial_head.build_zoom_attn_mask(
                 spatial_pred, k_len, eff_vis_mask, qry_coords_01, qry_valid_mask
             )
@@ -1540,7 +1607,7 @@ class RegisterVelocityNet(nn.Module):
                 focus = spatial_pred["focus_gate"]
                 if read_patches:
                     focus = focus * ~fallback
-                evidence = (visible[:, None], focus, spatial_pred.get("patch_map"))
+                evidence = (visible[:, None], focus, morphology_map)
             for b_i in range(mid_idx + 1, len(self.blocks)):
                 x = self.blocks[b_i](
                     x, cond, vis_encoded, vis_mask=zoom_mask, prompt_kv=prompt_encoded, prompt_mask=prompt_mask,
@@ -2945,6 +3012,7 @@ class FlowRegModule(nn.Module):
         init_register_embeds=None,
         shared_defect_evidence=False,
         patch_contribution=False,
+        paired_scatter=False,
     ):
         super().__init__()
         if mode not in MODES:
@@ -2988,9 +3056,11 @@ class FlowRegModule(nn.Module):
         if shared_defect_evidence:
             validate_shared_defect_evidence(**self.config)
             self.config["shared_defect_evidence"] = True
-        if patch_contribution:
+        if patch_contribution or paired_scatter:
             validate_patch_contribution(**self.config)
             self.config["patch_contribution"] = True
+        if paired_scatter:
+            self.config["paired_scatter"] = True
         if init_register_embeds is not None:
             init = init_register_embeds.detach().float().clone()
             if init.shape != (num_registers, hidden_size):
@@ -3024,6 +3094,7 @@ class FlowRegModule(nn.Module):
                 platonic_subspaces=platonic_subspaces,
                 shared_defect_evidence=shared_defect_evidence,
                 patch_contribution=patch_contribution,
+                paired_scatter=paired_scatter,
             )
         )
         self.query_readout = (
