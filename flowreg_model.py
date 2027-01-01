@@ -32,6 +32,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from flowreg_action import FlowAction
+from flowreg_contrast import region_logits, write_patch_delta
+
 
 MODES = ("oracle", "static", "mse", "flow")
 SOURCES = ("bridge", "noise")
@@ -1149,7 +1152,7 @@ class SpatialApertureHead(nn.Module):
         y2 = (cy + 0.5 * bh).clamp(0.0, 1.0)
         box_cxcywh = torch.stack([cx, cy, bw, bh], dim=-1)
         box_xyxy = torch.stack([x1, y1, x2, y2], dim=-1)
-        grid_logits = self.grid_head(feat)  # [B, 9]
+        grid_logits = self.grid_head(feat) if self.grid_head is not None else feat.new_zeros((len(feat), 9))
         return {
             "anom_logit": anom_logit,
             "focus_gate": torch.sigmoid(anom_logit),
@@ -1229,6 +1232,7 @@ class RegisterVelocityNet(nn.Module):
         shared_defect_evidence=False,
         patch_contribution=False,
         paired_scatter=False,
+        patch_delta=False,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -1254,6 +1258,9 @@ class RegisterVelocityNet(nn.Module):
         self.platonic_subspaces = bool(platonic_subspaces) and (self.num_registers >= 3)
         self.shared_defect_evidence = bool(shared_defect_evidence)
         self.paired_scatter = bool(paired_scatter)
+        self.patch_delta = bool(patch_delta)
+        if self.patch_delta and not self.paired_scatter:
+            raise ValueError("patch_delta requires paired_scatter")
         self.patch_contribution = bool(patch_contribution or paired_scatter)
         if self.patch_contribution:
             validate_patch_contribution(mode="flow", platonic_subspaces=platonic_subspaces,
@@ -1305,6 +1312,10 @@ class RegisterVelocityNet(nn.Module):
             sub_ids[s_mo:e_mo] = 2
             self.register_buffer("subspace_ids", sub_ids, persistent=False)
             self.spatial_head = SpatialApertureHead(flow_dim, patch_contribution=self.patch_contribution)
+            if self.patch_delta:
+                # Preserve the legacy RNG stream for all shared weights. Region
+                # logits now come from the density, with no independent head.
+                self.spatial_head.grid_head = None
         else:
             self.subspace_emb = None
             self.register_buffer("subspace_ids", torch.zeros(num_registers, dtype=torch.long), persistent=False)
@@ -1595,6 +1606,12 @@ class RegisterVelocityNet(nn.Module):
                 spatial_pred.update(patch_map=patch_map, patch_fallback=fallback)
                 if self.paired_scatter and return_spatial:
                     spatial_pred["paired_patch_maps"] = morphology_map
+                if self.patch_delta and return_spatial:
+                    # The prior is the pre-scatter Spatial read on this very trajectory.
+                    prior = (attention.mean(1).float() * qry_valid_mask[:, None]).mean(1)
+                    prior = prior / prior.sum(1, keepdim=True).clamp_min(1e-12)
+                    spatial_pred["patch_prior"] = torch.where(fallback[:, None], patch_map, prior)
+                    spatial_pred["grid_logits"] = region_logits(patch_map, qry_coords_01, qry_valid_mask)
             zoom_mask = self.spatial_head.build_zoom_attn_mask(
                 spatial_pred, k_len, eff_vis_mask, qry_coords_01, qry_valid_mask
             )
@@ -3018,6 +3035,7 @@ class FlowRegModule(nn.Module):
         shared_defect_evidence=False,
         patch_contribution=False,
         paired_scatter=False,
+        patch_delta=False,
     ):
         super().__init__()
         if mode not in MODES:
@@ -3066,6 +3084,10 @@ class FlowRegModule(nn.Module):
             self.config["patch_contribution"] = True
         if paired_scatter:
             self.config["paired_scatter"] = True
+        if patch_delta:
+            if not paired_scatter:
+                raise ValueError("patch_delta requires paired_scatter")
+            self.config["patch_delta"] = True
         if init_register_embeds is not None:
             init = init_register_embeds.detach().float().clone()
             if init.shape != (num_registers, hidden_size):
@@ -3100,6 +3122,7 @@ class FlowRegModule(nn.Module):
                 shared_defect_evidence=shared_defect_evidence,
                 patch_contribution=patch_contribution,
                 paired_scatter=paired_scatter,
+                patch_delta=patch_delta,
             )
         )
         self.query_readout = (
@@ -3576,6 +3599,13 @@ class FlowRegWrapper(nn.Module):
         spatial_pred = None
         if ctx.get("override_registers") is not None:
             ovr = ctx["override_registers"].to(device=hidden.device)
+            if isinstance(ovr, FlowAction):
+                if not self.flowreg.config.get("patch_delta"):
+                    raise ValueError("Unexpected spatial override for a register-only model")
+                spatial_pred = dict(patch_map=ovr.patch_map, patch_prior=ovr.patch_prior, focus_gate=ovr.focus_gate)
+                ovr = ovr.registers
+            elif self.flowreg.config.get("patch_delta"):
+                raise ValueError("Each GRPO trajectory requires its own patch map and gate")
             injected = ovr.to(dtype=hidden.dtype)
             delta_tensor = ovr.float() - h_r.float()
             transport_norm = delta_tensor.detach().pow(2).mean().sqrt().item()
@@ -3767,6 +3797,10 @@ class FlowRegWrapper(nn.Module):
         for b, (start, end) in enumerate(reg_slices):
             pieces.append(torch.cat([hidden[b, :start, :], injected[b], hidden[b, end:, :]], dim=0))
         new_hidden = torch.stack(pieces, dim=0)
+        if (self.flowreg.config.get("patch_delta") and not ctx.get("skip_velocity")
+                and mode == "flow" and h_vis.size(1) > 0):
+            new_hidden = write_patch_delta(new_hidden, ctx["visual_roles"], spatial_pred["patch_map"],
+                                           spatial_pred["patch_prior"], spatial_pred["focus_gate"])
         return (new_hidden, *output[1:]) if is_tuple else new_hidden
 
     @contextmanager

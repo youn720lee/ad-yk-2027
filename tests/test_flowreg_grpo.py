@@ -171,7 +171,10 @@ class FlowRegGRPOTests(unittest.TestCase):
     def test_paired_scatter_direct_and_think_pathwise_update(self):
         self._check_coupled_update(shared=False, patch_mode=True, paired_scatter=True)
 
-    def _check_coupled_update(self, shared, patch_mode=False, paired_scatter=False):
+    def test_patch_delta_direct_and_think_pathwise_update(self):
+        self._check_coupled_update(shared=False, patch_mode=True, paired_scatter=True, delta=True)
+
+    def _check_coupled_update(self, shared, patch_mode=False, paired_scatter=False, delta=False):
         platonic = shared or patch_mode
         torch.manual_seed(99)
         base = _MockSamplingQwen3VL(vocab_size=48, hidden_size=24, num_layers=5)
@@ -202,6 +205,7 @@ class FlowRegGRPOTests(unittest.TestCase):
             shared_defect_evidence=shared,
             patch_contribution=patch_mode,
             paired_scatter=paired_scatter,
+            patch_delta=delta,
             num_heads=4,
             ode_steps=4,
             condition_on_question=True,

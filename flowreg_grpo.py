@@ -52,6 +52,7 @@ from flowreg_eval_fast import (
     parse_thinking_prediction,
     resolve_space_option_letter_ids,
 )
+from flowreg_action import FlowAction, cat_actions
 from flowreg_model import (
     FlowRegModule,
     FlowRegWrapper,
@@ -656,6 +657,8 @@ def _sample_sde_registers_from_l4(
         x_sde = x_sde + q_readout(x_sde, q_tok_g, q_mask=q_msk_g, vis_encoded=vis_g, vis_mask=vm_g)
 
     r1_group, delta_group = apply_trust_ball_bound(h_r0, x_sde - h_r0, max_ratio)
+    if cfg.get("patch_delta"):
+        r1_group = FlowAction.from_spatial(r1_group, spatial_g)
     delta_norms_1d = delta_group.pow(2).mean(dim=(1, 2)).sqrt().detach()
     tnorm = float(delta_group.pow(2).mean().sqrt().item())
     if return_spatial:
@@ -680,6 +683,7 @@ def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_
     idx_list = [int(i) for i in traj_indices]
     m_bsz = len(idx_list)
     h_r0 = l4["h_r"].expand(m_bsz, -1, -1).contiguous()
+    needs_map = bool(cfg.get("patch_delta"))
     x_live = vnet.recompute_sde_endpoint(
         l4["h_r"],
         grp.get("sde_traj", ()),
@@ -695,7 +699,10 @@ def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_
         steps=ode_steps,
         solver=solver,
         h_vis_deepstack=l4.get("h_vis_deepstack"),
+        return_spatial=needs_map,
     )
+    if needs_map:
+        x_live, spatial = x_live
     if q_readout is not None and l4["q_tokens"] is not None:
         vis_enc_1, _ = vnet.encode_visual_with_saliency(
             l4["h_vis"],
@@ -712,7 +719,7 @@ def _recompute_live_group_registers(wrapper, grp, traj_indices, device, flowreg_
         x_live = x_live + q_readout(x_live, q_tok_m, q_mask=q_msk_m, vis_encoded=vis_m, vis_mask=vm_m)
 
     r1_live, _ = apply_trust_ball_bound(h_r0, x_live - h_r0, max_ratio)
-    return r1_live
+    return FlowAction.from_spatial(r1_live, spatial) if needs_map else r1_live
 
 
 @torch.no_grad()
@@ -832,7 +839,7 @@ def rollout_think_groups_batched(
             rep_dir_items.append({"inputs": p["dir_inputs"]})
             rep_think_items.append({"inputs": p["think_inputs"]})
 
-    r1_all = torch.cat(r1_chunks, dim=0)  # [M * G, K, D]
+    r1_all = cat_actions(r1_chunks)
     rep_dir_cpu = collate_left_padded(rep_dir_items, pad_token_id)
     rep_dir_gpu = {
         k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in rep_dir_cpu.items()
@@ -1239,7 +1246,7 @@ def rollout_direct_groups_batched(
         for _ in range(g_sz):
             rep_items.append({"inputs": p["dir_inputs"]})
 
-    r1_all = torch.cat(r1_chunks, dim=0)  # [M * G, K, D]
+    r1_all = cat_actions(r1_chunks)
 
     # 3. Batched 1-Token Direct readout in bounded chunks (with OOM half-split safety)
     def _eval_direct_slice(items_sl, r1_sl):
@@ -1784,7 +1791,7 @@ def update_bilevel_policy(
 
     def _assemble_chunk_registers(chunk, use_live, use_ref=False):
         if not use_live and not use_ref:
-            return torch.cat([it["r1"] for it in chunk], dim=0).to(device)
+            return cat_actions([it["r1"] for it in chunk]).to(device)
         by_grp = defaultdict(list)
         for pos_j, it in enumerate(chunk):
             by_grp[id(it["grp"])].append((pos_j, it["grp"], int(it["g_idx"])))
@@ -1796,7 +1803,7 @@ def update_bilevel_policy(
             r1_sub = _recompute_live_group_registers(wrapper, grp_obj, g_idxs, device, flowreg_override=f_ovr)
             for k_sub, (pos_j, _, _) in enumerate(entries):
                 slots[pos_j] = r1_sub[k_sub : k_sub + 1]
-        return torch.cat(slots, dim=0)
+        return cat_actions(slots)
 
     # Precompute frozen Stage/Chained reference token distributions once before PPO inner epochs
     wrapper.flowreg.eval()
@@ -2326,12 +2333,16 @@ def options():
     config_path = args.init_ckpt / "flowreg_config.json"
     args.patch_contribution = False
     args.paired_scatter = False
+    args.patch_delta = False
     if args.shared_defect_evidence and not config_path.is_file():
         p.error(f"Missing FlowReg config: {config_path}")
     if config_path.is_file():
         init_config = json.loads(config_path.read_text(encoding="utf-8"))
         args.patch_contribution = bool(init_config.get("patch_contribution"))
         args.paired_scatter = bool(init_config.get("paired_scatter"))
+        args.patch_delta = bool(init_config.get("patch_delta"))
+        if args.patch_delta and not args.paired_scatter:
+            p.error("Patch delta requires a Stage 1 checkpoint with paired_scatter")
         if args.paired_scatter and not args.patch_contribution:
             p.error("Paired scatter requires a Stage 1 checkpoint with patch_contribution enabled")
         args.shared_defect_evidence = args.shared_defect_evidence or bool(init_config.get("shared_defect_evidence"))
@@ -2963,7 +2974,7 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
     ref_cfg = mods[0].config
     for m in mods[1:]:
         for k_chk in ("hidden_size", "num_registers", "layer_idx", "shared_defect_evidence",
-                      "patch_contribution", "paired_scatter"):
+                      "patch_contribution", "paired_scatter", "patch_delta"):
             if m.config.get(k_chk) != ref_cfg.get(k_chk):
                 raise ValueError(f"Incompatible FlowReg config key {k_chk}: {m.config.get(k_chk)} vs {ref_cfg.get(k_chk)}")
 
@@ -3055,7 +3066,7 @@ def merge_checkpoints_euclidean(ckpt_dirs, out_dir, weights=None):
 
 
 def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contribution=False,
-                      paired_scatter=False, initial=False):
+                      paired_scatter=False, patch_delta=False, initial=False):
     """Only Stage 1 inputs may opt in. Resumed policies and anchors must match."""
     policy = FlowRegModule.from_pretrained(
         directory, map_location=device, enable_shared_defect_evidence=initial and shared_defect_evidence
@@ -3066,6 +3077,8 @@ def _load_grpo_policy(directory, device, *, shared_defect_evidence, patch_contri
         raise ValueError(f"Patch contribution mismatch in {directory}. Use a fresh --out directory.")
     if policy.config.get("paired_scatter", False) != paired_scatter:
         raise ValueError(f"Paired scatter mismatch in {directory}. Use a fresh --out directory.")
+    if policy.config.get("patch_delta", False) != patch_delta:
+        raise ValueError(f"Patch delta mismatch in {directory}. Use a fresh --out directory.")
     return policy.to(device)
 
 
@@ -3107,7 +3120,7 @@ def run(args):
     prev = json.loads(run_file.read_text(encoding="utf-8")) if run_file.is_file() else None
     shared = args.shared_defect_evidence
     operators = dict(shared_defect_evidence=shared, patch_contribution=args.patch_contribution,
-                     paired_scatter=args.paired_scatter)
+                     paired_scatter=args.paired_scatter, patch_delta=args.patch_delta)
     if prev is not None:
         for key, value in operators.items():
             if prev.get("args", {}).get(key, False) != value:
@@ -3136,6 +3149,9 @@ def run(args):
         versions=[str(torch.__version__), transformers.__version__],
         code={name: file_hash(code_dir / name) for name in ("flowreg_model.py", "flowreg_grpo.py", "flowreg_train.py")},
     )
+    if args.patch_delta:
+        for name in ("flowreg_contrast.py", "flowreg_action.py"):
+            settings["code"][name] = file_hash(code_dir / name)
     checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
     if prev is not None:
         if prev != settings:
@@ -3413,6 +3429,8 @@ def run(args):
         print("  Shared Defect Evidence enabled on live and reference policies (first zoomed visual block)", flush=True)
     if args.paired_scatter:
         print("  Paired scatter enabled on live and reference policies (8 Spatial/Morphology pairs)", flush=True)
+    if args.patch_delta:
+        print("  Patch delta active on ODE, rollout, pathwise replay and reference policies", flush=True)
     pw_tag = "Pathwise+AllOptRB" if getattr(args, "pathwise_flow", False) else "ZeroOrder-SDE"
     print(
         f"  Policy : mode={pw_tag} | branch_steps={branch_steps} (eta={args.sde_eta}, decay={args.sde_decay}) | "

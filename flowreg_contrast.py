@@ -1,4 +1,4 @@
-"""Test whether a spatial feature contrast matters at its original Query positions."""
+"""Spatial label marginalization, the patch delta, and standalone decoder probes."""
 from contextlib import contextmanager
 
 import torch
@@ -17,6 +17,48 @@ def contrast_direction(compact, roles):
     mean = mass.sum(1, keepdim=True) / query.sum(1, keepdim=True).clamp_min(1)
     norm = mass.norm(dim=1, keepdim=True)
     return ((mass - mean) / norm.clamp_min(1e-12)).masked_fill(~query, 0.)
+
+
+def region_logits(patch_map, coords, query):
+    """Marginalize the SAME patch density over the row-major 3x3 regions.
+
+    A patch on a boundary distributes mass by intersection area, even for a
+    grid not divisible by three. The model uses no option text or GT here.
+    """
+    if not patch_map.size(1):
+        return patch_map.new_zeros((len(patch_map), 9), dtype=torch.float32)
+    with torch.autocast(device_type=patch_map.device.type, enabled=False):
+        xy = coords.float()
+        cell = 2 * xy.masked_fill(~query[..., None], 1.).amin(1, keepdim=True)
+        edges = torch.arange(4, device=xy.device, dtype=xy.dtype) / 3
+        lo = (xy - cell / 2)[..., None].maximum(edges[:-1])
+        hi = (xy + cell / 2)[..., None].minimum(edges[1:])
+        fraction = (hi - lo).clamp_min(0) / cell[..., None].clamp_min(1e-12)
+        x, y = fraction.unbind(2)
+        area = (y.unsqueeze(3) * x.unsqueeze(2)).flatten(2)
+        p = patch_map.float().masked_fill(~query, 0.)
+        bins = (p[..., None] * area).sum(1)
+        return bins.clamp_min(1e-12).log()
+
+
+def write_patch_delta(hidden, roles, patch_map, prior, gate):
+    """Add only the change in local contrast due to the paired residual.
+
+    With centered, bounded directions x (after scatter) and y (before),
+    apply H + g (xx^T - yy^T) H. The sum/difference form gives exact
+    identity when x=y and never materializes a square sequence matrix.
+    """
+    if hidden.ndim != 3 or hidden.shape[:2] != roles.shape or gate.numel() != len(roles):
+        raise ValueError("Expected hidden [B,S,D], roles [B,S] and one gate per row")
+    if prior.shape != patch_map.shape:
+        raise ValueError("Patch posterior and prior must have the same packed shape")
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        x = contrast_direction(patch_map, roles)
+        y = contrast_direction(prior, roles)
+        basis = torch.stack((x - y, (x + y) * .5), dim=1)
+        h = hidden.float()
+        pair = torch.bmm(basis, h).flip(1) * gate.float().reshape(-1, 1, 1)
+        return torch.baddbmm(h, basis.transpose(1, 2), pair).to(hidden.dtype)
 
 
 def write_contrast(hidden, roles, patch_map, gate, *, destination=None):

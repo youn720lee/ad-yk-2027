@@ -27,7 +27,7 @@ class PairedRunnerTests(unittest.TestCase):
         self.legacy = recorded(train.options(["flow", "--platonic-flow", "--data-dir", str(data),
                                               "--out", str(self.source.parent), "--eval-every", "150",
                                               "--think-prob", "0.42", "--no-self-context-l0", "--seed", "42"]))
-        for name in ("patch_contribution", "paired_scatter"):
+        for name in ("patch_contribution", "paired_scatter", "patch_delta"):
             del self.legacy[name]
         write(self.source, dict(train_sha256="t", val_sha256="v", args=self.legacy))
         self.calls = []
@@ -39,7 +39,10 @@ class PairedRunnerTests(unittest.TestCase):
         if script == "flowreg_train.py":
             self.assertIn("--paired-scatter", argv)
             actual = recorded(train.options(argv))
-            self.assertEqual(actual, dict(self.legacy, out=str(out), paired_scatter=True, patch_contribution=True))
+            delta = self.cfg.get("patch_delta", False)
+            self.assertEqual("--patch-delta" in argv, delta)
+            self.assertEqual(actual, dict(self.legacy, out=str(out), paired_scatter=True, patch_contribution=True,
+                                          patch_delta=delta))
             write(out / "run.json", dict(train_sha256="t", val_sha256="v", args=actual))
             write(out / "final/flowreg_weights.pt", {})
             write(self.a / "flowreg_weights.pt", {})
@@ -72,13 +75,22 @@ class PairedRunnerTests(unittest.TestCase):
                        flowreg_weights_sha256=ckpt.name, flowreg_path=str(ckpt.resolve())))
 
     def test_c_only_and_both_modes(self):
+        self._run_both("--retrain-paired")
+
+    def test_delta_only_c_and_both_modes(self):
+        self.out = self.root / "patch-delta"
+        self.a = self.out / "A/best_direct"
+        self.cfg["patch_delta"] = True
+        self._run_both("--retrain-delta")
+
+    def _run_both(self, flag):
         rows = dict.fromkeys(range(39670), {"task": "Defect Classification", "gold": "A", "ref": "normal.jpg"})
         with patch.object(cd, "ROOT", self.root), patch.object(cd, "OFFICIAL_MMAD_SHA256", "digest"), \
                 patch.object(cd, "file_hash", return_value="digest"), patch.object(cd, "run", side_effect=self.simulate), \
                 patch.object(cd, "load_answers", return_value=rows) as load, patch.object(cd, "compare") as compare:
             for flags in (["--decode", "both"], []):
                 self.calls.clear()
-                with patch.object(sys, "argv", ["flowreg_cd.py", "--retrain-paired", *flags]):
+                with patch.object(sys, "argv", ["flowreg_cd.py", flag, *flags]):
                     cd.main()
                 self.assertEqual(self.calls, ["A", "C", "mmad/C-direct", "mmad/C-thinking"])
             self.assertEqual(load.call_count, 4)

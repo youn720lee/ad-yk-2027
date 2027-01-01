@@ -96,7 +96,37 @@ bash scripts/ad-yk-2027/experiment.sh status
 
 두 GRPO 실험은 문항 순서와 난수 시드가 같고 각각 응답 2,048개로 학습합니다. 응답당 보상은 정답 여부(0.9)와 형식 준수 여부(0.1)로 계산합니다. Evidence-Aware GRPO에서는 고정된 Qwen3-VL-8B-Instruct가 모델이 그린 박스와 주변 이미지를 보고 결함이 있는지 판정합니다. 검증기가 결함을 확인한 박스에는 음의 학습 신호를 차단하고 결함이 없다고 판정한 박스에는 양의 신호를 차단합니다. 나머지 토큰에는 응답 전체의 상대 점수를 그대로 적용합니다.
 
-## Cascaded-FlowGRPO에서 위치별로 불량 유형 읽기
+## Cascaded-FlowGRPO에서 불량 위치와 외형을 함께 학습하기
+
+B300 프로젝트 루트에서 아래 명령으로 Stage 1을 처음부터 학습하고, 그 결과로 Stage 2의 C1 → C2 → C3를 한 번 실행합니다. Exp D는 실행하지 않습니다.
+
+```bash
+source .venv/bin/activate && \
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+python -u scripts/ad-yk-2027/flowreg_cd.py --retrain-delta --decode both
+```
+
+1. 기존 `runs/flowreg-v3/flow-L4-K24-FlowReg-Platonic-v5/run.json`의 학습 설정과 같은 train 5,180장, validation manifest를 확인합니다. 새 Stage 1에 기존 checkpoint 가중치를 불러오지 않습니다.
+2. 새 `A/best_direct`에서 Cascaded GRPO를 180 Step 학습합니다. 매 rollout에서 해당 trajectory의 두 patch 분포와 focus gate를 Register와 함께 전달합니다. Replay와 KL 계산에는 각각 현재 정책과 고정한 정책으로 다시 계산한 값을 씁니다.
+3. `C/best_direct`, `C/best_think`를 각각 MMAD Random 1-Shot 8,366장, 39,670문항으로 평가합니다. Step 0이 선택된 모드에는 Stage 2 update가 들어가지 않습니다. 두 모드의 문항과 정답, Normal Reference를 대조합니다.
+
+결과는 `runs/flowreg-v3/patch-delta/`에 저장합니다. 점수는 `mmad/C-direct/scores.csv`와 `mmad/C-thinking/scores.csv`에서 확인하세요. 이전 `paired-scatter`의 같은 모드 기록이 있고 입력과 설정이 일치하면, 각 폴더의 `paired_vs_previous.json`에 3,000회 image bootstrap 결과도 저장합니다. 이 차이에는 `bottom center`의 3×3 label 수정도 포함됩니다.
+
+### 연산과 검증
+
+Flow의 Spatial attention을 Query에 한정해 정규화한 분포를 a, Normal Reference와 비교한 residual로 이를 조정한 분포를 p라고 둡니다. 기존 3×3 loss에서는 별도 분류기 대신 p가 각 영역에 할당한 확률을 씁니다. 경계 위의 patch는 겹친 면적에 비례해 나눕니다. Box와 영역 확률은 이 단계에서 계산합니다.
+
+Layer 4에서 각 분포가 고른 부분이 Query 전체의 평균과 어떻게 다른지 읽습니다. 두 경우의 차이만 Qwen의 같은 위치에 한 번 더합니다. H는 Query 특징, u는 균일 분포, g는 기존 focus gate입니다.
+
+```text
+w(r) = (r − u) / ‖r‖₂
+C(r) = w(r) [w(r)ᵀ H]
+H′   = H + g [C(p) − C(a)]
+```
+
+두 분포가 같거나 비교할 정보가 없으면 이 연산은 H를 그대로 둡니다. Query 평균을 보존하며 text, Normal Reference, Register를 이 연산에서 바꾸지 않습니다. 추가 Box나 GT를 평가 입력으로 쓰지 않습니다. Direct validation의 `Patch` 행은 DL의 3×3 정확도, Box IoU, 두 분포의 total variation, fallback 비율을 보여줍니다. 이 지표는 checkpoint 선택에 쓰지 않습니다. 새 방식의 성능은 학습과 전체 평가를 마친 뒤 확인해야 합니다.
+
+## 이전 실험 · Cascaded-FlowGRPO에서 위치별로 불량 유형 읽기
 
 ### B300에서 Stage 1 → Stage 2 → MMAD Direct·Thinking 실행
 

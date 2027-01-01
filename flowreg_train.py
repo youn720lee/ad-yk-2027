@@ -66,6 +66,7 @@ from flowreg_model import (
     concise_summary,
     default_placeholder_token_id,
     get_text_hidden_size,
+    resolve_region_9_index,
     slice_spatial_prediction,
 )
 from flowreg_oracle_check import (
@@ -1092,6 +1093,12 @@ def format_val_block(step, total_steps, val_sc, base_sc, best_val, is_new_best, 
         f"  Geom    | Norm(norm={n_norm:.4f}, def={d_norm:.4f}, {ratio:.2f}x){gate_str} | "
         f"ObjKL={val_sc.get('obj_kl', 0.0):.4f} | erank={val_sc.get('erank', 0.0):.1f}"
     )
+    if val_sc.get("patch_dl_n"):
+        lines.append(
+            f"  Patch   | DL n={val_sc['patch_dl_n']} | grid9={val_sc['patch_grid9']:.2%} | "
+            f"Box IoU={val_sc['patch_iou']:.4f} | map TV={val_sc['patch_tv']:.4f} | "
+            f"fallback={val_sc['patch_fallback']:.2%}"
+        )
     lines.append("=" * 112)
     return "\n".join(lines)
 
@@ -1136,6 +1143,8 @@ def options(argv=None):
     parser.add_argument("--no-platonic-subspaces", dest="platonic_subspaces", action="store_false")
     parser.add_argument("--patch-contribution", action="store_true",
                         help="Use a shared patch contribution map for the spatial box and morphology read.")
+    parser.add_argument("--patch-delta", action="store_true",
+                        help="Use the Flow density for region supervision and write only the change in spatial contrast after Layer 4.")
     parser.add_argument("--paired-scatter", action="store_true",
                         help="Use one scatter map per Spatial/Morphology pair and a pooled map for the box.")
     parser.add_argument("--use-l0-comparison", dest="use_l0_comparison", action="store_true", default=True)
@@ -1421,6 +1430,8 @@ def options(argv=None):
     if args.prompt_cross_attn:
         args.condition_on_question = True
 
+    if args.patch_delta:
+        args.paired_scatter = True
     if args.paired_scatter:
         args.patch_contribution = True
     if args.patch_contribution:
@@ -1472,6 +1483,8 @@ def options(argv=None):
         if args.lora_r > 0:
             tag += f"-LoRA{args.lora_r}"
         suffix = "-paired-scatter" if args.paired_scatter else "-patch" if args.patch_contribution else ""
+        if args.patch_delta:
+            suffix = "-patch-delta"
         args.out = args.data_dir.parent / (tag + suffix)
     if args.mode == "static":
         args.lambda_align = 0.0
@@ -1609,6 +1622,25 @@ def _iter_preprocessed_records(jobs, master_processor, workers, prefetch, worker
         stop_evt.set()
 
 
+def _validation_patch_stats(sp, record):
+    """External DL only, after decoding. These fields do not enter model selection."""
+    box = record.get("bbox_norm")
+    region = resolve_region_9_index(record.get("location"), box)
+    if region is None or not isinstance(box, (tuple, list)) or len(box) != 4:
+        return None
+    gt = sp["box_xyxy"].new_tensor([float(v) for v in box], dtype=torch.float32)
+    if max(abs(float(v)) for v in box) > 1.5:
+        gt = gt / 1000.
+    pred = sp["box_xyxy"].float()
+    area_gt = (gt[2:] - gt[:2]).clamp_min(0).prod()
+    area_pred = (pred[2:] - pred[:2]).clamp_min(0).prod()
+    overlap = (gt[2:].minimum(pred[2:]) - gt[:2].maximum(pred[:2])).clamp_min(0).prod()
+    iou = overlap / (area_pred + area_gt - overlap).clamp_min(1e-12)
+    grid_ok = sp["grid_logits"].argmax() == region
+    tv = .5 * (sp["patch_map"] - sp["patch_prior"]).abs().sum()
+    return torch.stack((grid_ok.float(), iou, tv, sp["patch_fallback"].float()))
+
+
 @torch.inference_mode()
 def evaluate_validation(
     wrapper,
@@ -1633,6 +1665,7 @@ def evaluate_validation(
     records = []
     norms = {False: [], True: []}
     logical_ad, logical_dc = [], []
+    patch_stats = []
     gate_defs, eranks, slot_coss = [], [], []
     obj_kls, gate_objs = [], []
     obj_probe_queue = []
@@ -1682,6 +1715,10 @@ def evaluate_validation(
             ok = (pred == mcq["answer"])
             is_def = it["is_defective"]
             records.append((mcq["task"], is_def, ok))
+            if wrapper.flowreg.config.get("patch_delta") and mcq["task"] == "Defect Localization":
+                row = _validation_patch_stats(slice_spatial_prediction(ctx["spatial_pred"], b), it["record"])
+                if row is not None:
+                    patch_stats.append(row)
             if it["is_logical"]:
                 if mcq["task"] == "Anomaly Detection":
                     logical_ad.append(int(ok))
@@ -1782,6 +1819,11 @@ def evaluate_validation(
     sc["obj_kl"] = sum(obj_kls) / max(1, len(obj_kls))
     sc["erank"] = sum(eranks) / max(1, len(eranks))
     sc["slot_cos"] = sum(slot_coss) / max(1, len(slot_coss))
+    if patch_stats:
+        sc["patch_dl_n"] = len(patch_stats)
+        sc["patch_grid9"], sc["patch_iou"], sc["patch_tv"], sc["patch_fallback"] = (
+            torch.stack(patch_stats).mean(0).tolist()
+        )
     return sc
 
 
@@ -2512,6 +2554,8 @@ def run(args):
         versions=[str(torch.__version__), transformers.__version__],
         code={name: file_hash(code_dir / name) for name in ("flowreg_model.py", "flowreg_train.py", "flowreg_data.py")},
     )
+    if args.patch_delta:
+        settings["code"]["flowreg_contrast.py"] = file_hash(code_dir / "flowreg_contrast.py")
     final_dir = args.out / "final"
     checkpoints = sorted(p for p in args.out.glob("checkpoint-*") if (p / "trainer.pt").is_file())
     run_file = args.out / "run.json"
@@ -2528,6 +2572,8 @@ def run(args):
                     and prev_args.get("num_registers") == provenance_args.get("num_registers")
                     and prev_args.get("patch_contribution", False) == args.patch_contribution
                     and prev_args.get("paired_scatter", False) == args.paired_scatter
+                    and prev_args.get("patch_delta", False) == args.patch_delta
+                    and prev_settings.get("code", {}).get("flowreg_contrast.py") == settings["code"].get("flowreg_contrast.py")
                     and prev_args.get("val_max_images") == provenance_args.get("val_max_images")
                     and prev_args.get("val_think_images") == provenance_args.get("val_think_images")
                     and prev_args.get("seed") == provenance_args.get("seed")
@@ -2614,7 +2660,7 @@ def run(args):
 
     if last_ckpt is not None:
         flowreg = FlowRegModule.from_pretrained(last_ckpt, map_location=device).to(device)
-        for key in ("patch_contribution", "paired_scatter"):
+        for key in ("patch_contribution", "paired_scatter", "patch_delta"):
             if flowreg.config.get(key, False) != getattr(args, key):
                 raise ValueError(f"Stage 1 {key} mismatch in {last_ckpt}. Use a fresh --out directory.")
     else:
@@ -2649,6 +2695,7 @@ def run(args):
             platonic_subspaces=args.platonic_subspaces,
             patch_contribution=args.patch_contribution,
             paired_scatter=args.paired_scatter,
+            patch_delta=args.patch_delta,
             placeholder_token_id=placeholder_id,
             init_register_embeds=init_reg,
         ).to(device)
@@ -2740,7 +2787,7 @@ def run(args):
     print("=" * 112, flush=True)
     print(f"  FlowReg Training | mode={args.mode.upper()} | GPU={torch.cuda.get_device_name(0)}", flush=True)
     print(
-        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, patch={args.patch_contribution}, paired_scatter={args.paired_scatter}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
+        f"  Arch   : Layer={args.layer_idx} | K={args.num_registers} (plat_sub={args.platonic_subspaces}, patch={args.patch_contribution}, paired_scatter={args.paired_scatter}, delta={args.patch_delta}, topk={args.saliency_topk}, q_read={args.query_readout}) | "
         f"L0_CrossAttn={args.use_l0_comparison} (ds={args.deepstack_l0}, self={args.self_context_l0}, sp_mass={args.spatial_mass_l0}, snr={args.robust_snr_l0}, bidir={args.bidirectional_l0}, mass={args.mass_l0}, pos2d={args.pos2d}) | "
         f"Teacher={args.teacher_mode} | NullEqFM={args.null_eq_flow} | TrustBall={args.max_transport_ratio:.2f} | "
         f"ref_jit={getattr(args, 'intra_cat_ref_prob', 0.0):.2f} | lat_logical={args.latent_logical_prob:.2f} | "
