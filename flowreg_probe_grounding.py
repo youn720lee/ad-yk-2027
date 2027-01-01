@@ -239,7 +239,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default="best_think", choices=["best_think", "best_direct", "final"])
     parser.add_argument("--direct-only", action="store_true")
-    parser.add_argument("--value-test", action="store_true", help="Test the decoder value read on the same external subset")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--value-test", action="store_true", help="Test the decoder value read on the same external subset")
+    tests.add_argument("--contrast-test", action="store_true", help="Test a position-preserving feature contrast at L4")
     parser.add_argument("--images", type=int, default=0, help="0 uses the original Stage 2 Thinking subset")
     args = parser.parse_args()
     run = ROOT / "paired-scatter" / "C"
@@ -254,12 +256,20 @@ def main():
         raise ValueError("Flow weights changed")
     if not read(ckpt / "flowreg_config.json").get("paired_scatter"):
         raise ValueError("Expected the paired-scatter checkpoint")
-    records = select_eval_subset([json.loads(x) for x in val.read_text(encoding="utf-8").splitlines() if x.strip()],
-                                 args.images or cfg["val_think_images"])
+    external = [json.loads(x) for x in val.read_text(encoding="utf-8").splitlines() if x.strip()]
+    records = select_eval_subset(external, args.images or cfg["val_think_images"])
     if not records or args.images < 0:
         parser.error("Expected a positive number of external validation images")
     print("External validation", args.tag, "step", tag["step"] if tag else cfg["steps"],
           "images", len(records), "QAs", sum(len(r["mcqs"]) for r in records), flush=True)
+    if args.contrast_test:
+        from flowreg_probe_grid import grid_audit, read_training_grid
+        train = val.with_name("train.jsonl")
+        if file_hash(train) != settings["train_sha256"]:
+            raise ValueError("External training manifest changed")
+        print("Grid audit train", read_training_grid(train), flush=True)
+        print("Grid audit val", grid_audit(external), flush=True)
+        print("Grid audit probe", grid_audit(records), flush=True)
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration, set_seed
     from peft import PeftModel
     set_seed(cfg["seed"])
@@ -273,11 +283,17 @@ def main():
     device = next(base.parameters()).device
     module = fm.FlowRegModule.from_pretrained(ckpt, map_location=device).to(device).eval()
     model = fm.FlowRegWrapper(base, module, tokenizer=processor.tokenizer).eval()
-    if args.value_test:
+    if args.value_test or args.contrast_test:
         from flowreg_probe_values import probe_values
-        print("External validation only. One value read at layer", module.config["layer_idx"] + 1)
+        initial = {r["id"] for r in select_eval_subset(external, cfg["val_think_images"])}
+        if args.contrast_test:
+            print("External validation only. Contrast after Flow at layer", module.config["layer_idx"])
+            print("routed = original location, rotated = same vector moved, damped = opposite sign.")
+            print("gt-sham = same GT vector written inside versus outside the annotated region.")
+        else:
+            print("External validation only. One value read at layer", module.config["layer_idx"] + 1)
         probe_values(model, processor, records, thinking=not args.direct_only,
-                     max_tokens=max(128, cfg["max_new_tokens"]),
+                     contrast=args.contrast_test, initial=initial, max_tokens=max(128, cfg["max_new_tokens"]),
                      helpers=(region_map, move_box, valid_box, record_scores))
         return
     report = probe(model, processor, records, thinking=not args.direct_only,

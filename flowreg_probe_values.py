@@ -1,7 +1,7 @@
-"""Paired external-validation test of the first upper decoder value read.
+"""Paired external-validation tests of visual reads after register injection.
 
 No training, no MMAD input, no extra data. Run via flowreg_probe_grounding.py
---value-test. The normal and uniform branches use no privileged information.
+--value-test or --contrast-test. Only GT/sham use privileged information.
 GT and displaced controls never change the Flow registers or the focus gate.
 """
 from collections import defaultdict
@@ -15,6 +15,8 @@ from flowreg_eval_fast import collate_left_padded, parse_thinking_prediction
 from flowreg_oracle_check import option_token_ids, summarize_scores
 from flowreg_train import preprocess_record_mcqs, split_qa_subbatches, verify_train_prefix_bit_exact
 from flowreg_value_transport import use_query_values
+from flowreg_contrast import use_patch_contrast
+from flowreg_probe_grid import record_grid, report_grid
 
 
 LOCAL = {"Defect Localization", "Defect Classification", "Defect Description"}
@@ -59,7 +61,7 @@ def compact_map(ctx, boxes, region_map):
 
 
 @torch.inference_mode()
-def probe_values(model, processor, records, *, thinking, max_tokens, helpers):
+def probe_values(model, processor, records, *, thinking, max_tokens, helpers, contrast=False, initial=None):
     region_map, move_box, valid_box, record_scores = helpers
     ids = option_token_ids(processor.tokenizer)
     pad = processor.tokenizer.pad_token_id
@@ -75,9 +77,19 @@ def probe_values(model, processor, records, *, thinking, max_tokens, helpers):
     def evaluate(items, key, gen=False, boxes=None):
         data = batch(items)
         def substitute(ctx):
-            return compact_map(ctx, boxes, region_map)
+            p = compact_map(ctx, boxes, region_map)
+            if contrast:
+                dest = compact_map(ctx, move_box(boxes), region_map) if key == "sham" else None
+                return p, dest
+            return p
+
         ctrl = substitute if key in ("uniform", "gt", "sham") else None
-        mgr = nullcontext() if key == "native" else use_query_values(model, control=ctrl)
+        if key in ("native", "matched"):
+            mgr = nullcontext()
+        elif contrast:
+            mgr = use_patch_contrast(model, control=ctrl, rotate=key == "rotated", damp=key == "damped")
+        else:
+            mgr = use_query_values(model, control=ctrl)
         with mgr as calls:
             if gen:
                 tokens = model.generate(**data, do_sample=False, num_beams=1, pad_token_id=pad,
@@ -89,9 +101,11 @@ def probe_values(model, processor, records, *, thinking, max_tokens, helpers):
                     r = results[it["record"]["id"], it["mcq_idx"]]
                     r[key + "_think"] = sorted(opts).index(pred) if pred in opts else -1
             else:
-                out, _, _ = model.forward_with_registers(data, use_cache=False, logits_to_keep=1)
+                out, ctx, _ = model.forward_with_registers(data, use_cache=False, logits_to_keep=1)
                 record_scores(results, items, out.logits[:, -1], ids, key)
-            if key != "native" and not calls:
+                if contrast and key == "native":
+                    record_grid(results, items, ctx)
+            if key not in ("native", "matched") and not calls:
                 raise RuntimeError("Transport did not run")
 
     for gen in ([False, True] if thinking else [False]):
@@ -108,7 +122,11 @@ def probe_values(model, processor, records, *, thinking, max_tokens, helpers):
                 evaluate(sub, "routed", gen)
                 if gen:
                     continue
-                evaluate(sub, "uniform")
+                if contrast:
+                    evaluate(sub, "rotated")
+                    evaluate(sub, "damped")
+                else:
+                    evaluate(sub, "uniform")
                 loc = [it for it in sub if it["task"] in LOCAL and valid_box(it["record"])]
                 if loc:
                     boxes = torch.tensor([it["record"]["bbox_norm"] for it in loc], device=device).float() / 1000.
@@ -117,27 +135,45 @@ def probe_values(model, processor, records, *, thinking, max_tokens, helpers):
                     ok = (diff <= 1e-6).any(-1)
                     loc = [it for it, keep in zip(loc, ok.tolist()) if keep]
                     if loc:
+                        if contrast:
+                            # Match the exact sub-batch and padding for the native GT comparison.
+                            evaluate(loc, "matched")
                         evaluate(loc, "gt", boxes=boxes[ok])
-                        evaluate(loc, "sham", boxes=sham[ok])
+                        evaluate(loc, "sham", boxes=(boxes if contrast else sham)[ok])
             if i % 20 == 0:
                 print("Thinking" if gen else "Direct", min(i+4, len(records)), "/", len(records), flush=True)
         rows = list(results.values())
         if len(rows) != sum(len(rec["mcqs"]) for rec in records):
             raise ValueError("Incomplete or repeated external validation IDs")
-        modes = ("native_think", "routed_think") if gen else ("native", "routed", "uniform")
+        modes = ("native", "routed", "rotated", "damped") if contrast else ("native", "routed", "uniform")
+        if gen:
+            modes = ("native_think", "routed_think")
         for key in modes:
             sc = summarize_scores([(r["task"], r["defective"], r[key] == r["gold"]) for r in rows])
             print(key, {k: round(v, 3) for k, v in sc.items() if k != "counts"}, flush=True)
         print("Higher first. Wins and losses count correct answers gained/lost. dp_pp = gold probability "
               "difference in percentage points, image-bootstrap 95% CI. GT/sham are diagnostics only.")
+        pairs = [(modes[1], modes[0])]
+        if not gen:
+            pairs.extend([("routed", "rotated"), ("damped", "native"), ("gt", "matched")] if contrast
+                         else [("routed", "uniform")])
+            pairs.append(("gt", "sham"))
         for task in sorted({r["task"] for r in rows}):
             group = [r for r in rows if r["task"] == task]
-            report(group, modes[1], modes[0], task)
-            if not gen:
-                report(group, "routed", "uniform", task)
-                report(group, "gt", "sham", task)
+            for a, b in pairs:
+                if not contrast or task in LOCAL or b == modes[0]:
+                    report(group, a, b, task)
         if not gen:
             group = [r for r in rows if r["task"] in LOCAL]
-            for a, b in [("routed", "native"), ("routed", "uniform"), ("gt", "sham")]:
+            for a, b in pairs:
                 report(group, a, b, "DC+DD+DL micro")
+            if contrast and initial:
+                report_grid(rows, initial)
+                more = [r for r in rows if r["image_id"] not in initial]
+                if more:
+                    print("Outside the earlier probe subset (still validation):",
+                          len({r["image_id"] for r in more}), "images", len(more), "questions")
+                    for task in ("Defect Classification", "Defect Localization"):
+                        for a, b in pairs:
+                            report([r for r in more if r["task"] == task], a, b, "Additional " + task)
     return results
