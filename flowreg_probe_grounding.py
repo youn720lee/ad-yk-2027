@@ -239,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default="best_think", choices=["best_think", "best_direct", "final"])
     parser.add_argument("--direct-only", action="store_true")
+    parser.add_argument("--value-test", action="store_true", help="Test the decoder value read on the same external subset")
     parser.add_argument("--images", type=int, default=0, help="0 uses the original Stage 2 Thinking subset")
     args = parser.parse_args()
     run = ROOT / "paired-scatter" / "C"
@@ -272,6 +273,13 @@ def main():
     device = next(base.parameters()).device
     module = fm.FlowRegModule.from_pretrained(ckpt, map_location=device).to(device).eval()
     model = fm.FlowRegWrapper(base, module, tokenizer=processor.tokenizer).eval()
+    if args.value_test:
+        from flowreg_probe_values import probe_values
+        print("External validation only. One value read at layer", module.config["layer_idx"] + 1)
+        probe_values(model, processor, records, thinking=not args.direct_only,
+                     max_tokens=max(128, cfg["max_new_tokens"]),
+                     helpers=(region_map, move_box, valid_box, record_scores))
+        return
     report = probe(model, processor, records, thinking=not args.direct_only,
                    max_tokens=max(128, cfg["max_new_tokens"]))
     if not args.direct_only:
