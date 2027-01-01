@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import contextmanager
 import json
 import math
+import re
 from pathlib import Path
 
 import torch
@@ -60,9 +61,13 @@ def resolve_region_9_index(location=None, bbox_norm=None):
     if loc_s:
         if loc_s in ("middle", "middle center", "centre", "central"):
             return 4
-        for idx, name in enumerate(REGIONS_9):
-            if name == loc_s or name in loc_s:
-                return idx
+        # Match compound labels before the standalone "center". In grid
+        # order, "center" otherwise absorbs every "bottom center" target.
+        if loc_s in REGIONS_9:
+            return REGIONS_9.index(loc_s)
+        for name in sorted(REGIONS_9, key=len, reverse=True):
+            if re.search(r"\b" + re.escape(name) + r"\b", loc_s):
+                return REGIONS_9.index(name)
     if isinstance(bbox_norm, (list, tuple)) and len(bbox_norm) == 4:
         x1, y1, x2, y2 = [float(v) for v in bbox_norm]
         scale = 1000.0 if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5 else 1.0
