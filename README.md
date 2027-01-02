@@ -112,6 +112,19 @@ python -u scripts/ad-yk-2027/flowreg_cd.py --retrain-delta --decode both
 
 결과는 `runs/flowreg-v3/patch-delta/`에 저장합니다. 점수는 `mmad/C-direct/scores.csv`와 `mmad/C-thinking/scores.csv`에서 확인하세요. 이전 `paired-scatter`의 같은 모드 기록이 있고 입력과 설정이 일치하면, 각 폴더의 `paired_vs_previous.json`에 3,000회 image bootstrap 결과도 저장합니다. 이 차이에는 `bottom center`의 3×3 label 수정도 포함됩니다.
 
+### 기존 Step 100 checkpoint로 external validation 진단하기
+
+B300 프로젝트 루트에서 아래 명령을 실행합니다. `runs/flowreg-v3/patch-delta/C/best_direct`가 Step 100인지 확인하고 학습 코드, Flow weights, validation manifest의 SHA-256을 당시 기록과 대조합니다. LoRA는 학습 당시 파일별 hash가 없어 현재 파일의 hash를 기록합니다. 검사만 하려면 마지막 명령에 `--check-only`를 붙이세요.
+
+```bash
+git -C scripts/ad-yk-2027 pull --ff-only origin main && \
+.venv/bin/python -u -B scripts/ad-yk-2027/diagnose_external.py
+```
+
+1. 같은 Step 100에서 Direct와 Thinking으로 external validation 120장, 515문항을 각각 풉니다. `D-only`와 `T-only`는 각 방식만 맞힌 문항 수입니다.
+2. C3의 noise 설정으로 문항당 4개씩 총 2,060개 응답을 새로 생성합니다. `Wrong+`는 마지막 보기를 구별할 수 있고 학습 신호가 있는 오답 중 양의 advantage를 받은 수입니다. `Net-`는 분석 대상 응답의 마지막 보기를 모두 확인한 그룹 중 정답 logit을 높이는 방향의 미분값 합이 음수인 그룹 수입니다. 두 항목은 마지막 token에 작용하는 신호를 보여 줍니다. 과거 학습 batch의 실제 gradient는 이 결과로 알 수 없습니다.
+3. 터미널에 Task별 비교표와 저장 경로가 표시됩니다. `runs/flowreg-v3/patch-delta/diagnostics/step100-<UTC>.json`에 집계 결과를 저장합니다. 분모가 없는 비율은 `null`입니다. 재학습과 MMAD 평가는 실행하지 않으며 기존 checkpoint와 점수를 유지합니다.
+
 ### 연산과 검증
 
 Flow의 Spatial attention을 Query에 한정해 정규화한 분포를 a, Normal Reference와 비교한 residual로 이를 조정한 분포를 p라고 둡니다. 기존 3×3 loss에서는 별도 분류기 대신 p가 각 영역에 할당한 확률을 씁니다. 경계 위의 patch는 겹친 면적에 비례해 나눕니다. Box와 영역 확률은 이 단계에서 계산합니다.
